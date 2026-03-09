@@ -1,0 +1,42 @@
+version: 1
+packs:
+  - name: core
+    enabled: true
+    dir: core
+  - name: hardware
+    enabled: true
+    dir: hardware
+  - name: interconnect
+    enabled: true
+    dir: interconnect
+  - name: network
+    enabled: true
+    dir: network
+  - name: runtime
+    enabled: true
+    dir: runtime
+  - name: scheduler
+    enabled: true
+    dir: scheduler
+  - name: storage
+    enabled: true
+    dir: storage
+  - name: cluster
+    enabled: true
+    dir: cluster
+  - name: nvidia
+    enabled: true
+    dir: nvidia
+  - name: ascend
+    enabled: true
+    dir: ascend
+  - name: k8s
+    enabled: true
+    dir: k8s
+legacy:
+  enabled: true
+  patterns:
+    - "*.yaml"
+  exclude:
+    - "manifest.yaml"
+    - "*/**"
