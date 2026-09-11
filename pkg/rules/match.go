@@ -274,6 +274,10 @@ func (st *searchState) bindOK(cond *Condition, ev *event.Event) (map[string]stri
 			return nil, false // event lacks the field this rule binds on
 		}
 		if prev, seen := st.bindings[varName]; seen {
+			// MinDistinct variables must not unify: they collect distinct values
+			if _, isSpread := st.rule.Match.MinDistinct[varName]; isSpread {
+				continue
+			}
 			if prev != got {
 				return nil, false
 			}
