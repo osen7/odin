@@ -1,0 +1,221 @@
+// Package topology builds an in-memory index of device→pod→workload relationships.
+//
+// Design principles (KISS):
+// - Works with any workload type (PyTorchJob, Ray, StatefulSet, custom operators)
+// - Rank info is optional: has it → rank-level attribution, missing → pod-level
+// - No persistence: rebuild from K8s API on startup (seconds), watch for updates
+package topology
+
+import (
+	"fmt"
+	"sync"
+)
+
+// Index is an in-memory map of cluster topology for fault attribution.
+type Index struct {
+	mu sync.RWMutex
+
+	// device → pod: "gpu-3@node-a" → PodKey{ns, name}
+	deviceToPod map[string]PodKey
+
+	// pod → workload: PodKey → WorkloadInfo
+	podToWorkload map[PodKey]WorkloadInfo
+
+	// pod → devices: PodKey → ["gpu-0@node-a", "gpu-1@node-a"]
+	podDevices map[PodKey][]string
+
+	// node → devices: "node-a" → ["gpu-0", "gpu-1", ...]
+	nodeDevices map[string][]string
+
+	// Optional: pod → rank (empty if not available)
+	podRank map[PodKey]int
+}
+
+// PodKey uniquely identifies a pod.
+type PodKey struct {
+	Namespace string
+	Name      string
+}
+
+func (k PodKey) String() string {
+	return k.Namespace + "/" + k.Name
+}
+
+// WorkloadInfo describes the owner of a pod (PyTorchJob, Ray, Job, etc).
+type WorkloadInfo struct {
+	Kind      string // "PyTorchJob" / "RayCluster" / "Job" / "StatefulSet"
+	Name      string
+	Namespace string
+}
+
+func (w WorkloadInfo) String() string {
+	return w.Kind + "/" + w.Namespace + "/" + w.Name
+}
+
+// NewIndex creates an empty topology index.
+func NewIndex() *Index {
+	return &Index{
+		deviceToPod:   make(map[string]PodKey),
+		podToWorkload: make(map[PodKey]WorkloadInfo),
+		podDevices:    make(map[PodKey][]string),
+		nodeDevices:   make(map[string][]string),
+		podRank:       make(map[PodKey]int),
+	}
+}
+
+// SetDevicePod maps a device to its owning pod.
+// deviceID format: "gpu-3@node-a" or "npu-1@node-b"
+func (idx *Index) SetDevicePod(deviceID string, pod PodKey) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.deviceToPod[deviceID] = pod
+	idx.podDevices[pod] = append(idx.podDevices[pod], deviceID)
+}
+
+// SetPodWorkload maps a pod to its owner workload (from ownerReferences).
+func (idx *Index) SetPodWorkload(pod PodKey, workload WorkloadInfo) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.podToWorkload[pod] = workload
+}
+
+// SetPodRank records rank info for a pod (optional).
+func (idx *Index) SetPodRank(pod PodKey, rank int) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.podRank[pod] = rank
+}
+
+// SetNodeDevices records all devices on a node.
+func (idx *Index) SetNodeDevices(nodeID string, devices []string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.nodeDevices[nodeID] = devices
+}
+
+// GetPodByDevice returns the pod owning a device.
+func (idx *Index) GetPodByDevice(deviceID string) (PodKey, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	pod, ok := idx.deviceToPod[deviceID]
+	return pod, ok
+}
+
+// GetWorkloadByPod returns the workload owning a pod.
+func (idx *Index) GetWorkloadByPod(pod PodKey) (WorkloadInfo, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	wl, ok := idx.podToWorkload[pod]
+	return wl, ok
+}
+
+// GetWorkloadByDevice returns the workload owning a device (device→pod→workload).
+func (idx *Index) GetWorkloadByDevice(deviceID string) (WorkloadInfo, bool) {
+	pod, ok := idx.GetPodByDevice(deviceID)
+	if !ok {
+		return WorkloadInfo{}, false
+	}
+	return idx.GetWorkloadByPod(pod)
+}
+
+// GetRank returns the rank of a pod, or -1 if not set.
+func (idx *Index) GetRank(pod PodKey) int {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if rank, ok := idx.podRank[pod]; ok {
+		return rank
+	}
+	return -1
+}
+
+// GetDevicesByNode returns all devices on a node.
+func (idx *Index) GetDevicesByNode(nodeID string) []string {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.nodeDevices[nodeID]
+}
+
+// GetDevicesByPod returns all devices assigned to a pod.
+func (idx *Index) GetDevicesByPod(pod PodKey) []string {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.podDevices[pod]
+}
+
+// Attribution bundles full context for a device fault.
+type Attribution struct {
+	DeviceID  string
+	NodeID    string
+	Pod       PodKey
+	Workload  WorkloadInfo
+	Rank      int // -1 if not available
+}
+
+// Attribute builds full context for a device fault.
+func (idx *Index) Attribute(deviceID, nodeID string) (*Attribution, error) {
+	pod, ok := idx.GetPodByDevice(deviceID)
+	if !ok {
+		return &Attribution{DeviceID: deviceID, NodeID: nodeID, Rank: -1}, nil
+	}
+	workload, _ := idx.GetWorkloadByPod(pod) // ok if missing
+	rank := idx.GetRank(pod)
+	return &Attribution{
+		DeviceID: deviceID,
+		NodeID:   nodeID,
+		Pod:      pod,
+		Workload: workload,
+		Rank:     rank,
+	}, nil
+}
+
+// Stats returns index statistics for monitoring.
+func (idx *Index) Stats() map[string]int {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return map[string]int{
+		"devices":   len(idx.deviceToPod),
+		"pods":      len(idx.podToWorkload),
+		"workloads": countUnique(idx.podToWorkload),
+		"ranks":     len(idx.podRank),
+	}
+}
+
+func countUnique(m map[PodKey]WorkloadInfo) int {
+	seen := make(map[string]struct{})
+	for _, wl := range m {
+		seen[wl.String()] = struct{}{}
+	}
+	return len(seen)
+}
+
+// Clear resets the index (for rebuild).
+func (idx *Index) Clear() {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.deviceToPod = make(map[string]PodKey)
+	idx.podToWorkload = make(map[PodKey]WorkloadInfo)
+	idx.podDevices = make(map[PodKey][]string)
+	idx.nodeDevices = make(map[string][]string)
+	idx.podRank = make(map[PodKey]int)
+}
+
+// RemovePod clears all mappings for a deleted pod.
+func (idx *Index) RemovePod(pod PodKey) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	// Remove device→pod mappings
+	for _, deviceID := range idx.podDevices[pod] {
+		delete(idx.deviceToPod, deviceID)
+	}
+
+	delete(idx.podDevices, pod)
+	delete(idx.podToWorkload, pod)
+	delete(idx.podRank, pod)
+}
+
+// DeviceID constructs a globally unique device identifier.
+// Format: "gpu-3@node-a" or "npu-1@node-b"
+func DeviceID(deviceIndex int, nodeID, deviceType string) string {
+	return fmt.Sprintf("%s-%d@%s", deviceType, deviceIndex, nodeID)
+}
