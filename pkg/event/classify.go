@@ -225,7 +225,8 @@ func ClassifyProcState(raw string) ProcState {
 		return ProcZombie
 	case strings.Contains(t, "exit"), strings.Contains(t, "dead"), t == "x":
 		return ProcExit
-	case strings.Contains(t, "stall"), strings.Contains(t, "hang"), strings.Contains(t, "waiting"):
+	case strings.Contains(t, "stall"), strings.Contains(t, "hang"),
+		strings.Contains(t, "waiting"), strings.Contains(t, "timeout"):
 		return ProcStalled
 	case strings.Contains(t, "io_wait"), strings.Contains(t, "iowait"), t == "d":
 		return ProcIOWait
