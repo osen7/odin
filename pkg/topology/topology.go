@@ -29,6 +29,17 @@ type Index struct {
 
 	// Optional: pod → rank (empty if not available)
 	podRank map[PodKey]int
+
+	// pod → placement: which node, how many devices. Known from the K8s API
+	// alone, unlike the specific device indices.
+	podPlacement map[PodKey]Placement
+}
+
+// Placement is what the K8s API can tell us about a pod's accelerators: where
+// it runs and how many it holds — not which physical devices it was given.
+type Placement struct {
+	NodeID      string
+	DeviceCount int
 }
 
 // PodKey uniquely identifies a pod.
@@ -60,7 +71,37 @@ func NewIndex() *Index {
 		podDevices:    make(map[PodKey][]string),
 		nodeDevices:   make(map[string][]string),
 		podRank:       make(map[PodKey]int),
+		podPlacement:  make(map[PodKey]Placement),
 	}
+}
+
+// SetPodPlacement records which node a pod runs on and how many accelerators
+// it holds. Call SetDevicePod separately once real allocation data is available.
+func (idx *Index) SetPodPlacement(pod PodKey, nodeID string, deviceCount int) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.podPlacement[pod] = Placement{NodeID: nodeID, DeviceCount: deviceCount}
+}
+
+// GetPlacement returns a pod's node and device count.
+func (idx *Index) GetPlacement(pod PodKey) (Placement, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	p, ok := idx.podPlacement[pod]
+	return p, ok
+}
+
+// PodsOnNode returns every indexed pod placed on the given node.
+func (idx *Index) PodsOnNode(nodeID string) []PodKey {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	var out []PodKey
+	for pod, p := range idx.podPlacement {
+		if p.NodeID == nodeID {
+			out = append(out, pod)
+		}
+	}
+	return out
 }
 
 // SetDevicePod maps a device to its owning pod.
@@ -173,10 +214,13 @@ func (idx *Index) Stats() map[string]int {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return map[string]int{
-		"devices":   len(idx.deviceToPod),
-		"pods":      len(idx.podToWorkload),
-		"workloads": countUnique(idx.podToWorkload),
-		"ranks":     len(idx.podRank),
+		// devices counts only mappings we actually know, which stays 0 until an
+		// allocation-aware source fills them in.
+		"devices":    len(idx.deviceToPod),
+		"placements": len(idx.podPlacement),
+		"pods":       len(idx.podToWorkload),
+		"workloads":  countUnique(idx.podToWorkload),
+		"ranks":      len(idx.podRank),
 	}
 }
 
@@ -197,6 +241,7 @@ func (idx *Index) Clear() {
 	idx.podDevices = make(map[PodKey][]string)
 	idx.nodeDevices = make(map[string][]string)
 	idx.podRank = make(map[PodKey]int)
+	idx.podPlacement = make(map[PodKey]Placement)
 }
 
 // RemovePod clears all mappings for a deleted pod.
@@ -212,6 +257,7 @@ func (idx *Index) RemovePod(pod PodKey) {
 	delete(idx.podDevices, pod)
 	delete(idx.podToWorkload, pod)
 	delete(idx.podRank, pod)
+	delete(idx.podPlacement, pod)
 }
 
 // DeviceID constructs a globally unique device identifier.

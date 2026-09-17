@@ -7,20 +7,19 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // Builder constructs topology from K8s API.
 type Builder struct {
-	client kubernetes.Interface
+	client client.Client
 	index  *Index
 }
 
 // NewBuilder creates a topology builder.
-func NewBuilder(client kubernetes.Interface) *Builder {
+func NewBuilder(c client.Client) *Builder {
 	return &Builder{
-		client: client,
+		client: c,
 		index:  NewIndex(),
 	}
 }
@@ -30,13 +29,13 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 	b.index.Clear()
 
 	// Step 1: Get all pods with GPU/NPU requests
-	pods, err := b.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-	if err != nil {
+	podList := &corev1.PodList{}
+	if err := b.client.List(ctx, podList); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
 
-	for i := range pods.Items {
-		pod := &pods.Items[i]
+	for i := range podList.Items {
+		pod := &podList.Items[i]
 		if err := b.indexPod(pod); err != nil {
 			// Log but continue: partial topology better than none
 			continue
@@ -44,13 +43,13 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 	}
 
 	// Step 2: Get all nodes to build nodeDevices map
-	nodes, err := b.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
+	nodeList := &corev1.NodeList{}
+	if err := b.client.List(ctx, nodeList); err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
 
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
+	for i := range nodeList.Items {
+		node := &nodeList.Items[i]
 		b.indexNode(node)
 	}
 
@@ -88,16 +87,15 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 		return nil // no accelerators
 	}
 
-	// Map devices to pod (simplified: assume sequential allocation)
-	// TODO: Read actual allocation from device plugin checkpoint or kubelet API
-	for i := 0; i < int(gpuCount); i++ {
-		deviceID := DeviceID(i, nodeID, "gpu")
-		b.index.SetDevicePod(deviceID, podKey)
-	}
-	for i := 0; i < int(npuCount); i++ {
-		deviceID := DeviceID(i, nodeID, "npu")
-		b.index.SetDevicePod(deviceID, podKey)
-	}
+	// Record which node the pod runs on and how many devices it holds.
+	//
+	// We deliberately do NOT synthesize device IDs here. The K8s API says how
+	// many accelerators a pod requested, never which physical indices it got.
+	// Guessing sequential indices silently collides when two pods share a node
+	// — the second pod's "gpu-0" overwrites the first's. Real device→pod
+	// mapping must come from a source that knows the allocation: exporter
+	// metric labels (SetDevicePod) or the kubelet PodResources API.
+	b.index.SetPodPlacement(podKey, nodeID, int(gpuCount+npuCount))
 
 	// Extract workload from ownerReferences
 	if len(pod.OwnerReferences) > 0 {
