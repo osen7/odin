@@ -1,8 +1,15 @@
 # RBAC 配置：为 ark-hub 提供 Kubernetes API 权限
-# 
-# 权限说明：
-# - 必需: nodes(get/list/patch) + pods(get/list)，用于读取状态和节点污点操作
-# - 可选(启用自动隔离/驱逐才需要): pods(delete) + pods/eviction(create)
+#
+# 权限按代码实际调用给，不按"控制面大概需要什么"给。当前 Hub 是只读采集 +
+# 写 ArkIncident：
+# - nodes(get/list)       - 拓扑和抓取目标（agent/exporter 按节点 IP 抓）
+# - nodes/proxy(get)      - 经 API server 访问 kubelet 的 cAdvisor
+# - pods(get/list)        - 拓扑：pod→node、rank、UID
+# - PyTorchJob/RayJob(list) - 作业归属，范围内只有这两种
+# - arkincidents(create)  - Hub 唯一的输出路径
+#
+# 下面的 patch/delete/eviction 是给处置能力预留的，当前阶段 observe only，
+# 代码里没有任何调用点。保留但集中注明，比散落在各处无人知道能不能删要好。
 
 apiVersion: v1
 kind: ServiceAccount
@@ -21,16 +28,36 @@ metadata:
     app: ark-hub
     component: control-plane
 rules:
-  # Node 相关权限：查询和打污点
+  # Node：拓扑 + 抓取目标。Hub 从 Node 对象拿 IP 和 CPU 容量——容量取自
+  # API 而不是从 node_cpu_seconds_total 数出来，因为后者意味着每节点每次
+  # 抓取都要解析上千行 exposition。
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "patch"]
-  
-  # Pod 相关权限：查询必需；delete 仅自动驱逐时需要
+
+  # nodes/proxy：经 API server 访问 kubelet 的 cAdvisor。这样做是为了不给
+  # Ark 直连 kubelet 的权限、也不用固定 kubelet 的服务端证书——API server
+  # 已经持有那份信任。
+  - apiGroups: [""]
+    resources: ["nodes/proxy"]
+    verbs: ["get"]
+
+  # Pod：拓扑的核心。pod→node、rank 标签、UID（进程归属靠它）
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "delete"]
-  
+
+  # 训练作业 CRD。group/version 以集群 api-resources 实测为准：
+  # 这个集群是 kubeflow.org/v1alpha1 和 ray.io/v1。多写几个版本是为了
+  # 换集群时不至于静默拿不到作业——RBAC 里多列一个不存在的版本无害。
+  - apiGroups: ["kubeflow.org"]
+    resources: ["pytorchjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["ray.io"]
+    resources: ["rayjobs", "rayclusters"]
+    verbs: ["get", "list", "watch"]
+
+
   # Pod Eviction 权限：仅自动驱逐时需要（尊重 PDB）
   - apiGroups: ["policy"]
     resources: ["pods/eviction"]
@@ -40,6 +67,16 @@ rules:
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["get"]
+
+  # ArkIncident：Hub 唯一的输出路径。之前这里是空的，意味着每检测出一个
+  # 场景就吃一个 403——而 Hub 除此之外没有别的输出方式，所以那等于整个
+  # 检测结果全部丢失，且只在日志里留一行 create incident 失败。
+  - apiGroups: ["ark.io"]
+    resources: ["arkincidents"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["ark.io"]
+    resources: ["arkincidents/status"]
+    verbs: ["get", "update", "patch"]
 
   # Operator CRD 权限：监听和更新 ArkRemediationRequest
   - apiGroups: ["ark.io"]
