@@ -8,28 +8,19 @@ namespace: ark-system
 
 resources:
   - namespace.yaml
+  # ArkIncident 是 Hub 的输出类型。之前它不在这里,也没有清单文件——
+  # 也就是说 Hub 部上去之后每写一个 incident 都会失败。
+  - crd-ark-incident.yaml
   - crd-ark-remediation-request.yaml
   - rbac.yaml
   - hub-deployment.yaml
   - agent-daemonset.yaml
 
-# 可选：通过 ConfigMap 提供规则和探针脚本
-# configMapGenerator:
-#   - name: ark-rules
-#     files:
-#       - rules/gpu-oom.yaml
-#       - rules/network-stall.yaml
-#       - rules/workload-stalled.yaml
-#   - name: ark-probes
-#     files:
-#       - examples/ark-probe-nvml.py
-#       - examples/ark-probe-network.py
-
 # 可选：镜像替换（用于不同环境）
 # images:
 #   - name: ark-hub
 #     newName: registry.example.com/ark-hub
-#     newTag: v1.0.0
-#   - name: ark
-#     newName: registry.example.com/ark
-#     newTag: v1.0.0
+#     newTag: v0.1.0
+#   - name: ark-agent
+#     newName: registry.example.com/ark-agent
+#     newTag: v0.1.0

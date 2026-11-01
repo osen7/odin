@@ -1,61 +1,34 @@
-# Agent 专用 Dockerfile（包含探针脚本和规则）
-FROM rust:1.70-slim as builder
-
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# ark-agent 镜像。
+#
+# 运行阶段用 scratch 而不是 distroless 或 debian:slim:agent 读的全部是
+# 内核生成的文件,一个 shell、一个包管理器、一套 CA 证书对它都没有用处,
+# 而每一个都是以 hostPID 跑在每台 GPU 节点上的进程的额外攻击面。
+# 没有 libc 依赖,所以 CGO_ENABLED=0 的静态二进制可以直接跑在空镜像里。
+FROM golang:1.24 AS builder
 
 WORKDIR /build
 
-COPY Cargo.toml Cargo.toml
-COPY core/Cargo.toml core/Cargo.toml
-COPY agent/Cargo.toml agent/Cargo.toml
+# 先只拷依赖清单,这样改代码不会让模块下载缓存失效。
+COPY go.mod go.sum ./
+RUN go mod download
 
-COPY core core
-COPY agent agent
+COPY api api
+COPY pkg pkg
+COPY cmd cmd
 
-RUN cargo build --release -p ark
+# -s -w 去掉符号表和 DWARF:节点上没有调试器,保留它们只是把镜像做大。
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath -ldflags="-s -w" \
+    -o /ark-agent ./cmd/ark-agent
 
-FROM debian:bookworm-slim
+FROM scratch
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl3 \
-    python3 \
-    python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /ark-agent /ark-agent
 
-# 创建非 root 用户（但允许在特权模式下运行）
-RUN useradd -m -u 1000 ark
+# 65534 与 DaemonSet 的 runAsUser 一致。镜像里没有 /etc/passwd,所以
+# 这里只能是数字 uid——这也正是 runAsNonRoot 需要的形式。
+USER 65534:65534
 
-# 复制二进制文件
-COPY --from=builder /build/target/release/ark /opt/ark/ark
+EXPOSE 9101
 
-# 复制探针脚本（可选，也可以通过 ConfigMap 挂载）
-COPY examples/ark-probe-nvml.py /opt/ark/probes/
-COPY examples/ark-probe-network.py /opt/ark/probes/
-COPY examples/ark-probe-dummy.py /opt/ark/probes/
-
-# 复制规则文件（可选，也可以通过 ConfigMap 挂载）
-COPY rules /opt/ark/rules
-
-# 设置权限
-RUN chmod +x /opt/ark/ark && \
-    chmod +x /opt/ark/probes/*.py && \
-    chown -R ark:ark /opt/ark
-
-# 创建 IPC socket 目录
-RUN mkdir -p /var/run/ark && \
-    chown -R ark:ark /var/run/ark
-
-# 注意：在 Kubernetes 中，Agent 需要以特权模式运行
-# 因此这里不切换到非 root 用户，而是让 Kubernetes 的 securityContext 控制
-WORKDIR /opt/ark
-
-ENV PATH="/opt/ark:${PATH}"
-
-# 默认命令（可以通过 Kubernetes args 覆盖）
-ENTRYPOINT ["/opt/ark/ark"]
-CMD ["run"]
+ENTRYPOINT ["/ark-agent"]
