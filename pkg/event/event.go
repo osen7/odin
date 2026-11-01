@@ -121,6 +121,14 @@ type HWError struct {
 	Correctable bool         `json:"correctable"`
 	VendorCode  string       `json:"vendor_code,omitempty"` // "XID_48" / "NPU_ERR_0x123"
 	Detail      string       `json:"detail,omitempty"`
+
+	// Count is how many errors this event reports, for faults that arrive as a
+	// counter rather than as a notification. One event carrying a count of 40
+	// is not the same fact as forty events, and a detector that counts events
+	// instead of reading this cannot tell a burst from a slow scrape. Zero
+	// means the source did not count — a single Xid is one occurrence, not a
+	// quantity.
+	Count float64 `json:"count,omitempty"`
 }
 
 type HWErrorClass string

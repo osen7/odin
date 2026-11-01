@@ -7,11 +7,28 @@ import (
 	"github.com/osen7/ark-infra/pkg/topology"
 )
 
-// ECCBurstDetector finds devices with excessive correctable ECC errors.
+// ECCBurstDetector finds devices correcting ECC errors fast enough to suggest
+// the memory is degrading.
 //
-// Pattern: same device reports >= 10 correctable ECC within 10 minutes.
-// Action: Warning only, no automatic intervention (hardware still functional).
+// Pattern: one device accumulates eccBurstThreshold corrected errors across the
+// window. Action: Warning only — the hardware absorbed these, so nothing is
+// lost yet and there is nothing to intervene in.
+//
+// It sums each event's reported Count rather than counting events, because the
+// source reads a cumulative counter and reports how much it advanced. Counting
+// events instead would make the verdict depend on the scrape interval: the same
+// failing GPU would look ten times worse when scraped ten times as often, and a
+// single scrape reporting forty new errors would not register at all.
 type ECCBurstDetector struct{}
+
+// eccBurstThreshold is how many corrected errors in one window is too many.
+//
+// A number is needed here and there is no peer group to avoid it: ECC rates are
+// a property of one device's silicon, so a healthy neighbour proves nothing
+// about this one. 10 is deliberately low — these are corrected errors, the
+// report is a Warning, and the cost of being early is a maintenance ticket
+// while the cost of being late is an uncorrectable error mid-training.
+const eccBurstThreshold = 10
 
 func (d *ECCBurstDetector) Name() string {
 	return "ecc_burst"
@@ -37,8 +54,8 @@ func (d *ECCBurstDetector) Detect(events []*event.Event, topo *topology.Index) [
 
 	var scenes []*Scene
 	for deviceKey, devEvents := range deviceEvents {
-		if len(devEvents) < 10 {
-			continue // threshold: 10+ errors in window
+		if eccCount(devEvents) < eccBurstThreshold {
+			continue
 		}
 
 		scene := &Scene{
@@ -59,8 +76,8 @@ func (d *ECCBurstDetector) Detect(events []*event.Event, topo *topology.Index) [
 		}
 		scene.Nodes = []string{nodeID}
 
-		scene.RootCause = fmt.Sprintf("%s: %d correctable ECC errors, memory may be degrading",
-			deviceKey, len(devEvents))
+		scene.RootCause = fmt.Sprintf("%s: %.0f correctable ECC errors, memory may be degrading",
+			deviceKey, eccCount(devEvents))
 
 		// Attribution
 		attr, _ := topo.Attribute(deviceKey, nodeID)
@@ -81,4 +98,20 @@ func (d *ECCBurstDetector) Detect(events []*event.Event, topo *topology.Index) [
 	}
 
 	return scenes
+}
+
+// eccCount totals the errors a device's events report.
+//
+// An event whose Count is zero still counts as one error: not every source
+// counts, and treating an uncounted report as zero would make it invisible.
+func eccCount(events []*event.Event) float64 {
+	var total float64
+	for _, e := range events {
+		if n := e.Value.HWError.Count; n > 0 {
+			total += n
+			continue
+		}
+		total++
+	}
+	return total
 }
