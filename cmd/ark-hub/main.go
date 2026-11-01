@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/osen7/ark-infra/api/v1alpha1"
@@ -34,6 +35,7 @@ var (
 	dcgmAppLabel       = flag.String("dcgm-app", "nvidia-dcgm-exporter", "app= label for dcgm-exporter pods")
 	dcgmPort           = flag.Int("dcgm-port", 9400, "dcgm-exporter metrics port")
 	nodeExporterPort   = flag.Int("node-exporter-port", 9100, "node-exporter metrics port")
+	agentPort          = flag.Int("agent-port", 9101, "ark-agent events port on each node")
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 )
@@ -76,16 +78,34 @@ func run(ctx context.Context) error {
 	}
 	log.Printf("Topology built: %+v", topo.Stats())
 
-	// Setup sources
+	// Setup sources.
+	//
+	// They are collected into a slice of named scrapers rather than passed
+	// individually: the list had already grown to four, the per-source counting
+	// in the log line was computing cAdvisor's share by subtracting the others,
+	// and a disabled source needed its own nil check at the call site. A table
+	// makes "scrape each source, keep what worked" one loop.
 	dcgmSrc := source.NewDCGMSource(k8s, *dcgmNamespace, *dcgmAppLabel, *dcgmPort)
-	nodeExporterSrc := source.NewNodeExporterSource(k8s, *nodeExporterPort)
 
-	var cadvisorSrc *source.CAdvisorSource
+	scrapers := []scraper{
+		// DCGM takes topo because it resolves device→pod from the exporter's own
+		// labels; the others need no topology to parse.
+		{"dcgm", func(ctx context.Context, topo *topology.Index) ([]*event.Event, error) {
+			return dcgmSrc.Scrape(ctx, topo)
+		}},
+		{"node-exporter", ignoreTopo(source.NewNodeExporterSource(k8s, *nodeExporterPort).Scrape)},
+		// ark-agent carries what only a node-local process can read: RDMA port
+		// state from /sys and training-process state from /proc. Without this the
+		// agent has no reader and those two sources reach nothing.
+		{"agent", ignoreTopo(source.NewAgentSource(k8s, *agentPort).Scrape)},
+	}
+
 	if *cadvisorViaProxy {
-		cadvisorSrc, err = source.NewCAdvisorSource(k8s, config)
+		cadvisorSrc, err := source.NewCAdvisorSource(k8s, config)
 		if err != nil {
 			return fmt.Errorf("create cAdvisor source: %w (needs RBAC: get on nodes/proxy)", err)
 		}
+		scrapers = append(scrapers, scraper{"cadvisor", ignoreTopo(cadvisorSrc.Scrape)})
 	} else if *cadvisorKubeletURL != "" {
 		// Direct kubelet access path (requires TLS setup)
 		return fmt.Errorf("direct kubelet access not yet implemented")
@@ -126,46 +146,50 @@ func run(ctx context.Context) error {
 			}
 
 		case <-detectTicker.C:
-			if err := runDetection(ctx, k8s, dcgmSrc, nodeExporterSrc, cadvisorSrc, detectors, topo); err != nil {
+			if err := runDetection(ctx, k8s, scrapers, detectors, topo); err != nil {
 				log.Printf("detection failed: %v", err)
 			}
 		}
 	}
 }
 
-func runDetection(ctx context.Context, k8s client.Client, dcgmSrc *source.DCGMSource, nodeExporterSrc *source.NodeExporterSource, cadvisorSrc *source.CAdvisorSource, detectors []detector.Detector, topo *topology.Index) error {
+// scraper is one named source. The name exists for the log line: "scraped 400
+// events" is not actionable, "agent=0" on a cluster that should have 121 agents
+// is.
+type scraper struct {
+	name string
+	scrape
+}
+
+type scrape func(ctx context.Context, topo *topology.Index) ([]*event.Event, error)
+
+// ignoreTopo adapts a source that needs no topology to the common signature,
+// so the table has one shape instead of two.
+func ignoreTopo(f func(context.Context) ([]*event.Event, error)) scrape {
+	return func(ctx context.Context, _ *topology.Index) ([]*event.Event, error) {
+		return f(ctx)
+	}
+}
+
+func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper, detectors []detector.Detector, topo *topology.Index) error {
 	var allEvents []*event.Event
+	counts := make([]string, 0, len(scrapers))
 
-	// Scrape DCGM metrics from all nodes
-	dcgmEvents, err := dcgmSrc.Scrape(ctx, topo)
-	if err != nil {
-		log.Printf("DCGM scrape failed: %v", err)
-	} else {
-		allEvents = append(allEvents, dcgmEvents...)
-	}
-
-	// Scrape node-exporter (host-level: memory, CPU, disk, OOM kills)
-	nodeEvents, err := nodeExporterSrc.Scrape(ctx)
-	if err != nil {
-		log.Printf("node-exporter scrape failed: %v", err)
-	} else {
-		allEvents = append(allEvents, nodeEvents...)
-	}
-
-	// Scrape cAdvisor (per-container: memory, OOM, CPU throttling)
-	if cadvisorSrc != nil {
-		cadvisorEvents, err := cadvisorSrc.Scrape(ctx)
+	for _, s := range scrapers {
+		// Events are kept even when err is non-nil. Every source here returns
+		// partial results alongside a joined error, so "118 nodes reported, 3
+		// timed out" must not discard the 118.
+		got, err := s.scrape(ctx, topo)
 		if err != nil {
-			log.Printf("cAdvisor scrape failed: %v", err)
-		} else {
-			allEvents = append(allEvents, cadvisorEvents...)
+			log.Printf("%s scrape: %v", s.name, err)
 		}
+		allEvents = append(allEvents, got...)
+		counts = append(counts, fmt.Sprintf("%s=%d", s.name, len(got)))
 	}
 
 	if len(allEvents) > 0 {
-		log.Printf("Scraped %d events total (dcgm=%d node=%d cadvisor=%d)",
-			len(allEvents), len(dcgmEvents), len(nodeEvents),
-			len(allEvents)-len(dcgmEvents)-len(nodeEvents))
+		log.Printf("Scraped %d events total (%s)",
+			len(allEvents), strings.Join(counts, " "))
 	}
 
 	var allScenes []*detector.Scene
