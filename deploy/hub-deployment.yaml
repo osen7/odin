@@ -22,27 +22,19 @@ spec:
       - name: ark-hub
         image: ark-hub:latest  # 替换为实际的镜像地址，如 registry.example.com/ark-hub:v1.0.0
         imagePullPolicy: IfNotPresent
+        # 参数以 `ark-hub -h` 为准。之前这里写的 --ws-listen / --enable-operator
+        # 等等在二进制里一个都不存在，Go 的 flag 包遇到未定义参数直接退出，
+        # 也就是说这份清单原样部署的结果是 CrashLoopBackOff。
         args:
-          - "--ws-listen"
-          - "0.0.0.0:8080"
-          - "--http-listen"
-          - "0.0.0.0:8081"
-          - "--enable-k8s-controller"
-          # 启用 CRD Operator（声明式处置请求）
-          - "--enable-operator"
-          - "--operator-namespace"
-          - "ark-system"
-          - "--operator-poll-s"
-          - "15"
-          # 默认不添加 --allow-execute，保持 dry-run
-          # - "--allow-execute"
-        ports:
-        - name: websocket
-          containerPort: 8080
-          protocol: TCP
-        - name: http-api
-          containerPort: 8081
-          protocol: TCP
+          - "-agent-port=9101"        # 必须与 agent 的 -listen 端口一致
+          - "-dcgm-namespace=kube-system"
+          - "-dcgm-port=9400"
+          - "-node-exporter-port=9100"
+          - "-detect-interval=30s"
+          - "-topo-interval=5m"
+        # 没有 ports：Hub 目前不监听任何端口。它抓取各个 exporter 和 agent，
+        # 把结论写成 ArkIncident CRD，输出路径是 kube-apiserver 而不是 HTTP。
+        # 等 CLI/Web 需要查询接口时再加端口和 Service。
         resources:
           requests:
             memory: "256Mi"
@@ -50,40 +42,9 @@ spec:
           limits:
             memory: "512Mi"
             cpu: "500m"
-        livenessProbe:
-          httpGet:
-            path: /api/v1/ps
-            port: 8081
-          initialDelaySeconds: 30
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /api/v1/ps
-            port: 8081
-          initialDelaySeconds: 10
-          periodSeconds: 5
-        env:
-        - name: RUST_LOG
-          value: "info"
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: ark-hub
-  namespace: ark-system
-  labels:
-    app: ark-hub
-    component: control-plane
-spec:
-  type: ClusterIP
-  ports:
-  - name: websocket
-    port: 8080
-    targetPort: 8080
-    protocol: TCP
-  - name: http-api
-    port: 8081
-    targetPort: 8081
-    protocol: TCP
-  selector:
-    app: ark-hub
+        # 没有 httpGet 探针：Hub 不监听端口，没有可打的路径。进程活着就是
+        # 唯一能从外部观察到的健康信号，而这正是 kubelet 默认就在做的事，
+        # 所以这里不配探针，而不是配一个假的。
+        #
+        # 也没有 Service：没有端口可以暴露。原先那个 Service 指向 8080/8081
+        # 两个没人监听的端口，只会把 "连不上 Hub" 变成一个要排查的幻影问题。

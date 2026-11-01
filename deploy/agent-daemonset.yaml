@@ -1,3 +1,15 @@
+# ark-agent:每个节点一个,只读 /sys 和 /proc,在主机端口上提供事件给 Hub 抓取。
+#
+# 权限是按实测收紧的,不是按"数据面大概需要什么"猜的。agent 读的文件
+# (/sys/class/infiniband/*/ports/*/{state,hw_counters/*}、/proc/<pid>/{stat,status,cgroup})
+# 在目标机器上全部是 r--r--r--,用 uid 65534 实测可读。所以这里没有
+# privileged、没有 SYS_ADMIN/BPF/NET_ADMIN、没有 hostIPC,也不以 root 运行。
+# 代码路径里没有 ioctl、没有 ptrace、没有设备 reset、没有任何写操作——
+# 一个会扰动被测训练任务的诊断工具,比没有诊断更糟。
+#
+# 仍然需要的只有两样:hostPID(否则容器只看得见自己的进程,而要观测的是
+# 节点上训练进程的状态)和 hostNetwork(Hub 按节点 IP + 固定端口抓取,
+# 与 node-exporter、dcgm-exporter 同一套路)。
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -10,98 +22,108 @@ spec:
   selector:
     matchLabels:
       app: ark-agent
+  # 节点出问题时正是最需要 agent 的时候,所以滚动更新一次只动一个节点,
+  # 避免一次升级把整个集群的可观测性同时拿掉。
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
   template:
     metadata:
       labels:
         app: ark-agent
         component: data-plane
     spec:
-      # 必须使用 hostNetwork 和 hostPID 以访问宿主机进程和网络命名空间
-      hostNetwork: true
       hostPID: true
-      hostIPC: true
-      # 需要特权模式以挂载 eBPF 程序和访问内核资源
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # agent 只读 K8s 之外的内核文件,不访问 API server。
+      serviceAccountName: default
+      automountServiceAccountToken: false
+      # 优先级:agent 被驱逐就等于这个节点失去观测能力,而驱逐往往发生在
+      # 节点本身出状况时——恰好是最需要数据的时刻。
+      priorityClassName: system-node-critical
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
       containers:
       - name: ark-agent
-        image: ark:latest  # 替换为实际的镜像地址，如 registry.example.com/ark:v1.0.0
+        # 与 hub 分开的镜像名(hub 是 ark-hub:latest):两个二进制、两个
+        # Dockerfile,共用一个 tag 只会让其中一个被另一个的构建覆盖。
+        image: ark-agent:latest  # 替换为实际镜像,如 registry.example.com/ark-agent:v0.1.0
         imagePullPolicy: IfNotPresent
-        securityContext:
-          privileged: true
-          capabilities:
-            add:
-              - SYS_ADMIN
-              - NET_ADMIN
-              - BPF
-              - SYS_RESOURCE
+        # 入口由镜像的 ENTRYPOINT 定义,这里只给参数:在两处都写一遍
+        # 二进制路径,就等于留了一个可以互相矛盾的地方。
         args:
-          - "run"
-          - "--hub-url"
-          - "ws://ark-hub.ark-system.svc.cluster.local:8080"
-          - "--probe"
-          - "/opt/ark/probes/ark-probe-nvml.py"
+          - "-listen=:9101"
+          - "-interval=15s"
+          - "-sys-root=/host"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          privileged: false
+          capabilities:
+            drop: ["ALL"]
         env:
-        - name: RUST_LOG
-          value: "info"
-        - name: HOSTNAME
+        # 节点身份用 downward API,而不是 hostname:集群其余部分用
+        # Node 对象的名字称呼这台机器,hostname 不一定与之一致,而
+        # 两者不一致会让所有基于节点名的关联静默失效。
+        - name: NODE_NAME
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
-        # 挂载规则目录（可选，如果使用 ConfigMap）
+        ports:
+        - name: events
+          containerPort: 9101
+          hostPort: 9101
+          protocol: TCP
+        # /sys 和 /proc 挂在 /host 下,配合 -sys-root。两者都是 readOnly:
+        # 这是只读约束在内核层面的兜底,而不是只靠代码自觉。
         volumeMounts:
-        - name: rules
-          mountPath: /opt/ark/rules
+        - name: host-sys
+          mountPath: /host/sys
           readOnly: true
-        - name: probes
-          mountPath: /opt/ark/probes
+        - name: host-proc
+          mountPath: /host/proc
           readOnly: true
-        # 挂载 IPC socket 目录（Unix Domain Socket）
-        - name: ipc-socket
-          mountPath: /var/run/ark
         resources:
           requests:
-            memory: "128Mi"
-            cpu: "50m"
+            memory: "64Mi"
+            cpu: "20m"
           limits:
-            memory: "256Mi"
-            cpu: "200m"
-        # 健康检查：检查进程是否运行
+            # 内存上限按实测给:一个节点 8 个 RDMA 口加一把训练进程是几百条
+            # 事件,远不到 1 MiB。限制存在的意义是节点内存压力时 agent 不会
+            # 成为压垮它的那一份。CPU 不设上限会让 agent 在节点繁忙时抢占
+            # 训练任务的时间片,所以也给上。
+            memory: "128Mi"
+            cpu: "100m"
+        # 探针直接打 /healthz,不再 pgrep。pgrep 只能回答"进程还在",
+        # 而真正的失效模式是进程活着但采集循环卡死——/healthz 判断的是
+        # 循环还在转(连续三个周期没有新读数即为不健康)。
         livenessProbe:
-          exec:
-            command:
-              - /bin/sh
-              - -c
-              - "pgrep -f 'ark run' > /dev/null"
-          initialDelaySeconds: 30
-          periodSeconds: 10
-          timeoutSeconds: 5
-        readinessProbe:
-          exec:
-            command:
-              - /bin/sh
-              - -c
-              - "test -S /var/run/ark/ark.sock || pgrep -f 'ark run' > /dev/null"
+          httpGet:
+            path: /healthz
+            port: events
           initialDelaySeconds: 10
-          periodSeconds: 5
-          timeoutSeconds: 3
+          periodSeconds: 20
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: events
+          initialDelaySeconds: 2
+          periodSeconds: 10
       volumes:
-      # 规则文件（可选，通过 ConfigMap 提供）
-      - name: rules
-        configMap:
-          name: ark-rules
-          optional: true
-      # 探针脚本（可选，通过 ConfigMap 提供）
-      - name: probes
-        configMap:
-          name: ark-probes
-          optional: true
-      # IPC socket 目录（使用 hostPath 以便在宿主机上持久化）
-      - name: ipc-socket
+      - name: host-sys
         hostPath:
-          path: /var/run/ark
-          type: DirectoryOrCreate
-      # 容忍所有节点（包括 master）
+          path: /sys
+          type: Directory
+      - name: host-proc
+        hostPath:
+          path: /proc
+          type: Directory
+      # 容忍一切污点:一个节点被打上污点不代表它不会跑训练任务,
+      # 更不代表它不会坏。
       tolerations:
-      - effect: NoSchedule
-        operator: Exists
-      - effect: NoExecute
-        operator: Exists
+      - operator: Exists

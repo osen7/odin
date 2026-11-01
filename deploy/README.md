@@ -93,33 +93,43 @@ kubectl get arkremediationrequests sample-node-remediation -n ark-system -o yaml
 ### Agent DaemonSet
 
 - **运行模式**: 每个节点一个 Pod
-- **特权要求**:
-  - `hostNetwork: true` - 访问宿主机网络命名空间
-  - `hostPID: true` - 访问宿主机进程命名空间
-  - `privileged: true` - 挂载 eBPF 程序
-  - `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_BPF` - 内核级操作权限
-- **IPC Socket**: `/var/run/ark/ark.sock`（宿主机路径）
-- **资源限制**: 128Mi-256Mi 内存，50m-200m CPU
+- **职责**: 只采集必须在节点本地读取的数据——`/sys` 里的 RDMA 端口状态与计数器、
+  `/proc` 里训练进程的状态。Hub 能通过网络抓到的（DCGM、node-exporter、cAdvisor）
+  都留在 Hub,不进 agent。
+- **数据流向**: agent 在 `:9101/events` 上提供事件,由 **Hub 主动抓取**,
+  agent 不向 Hub 推送。与 node-exporter、dcgm-exporter 同一套路。
+- **权限要求**（按实测收紧,不是按"数据面大概需要什么"估的）:
+  - `hostPID: true` - 否则容器只看得见自己的进程
+  - `hostNetwork: true` - Hub 按节点 IP + 固定端口抓取
+  - 不需要 `privileged`,不需要 `SYS_ADMIN`/`NET_ADMIN`/`BPF`,不以 root 运行
+    （`runAsUser: 65534`,`capabilities.drop: [ALL]`）。agent 读的那些文件在
+    目标机器上都是 `r--r--r--`,已用 uid 65534 实测可读。
+- **只读**: 代码路径里没有 ioctl、没有 ptrace、没有设备 reset、没有写操作;
+  `/sys` 和 `/proc` 以 `readOnly` 挂载作为内核层面的兜底。
+- **资源限制**: 64Mi-128Mi 内存，20m-100m CPU
 
 ## 🔧 配置自定义
 
-### 修改 Hub 地址
+### 修改采集与抓取间隔
 
-编辑 `agent-daemonset.yaml`，修改 `--hub-url` 参数：
+agent 不需要配 Hub 地址——是 Hub 来抓它。两边各有一个间隔：
 
 ```yaml
+# agent-daemonset.yaml：agent 多久读一次 /sys 和 /proc
 args:
-  - "run"
-  - "--hub-url"
-  - "ws://your-hub-service:8080"  # 修改这里
+  - "-interval=15s"
 ```
 
-### 添加规则和探针
+```yaml
+# hub-deployment.yaml：Hub 多久抓一次、多久跑一遍检测
+args:
+  - "-agent-port=9101"      # 与 agent 的 -listen 端口一致
+  - "-detect-interval=30s"
+```
 
-1. 取消注释 `kustomization.yaml` 中的 `configMapGenerator`
-2. 将规则文件添加到 `rules/` 目录
-3. 将探针脚本添加到 `examples/` 目录
-4. 重新应用：`kubectl apply -k deploy/`
+改 agent 端口时两处要一起改，否则 Hub 会抓到一个没人监听的端口。
+
+改完重新应用：`kubectl apply -k deploy/`
 
 ### 镜像配置
 
@@ -140,23 +150,22 @@ images:
 ### Hub 镜像
 
 ```bash
-# 在项目根目录
+# 从仓库根目录构建（Dockerfile 里的 COPY 是相对根目录的）
 docker build -t ark-hub:latest -f deploy/Dockerfile.hub .
-# 或使用多阶段构建
-docker build -t ark-hub:v1.0.0 \
-  --build-arg BINARY=ark-hub \
-  -f deploy/Dockerfile .
 ```
+
+运行阶段是 `distroless/static`，不是 `scratch`：Hub 要用 HTTPS 连
+kube-apiserver，需要一套 CA 证书。
 
 ### Agent 镜像
 
 ```bash
-docker build -t ark:latest -f deploy/Dockerfile.agent .
-# 或
-docker build -t ark:v1.0.0 \
-  --build-arg BINARY=ark \
-  -f deploy/Dockerfile .
+# 从仓库根目录构建（Dockerfile 里的 COPY 是相对根目录的）
+docker build -t ark-agent:latest -f deploy/Dockerfile.agent .
 ```
+
+运行阶段是 `scratch`：agent 读的全是内核生成的文件，一个 shell、一个包管理器
+对它都没有用处，而每一个都是以 `hostPID` 跑在每台 GPU 节点上的进程的额外攻击面。
 
 ## 📊 使用示例
 
@@ -171,16 +180,22 @@ ark cluster ps --hub http://localhost:8081
 ark cluster why job-1234 --hub http://localhost:8081
 ```
 
-### 在 Pod 中使用 ark CLI
+### 直接看某个节点的 agent 在报什么
+
+`kubectl exec` 对 agent 没用——镜像是 `scratch`，里面没有 shell。agent 用
+`hostNetwork`，所以在节点上直接 curl 它的端口即可：
 
 ```bash
-# 进入 Agent Pod
-kubectl exec -it -n ark-system $(kubectl get pod -n ark-system -l app=ark-agent -o jsonpath='{.items[0].metadata.name}') -- /bin/sh
+# 在节点上（agent 走 hostNetwork，端口就在宿主机上）
+curl -s http://127.0.0.1:9101/events | jq '.count, .reads, .read_at'
+curl -s http://127.0.0.1:9101/healthz
 
-# 使用本地 IPC
-/opt/ark/ark ps
-/opt/ark/ark why <PID>
+# 按事件类型看分布，确认两个源都在出数
+curl -s http://127.0.0.1:9101/events | jq '[.events[].event_type] | group_by(.) | map({(.[0]): length}) | add'
 ```
+
+`count: 0` 不等于故障：一台没有 RDMA 硬件、也没在跑训练的节点报 0 条是对的。
+要区分"安静"和"坏了"，看 `reads` 有没有在涨、`read_at` 是否还在推进。
 
 ## ⚠️ 安全注意事项
 
@@ -209,25 +224,40 @@ kubectl describe pod -n ark-system -l app=ark-hub
 kubectl logs -n ark-system -l app=ark-hub
 ```
 
-### Agent 无法连接 Hub
+### Hub 抓不到 agent
+
+方向别搞反：是 Hub 去抓 agent，不是 agent 连 Hub。所以先看 Hub 日志里的分项计数：
 
 ```bash
-# 检查 Hub Service
-kubectl get svc -n ark-system ark-hub
-
-# 检查 DNS 解析
-kubectl run -it --rm debug --image=busybox --restart=Never -- nslookup ark-hub.ark-system.svc.cluster.local
-
-# 检查网络连通性
-kubectl exec -n ark-system -l app=ark-agent -- wget -O- http://ark-hub.ark-system.svc.cluster.local:8081/api/v1/ps
+kubectl logs -n ark-system -l app=ark-hub --tail=50 | grep Scraped
+# Scraped 4821 events total (dcgm=3600 node-exporter=1181 agent=40 cadvisor=0)
 ```
 
-### Agent 无法访问宿主机进程
+`agent=0` 而集群有 121 个节点，说明抓取失败而不是节点安静，日志里会跟一行
+`agent scrape: ...`。常见原因按概率排：
 
-确保 DaemonSet 配置了：
-- `hostPID: true`
-- `hostNetwork: true`
-- `privileged: true`
+```bash
+# 1. agent 没起来
+kubectl get ds -n ark-system ark-agent
+kubectl get pods -n ark-system -l app=ark-agent -o wide | grep -v Running
+
+# 2. 端口不一致：agent 的 -listen 和 Hub 的 -agent-port 必须是同一个
+kubectl get ds -n ark-system ark-agent -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
+kubectl get deploy -n ark-system ark-hub -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
+
+# 3. Hub 到节点 IP 的 9101 不通（NetworkPolicy / 安全组）
+#    agent 走 hostNetwork，Hub 用的是 Node 对象上的 IP
+kubectl get nodes -o custom-columns=NAME:.metadata.name,IP:.status.addresses[0].address
+```
+
+### Agent 只看得见自己的进程
+
+`process.state` 事件为 0 而节点上确实在跑训练，先确认 `hostPID: true` 还在。
+不需要 `privileged`：agent 读的 `/proc/<pid>/{stat,status,cgroup}` 都是
+`r--r--r--`，uid 65534 实测可读。
+
+另一种情况是 agent 读到了进程但按 cgroup 过滤掉了——这是刻意的，只有
+容器内的 pod 进程在范围内，节点上其他用户的 python 进程不算。
 
 ## 📚 相关文档
 

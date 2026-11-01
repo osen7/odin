@@ -1,50 +1,29 @@
-# Hub 专用 Dockerfile
-FROM rust:1.70-slim as builder
-
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# ark-hub 镜像。
+#
+# 与 agent 不同,这里不能用 scratch:Hub 要用 HTTPS 连 kube-apiserver,
+# 需要一套 CA 证书。distroless/static 带了证书和 /etc/passwd 里的 nonroot
+# 用户,除此之外同样没有 shell、没有包管理器。
+FROM golang:1.24 AS builder
 
 WORKDIR /build
 
-COPY Cargo.toml Cargo.toml
-COPY core/Cargo.toml core/Cargo.toml
-COPY hub/Cargo.toml hub/Cargo.toml
+COPY go.mod go.sum ./
+RUN go mod download
 
-COPY core core
-COPY hub hub
+COPY api api
+COPY pkg pkg
+COPY cmd cmd
 
-RUN cargo build --release -p ark-hub
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath -ldflags="-s -w" \
+    -o /ark-hub ./cmd/ark-hub
 
-FROM debian:bookworm-slim
+FROM gcr.io/distroless/static-debian12:nonroot
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /ark-hub /ark-hub
 
-# 创建非 root 用户
-RUN useradd -m -u 1000 ark
+USER nonroot:nonroot
 
-# 复制二进制文件
-COPY --from=builder /build/target/release/ark-hub /opt/ark/ark-hub
-
-# 设置权限
-RUN chmod +x /opt/ark/ark-hub && \
-    chown -R ark:ark /opt/ark
-
-WORKDIR /opt/ark
-
-ENV PATH="/opt/ark:${PATH}"
-
-# 暴露端口
-EXPOSE 8080 8081
-
-# 切换到非 root 用户
-USER ark
-
-# 入口点
-ENTRYPOINT ["/opt/ark/ark-hub"]
-CMD ["--ws-listen", "0.0.0.0:8080", "--http-listen", "0.0.0.0:8081"]
+# 不 EXPOSE 任何端口:Hub 不监听。它抓取各 exporter 和 agent,把结论写成
+# ArkIncident CRD,输出路径是 kube-apiserver。
+ENTRYPOINT ["/ark-hub"]
