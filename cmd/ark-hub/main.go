@@ -40,6 +40,14 @@ var (
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 )
 
+// arkFallbackNamespace holds incidents that belong to no workload yet.
+//
+// It is Ark's own namespace rather than default: a device fault with no
+// attribution is an operator's problem, and operators look where Ark runs. It
+// also keeps Ark from writing objects into a namespace it was never given a
+// reason to touch.
+const arkFallbackNamespace = "ark-system"
+
 func main() {
 	flag.Parse()
 
@@ -208,7 +216,9 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper, de
 	for _, scene := range allScenes {
 		incident := sceneToIncident(scene)
 		if err := k8s.Create(ctx, incident); err != nil {
-			log.Printf("create incident %s: %v", incident.Name, err)
+			// scene.ID, not incident.Name: with GenerateName the name is
+			// assigned by the API server, so on failure there is none to log.
+			log.Printf("create incident for %s: %v", scene.ID, err)
 			continue
 		}
 		log.Printf("Created incident: %s (%s)", incident.Name, scene.ID)
@@ -217,11 +227,69 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper, de
 	return nil
 }
 
+// dns1123Prefix makes a scene ID usable as a GenerateName.
+//
+// Scene IDs are written for humans reading logs and use underscores
+// (ecc_correctable_burst). Object names are RFC 1123 subdomains, which exclude
+// underscores, so the API server rejects the create with a 422 — verified
+// against a live cluster, where every one of Ark's three scene IDs failed. The
+// detector's spelling is the right one for its own purpose, so the conversion
+// belongs here, at the boundary, rather than in the scene ID.
+func dns1123Prefix(id string) string {
+	out := make([]byte, 0, len(id))
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+			out = append(out, c)
+		case c >= 'A' && c <= 'Z':
+			out = append(out, c+('a'-'A'))
+		default:
+			out = append(out, '-')
+		}
+	}
+	// A name must start and end with an alphanumeric, and GenerateName supplies
+	// the trailing character itself. A leading dash would still be rejected.
+	for len(out) > 0 && out[0] == '-' {
+		out = out[1:]
+	}
+	if len(out) == 0 {
+		return "incident"
+	}
+	// 253 is the subdomain limit and the API server appends a 5-char suffix;
+	// truncating here is better than a reject for a scene ID someone made long.
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return string(out)
+}
+
+// incidentNamespace puts the incident where the affected job lives.
+//
+// The person who needs to see it has access to the training job's namespace,
+// not necessarily to ark-system, and `kubectl get incidents` in their own
+// namespace should show the ones that concern them. A scene with no workload
+// attribution is a node- or device-level fault with no owner yet; those go to
+// arkFallbackNamespace, where Ark itself runs.
+func incidentNamespace(scene *detector.Scene) string {
+	for _, wl := range scene.Workloads {
+		if wl.Namespace != "" {
+			return wl.Namespace
+		}
+	}
+	for _, pod := range scene.Pods {
+		if pod.Namespace != "" {
+			return pod.Namespace
+		}
+	}
+	return arkFallbackNamespace
+}
+
 func sceneToIncident(scene *detector.Scene) *v1alpha1.ArkIncident {
 	incident := &v1alpha1.ArkIncident{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: fmt.Sprintf("ark-%s-", scene.ID),
-			Namespace:    "default", // TODO: smarter namespace selection
+			GenerateName: fmt.Sprintf("ark-%s-", dns1123Prefix(scene.ID)),
+			Namespace:    incidentNamespace(scene),
 		},
 		Spec: v1alpha1.ArkIncidentSpec{
 			Scene:         scene.ID,
