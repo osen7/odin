@@ -25,6 +25,12 @@ type DCGMSource struct {
 	exporterNS  string
 	exporterApp string // label selector value for app=<this>
 	port        int
+
+	// counters turns DCGM's cumulative error totals into per-scrape deltas.
+	// Without it an ECC total is read as a rate: a GPU that has ever passed
+	// the threshold reports a fault on every scrape for the lifetime of the
+	// driver, whether or not anything is still going wrong.
+	counters *counterCache
 }
 
 // NewDCGMSource creates a source that scrapes dcgm-exporter pods. The typical
@@ -36,6 +42,7 @@ func NewDCGMSource(c client.Client, namespace, appLabel string, port int) *DCGMS
 		exporterNS:  namespace,
 		exporterApp: appLabel,
 		port:        port,
+		counters:    newCounterCache(),
 	}
 }
 
@@ -66,7 +73,7 @@ func (s *DCGMSource) Scrape(ctx context.Context, topo *topology.Index) ([]*event
 			continue
 		}
 
-		scraped := parsePrometheusText(resp.Body, nodeID, now)
+		scraped := s.parseMetrics(resp.Body, nodeID, now)
 		resp.Body.Close()
 
 		// Update topo with device→pod mappings from exporter labels.
@@ -85,7 +92,16 @@ func (s *DCGMSource) Scrape(ctx context.Context, topo *topology.Index) ([]*event
 
 // parsePrometheusText reads text-format Prometheus metrics and extracts XID
 // and ECC events. Only returns events for metrics that changed (non-zero delta).
+// parsePrometheusText parses without any counter history, so cumulative error
+// totals are reported on their absolute value alone. Used by tests that are
+// checking the parse rather than the delta; the Hub always goes through
+// DCGMSource.parseMetrics.
 func parsePrometheusText(r io.Reader, nodeID string, ts time.Time) []*event.Event {
+	return (&DCGMSource{counters: newCounterCache()}).parseMetrics(r, nodeID, ts)
+}
+
+// parseMetrics reads text-format Prometheus metrics into Events.
+func (s *DCGMSource) parseMetrics(r io.Reader, nodeID string, ts time.Time) []*event.Event {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 256*1024), 512*1024) // handle long label lines
 
@@ -208,40 +224,41 @@ func parsePrometheusText(r io.Reader, nodeID string, ts time.Time) []*event.Even
 			})
 
 		case "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL":
-			// Single-bit errors (correctable).
+			// Single-bit errors, correctable, cumulative since driver load.
 			//
-			// KNOWN WRONG, and left wrong deliberately until it can be fixed
-			// properly. This is a cumulative total since driver load, not a
-			// rate: once a GPU has ever passed 100 it emits an event on every
-			// scrape for the lifetime of the driver. ECCBurstDetector then
-			// counts those events and fires at 10, so a GPU with 101 lifetime
-			// SBEs produces an incident every five minutes forever.
+			// The delta is the finding, not the total. A total says a GPU
+			// corrected some errors at some point in the last ninety days,
+			// which is true of healthy hardware and actionable on none of it.
+			// The delta says errors are being corrected right now, which is
+			// what memory starting to fail looks like.
 			//
-			// The fix is a counterCache keyed on device+metric, the same one
-			// NodeExporterSource and RDMASource already use to turn a counter
-			// into a delta — DCGMSource is the only source without one. That
-			// changes the detector's input from "how many events" to "how much
-			// it advanced", so both sides have to move together, and this
-			// change is already large enough.
+			// Reading the total directly is what made this wrong before: a GPU
+			// with 101 lifetime SBEs cleared the threshold on every scrape
+			// forever, and ECCBurstDetector counting ten of those events
+			// produced an incident every five minutes for a GPU that was no
+			// longer degrading.
 			//
-			// Latent right now rather than firing: all 32 GPUs sampled on this
-			// cluster read 0.
-			if value > 100 {
-				hwErr := &event.HWError{
-					Class:       event.HWClassECCCorrectable,
-					Severity:    event.SeverityWarning,
-					Scope:       event.ScopeDevice,
-					Correctable: true,
-					Detail:      fmt.Sprintf("%.0f SBE errors", value),
-				}
+			// counterCache yields nothing on first sight or on a decrease, so
+			// a driver reload re-baselines instead of reporting its whole
+			// history as new damage.
+			delta, ok := s.counters.Delta(deviceID+"/ecc_sbe", value)
+			if ok && delta > 0 {
 				events = append(events, &event.Event{
 					TS:       uint64(ts.UnixMilli()),
 					Kind:     event.KindErrorHW,
 					Source:   "dcgm",
 					EntityID: deviceID,
 					Value: event.Value{
-						Kind:    event.ValueHWError,
-						HWError: hwErr,
+						Kind: event.ValueHWError,
+						HWError: &event.HWError{
+							Class:       event.HWClassECCCorrectable,
+							Severity:    event.SeverityWarning,
+							Scope:       event.ScopeDevice,
+							Correctable: true,
+							Count:       delta,
+							Detail: fmt.Sprintf("%.0f new SBE errors (%.0f lifetime)",
+								delta, value),
+						},
 					},
 					NodeID:    nodeID,
 					PodName:   podName,

@@ -1,6 +1,7 @@
 package detector_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osen7/ark-infra/pkg/detector"
@@ -82,10 +83,10 @@ func TestHWFaultDetector_IgnoresAppFaults(t *testing.T) {
 	topo := topology.NewIndex()
 	events := []*event.Event{
 		makeHWEvent(1000, "node-a", "gpu-0", event.HWError{
-			Class:       event.HWClassAppFault,
-			Severity:    event.SeverityWarning,
-			Scope:       event.ScopeApp,
-			VendorCode:  "XID_13",
+			Class:      event.HWClassAppFault,
+			Severity:   event.SeverityWarning,
+			Scope:      event.ScopeApp,
+			VendorCode: "XID_13",
 		}),
 	}
 
@@ -161,5 +162,76 @@ func TestECCBurstDetector_PerDevice(t *testing.T) {
 	}
 	if len(scenes[0].Events) != 10 {
 		t.Errorf("evidence count: got %d, want 10", len(scenes[0].Events))
+	}
+}
+
+// eccEvent is one corrected-ECC report carrying a count, as DCGMSource emits
+// after turning the cumulative counter into a delta.
+func eccEvent(ts uint64, device, node string, count float64) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindErrorHW,
+		Source:   "dcgm",
+		EntityID: device,
+		NodeID:   node,
+		Value: event.Value{
+			Kind: event.ValueHWError,
+			HWError: &event.HWError{
+				Class:       event.HWClassECCCorrectable,
+				Severity:    event.SeverityWarning,
+				Scope:       event.ScopeDevice,
+				Correctable: true,
+				Count:       count,
+			},
+		},
+	}
+}
+
+// One scrape reporting 40 new corrections is a burst. Counting events instead
+// of summing counts would see a single event and dismiss it, which is the bug
+// this detector had: the verdict depended on how often the source was scraped.
+func TestECCBurst_SumsCountsNotEvents(t *testing.T) {
+	topo := topology.NewIndex()
+
+	one := []*event.Event{eccEvent(1000, "gpu-3", "node-a", 40)}
+	scenes := (&detector.ECCBurstDetector{}).Detect(one, topo)
+	if len(scenes) != 1 {
+		t.Fatalf("40 errors in one event: got %d scenes, want 1", len(scenes))
+	}
+	if !strings.Contains(scenes[0].RootCause, "40") {
+		t.Errorf("RootCause = %q, want it to report 40 errors", scenes[0].RootCause)
+	}
+
+	// The same 40 errors spread over four scrapes must reach the same verdict.
+	// A failing GPU does not become healthy because the scrape interval changed.
+	var spread []*event.Event
+	for i := 0; i < 4; i++ {
+		spread = append(spread, eccEvent(uint64(1000+i*30000), "gpu-3", "node-a", 10))
+	}
+	if got := (&detector.ECCBurstDetector{}).Detect(spread, topo); len(got) != 1 {
+		t.Errorf("40 errors across 4 scrapes: got %d scenes, want 1", len(got))
+	}
+}
+
+// Below the threshold is background noise on healthy hardware.
+func TestECCBurst_BelowThresholdSilent(t *testing.T) {
+	events := []*event.Event{
+		eccEvent(1000, "gpu-3", "node-a", 4),
+		eccEvent(2000, "gpu-3", "node-a", 5),
+	}
+	if scenes := (&detector.ECCBurstDetector{}).Detect(events, topology.NewIndex()); len(scenes) != 0 {
+		t.Errorf("9 errors produced %d scenes, want 0", len(scenes))
+	}
+}
+
+// A source that reports a fault without counting it must still register. Zero
+// is "did not count", not "no errors".
+func TestECCBurst_UncountedEventsCountAsOne(t *testing.T) {
+	var events []*event.Event
+	for i := 0; i < 10; i++ {
+		events = append(events, eccEvent(uint64(1000+i*1000), "gpu-3", "node-a", 0))
+	}
+	if scenes := (&detector.ECCBurstDetector{}).Detect(events, topology.NewIndex()); len(scenes) != 1 {
+		t.Errorf("10 uncounted events: got %d scenes, want 1", len(scenes))
 	}
 }

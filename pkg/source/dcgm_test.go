@@ -143,20 +143,41 @@ func TestParse_DBE_Uncorrectable(t *testing.T) {
 	}
 }
 
-// Single-bit ECC is absorbed by hardware. Low counts are normal background and
-// must not emit; only a high rate is worth surfacing, and only as a warning.
-func TestParse_SBE_ThresholdAndCorrectable(t *testing.T) {
-	low := "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{" + realLabels + "} 42\n"
-	if events := parseOne(t, low); len(events) != 0 {
-		t.Errorf("42 SBE produced %d events, want 0 (below threshold)", len(events))
+// Single-bit ECC is absorbed by hardware and the counter is cumulative since
+// driver load, so the advance is the finding and the total is not. A GPU with
+// 5000 lifetime corrections that is no longer correcting anything is healthy
+// hardware with a long history; one correcting 40 since the last scrape is
+// memory starting to fail.
+func TestParse_SBE_ReportsAdvanceNotTotal(t *testing.T) {
+	s := &DCGMSource{counters: newCounterCache()}
+	line := func(v string) string {
+		return "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{" + realLabels + "} " + v + "\n"
+	}
+	parse := func(v string) []*event.Event {
+		return s.parseMetrics(strings.NewReader(line(v)), "xj-gnode-60-083", time.Now())
 	}
 
-	high := "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{" + realLabels + "} 5000\n"
-	events := parseOne(t, high)
+	// First sight of a large total says nothing: these errors were corrected
+	// at some unknown time, possibly months ago.
+	if events := parse("5000"); len(events) != 0 {
+		t.Errorf("first observation of a lifetime total produced %d events, want 0", len(events))
+	}
+
+	// Unchanged. The GPU has 5000 lifetime corrections and is not degrading.
+	// This is the case that used to fire on every scrape forever.
+	if events := parse("5000"); len(events) != 0 {
+		t.Errorf("a static counter produced %d events, want 0", len(events))
+	}
+
+	// Now it advanced.
+	events := parse("5040")
 	if len(events) != 1 {
-		t.Fatalf("5000 SBE: got %d events, want 1", len(events))
+		t.Fatalf("40 new SBEs: got %d events, want 1", len(events))
 	}
 	hw := events[0].Value.HWError
+	if hw.Count != 40 {
+		t.Errorf("Count = %v, want 40 — the detector sums this, so the total would overstate it 125x", hw.Count)
+	}
 	if !hw.Correctable {
 		t.Error("SBE must be marked correctable")
 	}
@@ -165,6 +186,21 @@ func TestParse_SBE_ThresholdAndCorrectable(t *testing.T) {
 	}
 	if hw.Class != event.HWClassECCCorrectable {
 		t.Errorf("class: got %s, want ecc_correctable", hw.Class)
+	}
+	// Both numbers belong in the text: the delta is the finding, the lifetime
+	// total is the context a human wants before replacing hardware.
+	if !strings.Contains(hw.Detail, "40") || !strings.Contains(hw.Detail, "5040") {
+		t.Errorf("Detail = %q, want both the advance and the lifetime total", hw.Detail)
+	}
+
+	// A driver reload resets the counter. The pre-reset history is unknowable,
+	// so re-baseline and report nothing rather than claiming a huge decrease
+	// or a fresh burst.
+	if events := parse("3"); len(events) != 0 {
+		t.Errorf("a counter reset produced %d events, want 0", len(events))
+	}
+	if events := parse("13"); len(events) != 1 || events[0].Value.HWError.Count != 10 {
+		t.Errorf("after a reset the next advance must be 10: %+v", events)
 	}
 }
 
