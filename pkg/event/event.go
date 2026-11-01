@@ -25,6 +25,36 @@ const (
 	KindTopoLinkDown  Kind = "topo.link_down"
 	KindIntentRun     Kind = "intent.run"
 	KindActionExec    Kind = "action.exec"
+
+	// Host-level facts from node-exporter. Distinct from the Kinds above,
+	// which describe accelerators: ByteRobust's incident table (SOSP'25) puts
+	// CPU Overload at 11.0% and CPU OOM at 10.1% of explicit failures, while
+	// every GPU hardware class stays under 1%. Host memory is not a footnote
+	// to GPU memory.
+	KindHostMem  Kind = "host.mem"
+	KindHostCPU  Kind = "host.cpu"
+	KindHostDisk Kind = "host.disk"
+	KindHostOOM  Kind = "host.oom"
+
+	// Per-container facts from kubelet's cAdvisor. node-exporter cannot produce
+	// these: it reads the host, so it can say a node sat at 98% memory but not
+	// which pod got there.
+	KindPodMem Kind = "pod.mem"
+	KindPodCPU Kind = "pod.cpu"
+	KindPodOOM Kind = "pod.oom"
+
+	// Node-local facts read straight from sysfs, because no exporter in the
+	// cluster provides them: node-exporter's infiniband collector exports the
+	// standard counters/ and never exports hw_counters/, where the RoCE
+	// congestion and QP-retry counters live, and nothing at all reads PCIe
+	// link width or AER. These are the two Kinds, not five: Kind routes to a
+	// detector, Metric identifies the quantity.
+	//
+	// KindLinkNet covers one RDMA/IB port — state, rate, error and congestion
+	// counters. KindLinkPCIe covers one PCI device's link — negotiated vs
+	// maximum speed/width, and AER error counts.
+	KindLinkNet  Kind = "link.net"
+	KindLinkPCIe Kind = "link.pcie"
 )
 
 func (k Kind) String() string { return string(k) }
@@ -37,12 +67,30 @@ type Event struct {
 	EntityID string `json:"entity_id"`  // "gpu-3" / "npu-1" / "node-a"
 	Value    Value  `json:"value"`
 
+	// Metric names the exact quantity when Kind alone is ambiguous. Kind routes
+	// (host.mem → the memory detector); Metric identifies (MemAvailable vs
+	// MemTotal, both host.mem). Empty for Kinds that carry a classified payload
+	// instead, where the typed HWError/NetError already says what happened.
+	Metric string `json:"metric,omitempty"`
+
 	// K8s correlation (from exporter labels or API)
 	NodeID    string `json:"node_id,omitempty"`
 	PodName   string `json:"pod,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	JobID     string `json:"job_id,omitempty"` // legacy, for non-k8s sources
 	PID       uint32 `json:"pid,omitempty"`
+
+	// PodUID is the join key between a process and a pod.
+	//
+	// The K8s API answers "which pods, on which nodes, at which ranks" — that
+	// is what pkg/jobs does, and the Hub fills PodName and Namespace from it.
+	// What the API cannot answer is which of a node's processes belongs to
+	// which of its pods: one PyTorch pod runs a main process plus DataLoader
+	// workers, and a node can host pods from two different jobs. The cgroup
+	// path a process sits in is the only place the kernel states that mapping,
+	// and the UID is what it states it in. So a /proc source reports the UID
+	// and the Hub resolves the rest.
+	PodUID string `json:"pod_uid,omitempty"`
 }
 
 // Value is a typed payload union.

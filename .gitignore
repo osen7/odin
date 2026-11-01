@@ -27,6 +27,10 @@ Thumbs.db
 .env
 .env.local
 
+# Reference papers kept locally for design work, not part of the source tree.
+# Third-party PDFs, 4MB, and nothing builds from them.
+/guide/
+
 # Python
 __pycache__/
 *.py[cod]
