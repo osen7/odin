@@ -292,3 +292,116 @@ func TestRemovePod_ClearsAllMappings(t *testing.T) {
 		t.Errorf("rank still recorded after removal: %d", rank)
 	}
 }
+
+// A /proc source reports a pod UID because the cgroup path is the only place
+// the kernel states which pod a process belongs to. Everything else about the
+// pod — name, namespace, rank — comes from the K8s API and lives here, so the
+// UID has to resolve or a process-level event cannot be attributed at all.
+func TestGetPodByUID(t *testing.T) {
+	idx := topology.NewIndex()
+	pod := topology.PodKey{Namespace: "train", Name: "llama-worker-3"}
+	const uid = "a1b2c3d4-5e6f-7890-abcd-ef1234567890"
+
+	idx.SetPodUID(uid, pod)
+	idx.SetPodRank(pod, 3)
+
+	got, ok := idx.GetPodByUID(uid)
+	if !ok || got != pod {
+		t.Fatalf("GetPodByUID(%q) = %v,%v; want %v,true", uid, got, ok, pod)
+	}
+	if r := idx.GetRank(got); r != 3 {
+		t.Errorf("rank = %d, want 3", r)
+	}
+
+	// The systemd cgroup driver writes the UID with underscores where the API
+	// has dashes. A caller holding a raw cgroup segment must still resolve.
+	underscored := "a1b2c3d4_5e6f_7890_abcd_ef1234567890"
+	if got, ok := idx.GetPodByUID(underscored); !ok || got != pod {
+		t.Errorf("systemd-style UID %q did not resolve: %v,%v", underscored, got, ok)
+	}
+
+	if _, ok := idx.GetPodByUID("no-such-uid"); ok {
+		t.Error("resolved a UID that was never indexed")
+	}
+	// An empty UID is what an unrecognised cgroup layout yields. It must not
+	// become a key, or every such process would resolve to one arbitrary pod.
+	idx.SetPodUID("", topology.PodKey{Namespace: "x", Name: "y"})
+	if _, ok := idx.GetPodByUID(""); ok {
+		t.Error("indexed an empty UID")
+	}
+}
+
+func TestRemovePod_ClearsUID(t *testing.T) {
+	idx := topology.NewIndex()
+	pod := topology.PodKey{Namespace: "train", Name: "w0"}
+	idx.SetPodUID("uid-1", pod)
+	idx.RemovePod(pod)
+	if _, ok := idx.GetPodByUID("uid-1"); ok {
+		t.Error("a removed pod's UID still resolves, so a recycled process would attribute to a dead pod")
+	}
+}
+
+// One pod per node, holding all eight GPUs, is this cluster's scheduling
+// invariant. It is what makes a node-level reading attributable: without it, a
+// memory figure or an RDMA counter could only be blamed on a hostname.
+func TestPodOnNode(t *testing.T) {
+	idx := topology.NewIndex()
+	pod := topology.PodKey{Namespace: "train", Name: "llama-worker-3"}
+	idx.SetPodPlacement(pod, "node-a", 8)
+
+	got, ok := idx.PodOnNode("node-a")
+	if !ok || got != pod {
+		t.Fatalf("PodOnNode = %v,%v; want %v,true", got, ok, pod)
+	}
+	if _, ok := idx.PodOnNode("node-nothing"); ok {
+		t.Error("invented a pod for an empty node")
+	}
+
+	// A shared node is not an error, but its readings cannot be pinned on one
+	// pod. Picking either would name an innocent rank.
+	other := topology.PodKey{Namespace: "train", Name: "bert-worker-0"}
+	idx.SetPodPlacement(other, "node-a", 8)
+	if got, ok := idx.PodOnNode("node-a"); ok {
+		t.Errorf("PodOnNode returned %v on a shared node; want false", got)
+	}
+}
+
+// deviceToPod is filled from exporter metric labels, so a device nothing has
+// labelled yet has no mapping — and the K8s API cannot supply one, because it
+// reports how many accelerators a pod requested, never which indices. One pod
+// per node closes that gap.
+func TestAttribute_FallsBackToTheNodesOnlyPod(t *testing.T) {
+	idx := topology.NewIndex()
+	pod := topology.PodKey{Namespace: "train", Name: "llama-worker-3"}
+	wl := topology.WorkloadInfo{Kind: "PyTorchJob", Name: "llama", Namespace: "train"}
+	idx.SetPodPlacement(pod, "node-a", 8)
+	idx.SetPodWorkload(pod, wl)
+	idx.SetPodRank(pod, 3)
+
+	attr, err := idx.Attribute("gpu-5@node-a", "node-a")
+	if err != nil {
+		t.Fatalf("Attribute: %v", err)
+	}
+	if attr.Pod != pod {
+		t.Errorf("Pod = %v, want %v", attr.Pod, pod)
+	}
+	if attr.Workload != wl {
+		t.Errorf("Workload = %v, want %v", attr.Workload, wl)
+	}
+	if attr.Rank != 3 {
+		t.Errorf("Rank = %d, want 3 — an unlabelled device fault stopped at the hostname", attr.Rank)
+	}
+
+	// An explicit device→pod mapping still wins: it is measured, not inferred.
+	exact := topology.PodKey{Namespace: "train", Name: "llama-worker-7"}
+	idx.SetDevicePod("gpu-5@node-a", exact)
+	if attr, _ := idx.Attribute("gpu-5@node-a", "node-a"); attr.Pod != exact {
+		t.Errorf("Pod = %v, want the exact mapping %v", attr.Pod, exact)
+	}
+
+	// A node with nothing on it still yields a usable Attribution.
+	attr, err = idx.Attribute("gpu-0@node-empty", "node-empty")
+	if err != nil || attr.Rank != -1 || attr.Pod != (topology.PodKey{}) {
+		t.Errorf("empty node: got %+v, %v", attr, err)
+	}
+}

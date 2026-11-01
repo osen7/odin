@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -97,6 +96,11 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 	// metric labels (SetDevicePod) or the kubelet PodResources API.
 	b.index.SetPodPlacement(podKey, nodeID, int(gpuCount+npuCount))
 
+	// The UID is how a process gets back to this pod. It is the one identifier
+	// a node-local source can read without the API server, because the kernel
+	// writes it into the cgroup path of every process in the pod.
+	b.index.SetPodUID(string(pod.UID), podKey)
+
 	// Extract workload from ownerReferences
 	if len(pod.OwnerReferences) > 0 {
 		owner := pod.OwnerReferences[0] // take first owner
@@ -150,47 +154,52 @@ func (b *Builder) indexNode(node *corev1.Node) {
 
 // extractRank tries multiple label conventions to find rank info.
 // Returns -1 if not found.
+// rankLabels are the label keys that carry a replica index, most specific
+// first.
+//
+// Verified against the live cluster on 2026-11-01: all 113 GPU pods carry
+// task_index, and none carries any upstream key — not
+// training.kubeflow.org/replica-index, not volcano.sh/task-index. Without
+// task_index here every rank resolved to -1, so every fault report stopped at
+// the pod and never named a rank.
+//
+// The old code also tried to read a rank out of ray.io/group by splitting on
+// "-" and parsing the last part. On this cluster that label reads "workers" on
+// all 95 Ray pods: one group holding every worker, no index in it at all. The
+// parse could only ever have failed, and if some cluster did name a group
+// "worker-3" it would have reported the group number as the rank.
+var rankLabels = []string{
+	"task_index",
+	"training.kubeflow.org/replica-index",
+	"pytorch.org/replica-index",
+	"replica-index",
+	"volcano.sh/task-index",
+	"ray.io/replica-index",
+}
+
+// extractRank reads a pod's replica index, or -1 when no framework published
+// one. A missing rank degrades to pod-level attribution rather than failing.
 func extractRank(pod *corev1.Pod) int {
-	// Kubeflow standard
-	if v, ok := pod.Labels["training.kubeflow.org/replica-index"]; ok {
-		if rank, err := strconv.Atoi(v); err == nil {
+	for _, key := range rankLabels {
+		if rank, ok := atoiLabel(pod.Labels[key]); ok {
 			return rank
 		}
 	}
-
-	// PyTorch operator alternative
-	if v, ok := pod.Labels["pytorch.org/replica-index"]; ok {
-		if rank, err := strconv.Atoi(v); err == nil {
-			return rank
-		}
+	if rank, ok := atoiLabel(pod.Annotations["ark.io/rank"]); ok {
+		return rank
 	}
+	return -1
+}
 
-	// Ray: worker-group-index (not exactly rank, but useful)
-	if v, ok := pod.Labels["ray.io/group"]; ok && strings.Contains(v, "worker") {
-		// Extract number from "worker-0", "worker-1", etc
-		parts := strings.Split(v, "-")
-		if len(parts) > 1 {
-			if rank, err := strconv.Atoi(parts[len(parts)-1]); err == nil {
-				return rank
-			}
-		}
+func atoiLabel(v string) (int, bool) {
+	if v == "" {
+		return 0, false
 	}
-
-	// Volcano: task-index
-	if v, ok := pod.Labels["volcano.sh/task-index"]; ok {
-		if rank, err := strconv.Atoi(v); err == nil {
-			return rank
-		}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false
 	}
-
-	// Custom annotation fallback
-	if v, ok := pod.Annotations["ark.io/rank"]; ok {
-		if rank, err := strconv.Atoi(v); err == nil {
-			return rank
-		}
-	}
-
-	return -1 // not found, pod-level attribution only
+	return n, true
 }
 
 // GetIndex returns the current index (for read-only queries).

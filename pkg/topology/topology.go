@@ -8,6 +8,7 @@ package topology
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -33,6 +34,14 @@ type Index struct {
 	// pod → placement: which node, how many devices. Known from the K8s API
 	// alone, unlike the specific device indices.
 	podPlacement map[PodKey]Placement
+
+	// pod UID → pod: "a1b2c3d4-..." → PodKey{ns, name}
+	//
+	// This is the entry point for anything that saw a process rather than a
+	// pod. A node-local source reading /proc finds a UID in the cgroup path
+	// and nothing else; the names, namespaces and ranks all live here, filled
+	// from the K8s API, so the UID is what turns one into the other.
+	uidToPod map[string]PodKey
 }
 
 // Placement is what the K8s API can tell us about a pod's accelerators: where
@@ -72,6 +81,7 @@ func NewIndex() *Index {
 		nodeDevices:   make(map[string][]string),
 		podRank:       make(map[PodKey]int),
 		podPlacement:  make(map[PodKey]Placement),
+		uidToPod:      make(map[string]PodKey),
 	}
 }
 
@@ -81,6 +91,32 @@ func (idx *Index) SetPodPlacement(pod PodKey, nodeID string, deviceCount int) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.podPlacement[pod] = Placement{NodeID: nodeID, DeviceCount: deviceCount}
+}
+
+// SetPodUID records a pod's UID so a process can be traced back to it.
+func (idx *Index) SetPodUID(uid string, pod PodKey) {
+	if uid == "" {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.uidToPod[uid] = pod
+}
+
+// GetPodByUID resolves the UID found in a cgroup path to a pod.
+//
+// The systemd cgroup driver rewrites the UID's dashes as underscores in the
+// path, so a caller holding a raw cgroup segment will not match an API UID
+// verbatim. Both spellings are tried here rather than at every call site: the
+// mapping is one of this index's facts, not its callers' problem.
+func (idx *Index) GetPodByUID(uid string) (PodKey, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if pod, ok := idx.uidToPod[uid]; ok {
+		return pod, true
+	}
+	pod, ok := idx.uidToPod[strings.ReplaceAll(uid, "_", "-")]
+	return pod, ok
 }
 
 // GetPlacement returns a pod's node and device count.
@@ -102,6 +138,27 @@ func (idx *Index) PodsOnNode(nodeID string) []PodKey {
 		}
 	}
 	return out
+}
+
+// PodOnNode returns the single accelerator pod on a node.
+//
+// This cluster schedules one pod per node, holding all eight GPUs, which makes
+// node → pod a function and not a search. That is what lets a node-level
+// reading be attributed at all: node-exporter and a /proc or sysfs source
+// report a node, never a pod, so without this invariant a memory or RDMA
+// figure could only ever be blamed on "something on node-a".
+//
+// The second return is false when the node holds no indexed pod, and also when
+// it holds more than one. More than one is not an error — a node really can be
+// shared — but it means this node's readings cannot be attributed to a single
+// pod, and silently picking one of them would name an innocent rank. Callers
+// that can handle several should use PodsOnNode instead.
+func (idx *Index) PodOnNode(nodeID string) (PodKey, bool) {
+	pods := idx.PodsOnNode(nodeID)
+	if len(pods) != 1 {
+		return PodKey{}, false
+	}
+	return pods[0], true
 }
 
 // SetDevicePod maps a device to its owning pod.
@@ -196,6 +253,19 @@ type Attribution struct {
 func (idx *Index) Attribute(deviceID, nodeID string) (*Attribution, error) {
 	pod, ok := idx.GetPodByDevice(deviceID)
 	if !ok {
+		// No device→pod mapping. That is the normal case, not the exception:
+		// deviceToPod is filled from exporter metric labels, so it covers only
+		// devices some exporter has already labelled with a pod — and the
+		// K8s API never provides it, because it says how many accelerators a
+		// pod requested and never which indices it got.
+		//
+		// With one pod per node the node is enough. A device fault on node-a
+		// belongs to node-a's pod because there is only one, so a fault with
+		// no device label still reaches a rank instead of stopping at a
+		// hostname.
+		pod, ok = idx.PodOnNode(nodeID)
+	}
+	if !ok {
 		return &Attribution{DeviceID: deviceID, NodeID: nodeID, Rank: -1}, nil
 	}
 	workload, _ := idx.GetWorkloadByPod(pod) // ok if missing
@@ -242,6 +312,7 @@ func (idx *Index) Clear() {
 	idx.nodeDevices = make(map[string][]string)
 	idx.podRank = make(map[PodKey]int)
 	idx.podPlacement = make(map[PodKey]Placement)
+	idx.uidToPod = make(map[string]PodKey)
 }
 
 // RemovePod clears all mappings for a deleted pod.
@@ -258,6 +329,12 @@ func (idx *Index) RemovePod(pod PodKey) {
 	delete(idx.podToWorkload, pod)
 	delete(idx.podRank, pod)
 	delete(idx.podPlacement, pod)
+
+	for uid, p := range idx.uidToPod {
+		if p == pod {
+			delete(idx.uidToPod, uid)
+		}
+	}
 }
 
 // DeviceID constructs a globally unique device identifier.
