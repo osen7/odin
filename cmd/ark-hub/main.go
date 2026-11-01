@@ -16,6 +16,7 @@ import (
 	"github.com/osen7/ark-infra/api/v1alpha1"
 	"github.com/osen7/ark-infra/pkg/detector"
 	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/ark-infra/pkg/source"
 	"github.com/osen7/ark-infra/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,8 +28,14 @@ import (
 )
 
 var (
-	detectInterval = flag.Duration("detect-interval", 30*time.Second, "How often to run detectors")
-	topoInterval   = flag.Duration("topo-interval", 5*time.Minute, "How often to rebuild topology")
+	detectInterval     = flag.Duration("detect-interval", 30*time.Second, "How often to run detectors")
+	topoInterval       = flag.Duration("topo-interval", 5*time.Minute, "How often to rebuild topology")
+	dcgmNamespace      = flag.String("dcgm-namespace", "kube-system", "Namespace where dcgm-exporter runs")
+	dcgmAppLabel       = flag.String("dcgm-app", "nvidia-dcgm-exporter", "app= label for dcgm-exporter pods")
+	dcgmPort           = flag.Int("dcgm-port", 9400, "dcgm-exporter metrics port")
+	nodeExporterPort   = flag.Int("node-exporter-port", 9100, "node-exporter metrics port")
+	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
+	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 )
 
 func main() {
@@ -62,21 +69,38 @@ func run(ctx context.Context) error {
 
 	// Build topology
 	log.Println("Building topology from K8s API...")
-	k8sClient, err := newK8sClientset(config)
-	if err != nil {
-		return fmt.Errorf("create k8s clientset: %w", err)
-	}
-	topoBuilder := topology.NewBuilder(k8sClient)
+	topoBuilder := topology.NewBuilder(k8s)
 	topo, err := topoBuilder.Build(ctx)
 	if err != nil {
 		return fmt.Errorf("build topology: %w", err)
 	}
 	log.Printf("Topology built: %+v", topo.Stats())
 
+	// Setup sources
+	dcgmSrc := source.NewDCGMSource(k8s, *dcgmNamespace, *dcgmAppLabel, *dcgmPort)
+	nodeExporterSrc := source.NewNodeExporterSource(k8s, *nodeExporterPort)
+
+	var cadvisorSrc *source.CAdvisorSource
+	if *cadvisorViaProxy {
+		cadvisorSrc, err = source.NewCAdvisorSource(k8s, config)
+		if err != nil {
+			return fmt.Errorf("create cAdvisor source: %w (needs RBAC: get on nodes/proxy)", err)
+		}
+	} else if *cadvisorKubeletURL != "" {
+		// Direct kubelet access path (requires TLS setup)
+		return fmt.Errorf("direct kubelet access not yet implemented")
+	} else {
+		log.Println("WARNING: cAdvisor disabled (set -cadvisor-via-proxy or -cadvisor-kubelet-url)")
+	}
+
 	// Register detectors
 	detectors := []detector.Detector{
 		&detector.HWFaultDetector{},
 		&detector.ECCBurstDetector{},
+		// The first consumer of the numeric sources. The two above read faults
+		// the hardware reports about itself; this one reads the cases where
+		// nothing is reported and a node is simply off its peers.
+		&detector.PeerDeviationDetector{},
 	}
 
 	// Periodic detection loop
@@ -102,21 +126,51 @@ func run(ctx context.Context) error {
 			}
 
 		case <-detectTicker.C:
-			if err := runDetection(ctx, k8s, detectors, topo); err != nil {
+			if err := runDetection(ctx, k8s, dcgmSrc, nodeExporterSrc, cadvisorSrc, detectors, topo); err != nil {
 				log.Printf("detection failed: %v", err)
 			}
 		}
 	}
 }
 
-func runDetection(ctx context.Context, k8s client.Client, detectors []detector.Detector, topo *topology.Index) error {
-	// TODO Step 5: Query Prometheus for recent events
-	// For now: mock empty events to verify hub runs
-	events := []*event.Event{}
+func runDetection(ctx context.Context, k8s client.Client, dcgmSrc *source.DCGMSource, nodeExporterSrc *source.NodeExporterSource, cadvisorSrc *source.CAdvisorSource, detectors []detector.Detector, topo *topology.Index) error {
+	var allEvents []*event.Event
+
+	// Scrape DCGM metrics from all nodes
+	dcgmEvents, err := dcgmSrc.Scrape(ctx, topo)
+	if err != nil {
+		log.Printf("DCGM scrape failed: %v", err)
+	} else {
+		allEvents = append(allEvents, dcgmEvents...)
+	}
+
+	// Scrape node-exporter (host-level: memory, CPU, disk, OOM kills)
+	nodeEvents, err := nodeExporterSrc.Scrape(ctx)
+	if err != nil {
+		log.Printf("node-exporter scrape failed: %v", err)
+	} else {
+		allEvents = append(allEvents, nodeEvents...)
+	}
+
+	// Scrape cAdvisor (per-container: memory, OOM, CPU throttling)
+	if cadvisorSrc != nil {
+		cadvisorEvents, err := cadvisorSrc.Scrape(ctx)
+		if err != nil {
+			log.Printf("cAdvisor scrape failed: %v", err)
+		} else {
+			allEvents = append(allEvents, cadvisorEvents...)
+		}
+	}
+
+	if len(allEvents) > 0 {
+		log.Printf("Scraped %d events total (dcgm=%d node=%d cadvisor=%d)",
+			len(allEvents), len(dcgmEvents), len(nodeEvents),
+			len(allEvents)-len(dcgmEvents)-len(nodeEvents))
+	}
 
 	var allScenes []*detector.Scene
 	for _, det := range detectors {
-		scenes := det.Detect(events, topo)
+		scenes := det.Detect(allEvents, topo)
 		allScenes = append(allScenes, scenes...)
 	}
 
