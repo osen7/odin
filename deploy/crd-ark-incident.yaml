@@ -42,6 +42,14 @@ spec:
           type: string
           jsonPath: .spec.rootCause
           priority: 1
+        # 一个对象现在代表一个持续的 condition,所以"还在不在、持续多久"
+        # 是 kubectl get 必须回答的问题。
+        - name: Seen
+          type: integer
+          jsonPath: .status.observations
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp
@@ -56,6 +64,11 @@ spec:
                 scene:
                   type: string
                   description: 命中的故障模式,如 ecc_correctable_burst / peer_deviation
+                # (scene, workload, subject) 是 incident 的身份。Hub 重启后靠
+                # 这三者把已有对象认回来,否则每次重启都会给同一个故障再建一个。
+                subject:
+                  type: string
+                  description: 这个场景说的是谁——设备/端口/指标/rank
                 severity:
                   type: string
                   description: Info / Warning / Critical
@@ -125,3 +138,13 @@ spec:
                 resolvedAt:
                   type: string
                   format: date-time
+                # 这两个字段必须在这里声明。schema 是结构化的,没声明的字段
+                # API server 会静默裁掉——不报错,不生效,写进去读出来就没了。
+                observations:
+                  type: integer
+                  format: int64
+                  description: 看到这个 condition 的检测轮次数
+                lastObservedTS:
+                  type: integer
+                  format: int64
+                  description: 最新证据时间戳(ms),与 spec.lastTS 同单位

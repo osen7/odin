@@ -419,6 +419,17 @@ func (d *LogPatternDetector) scenesForGroup(
 			Events:    []*event.Event{e},
 			FirstTS:   e.TS,
 			LastTS:    e.TS,
+			// The rank, by its entity ID rather than its rank number: the
+			// number is absent when topology cannot resolve the pod, and two
+			// unresolved ranks would then share the identity -1.
+			//
+			// A rank that falls far enough behind changes sceneID from
+			// rank_slow to rank_hang, which changes its identity and so
+			// resolves the slow condition and opens a hang. That is right: the
+			// severity went from Warning to Critical, and a reader needs that
+			// to arrive as something new rather than as a field edited in
+			// place on an object they already dismissed.
+			Subject: info.entityID,
 		}
 
 		// Attach topology context when we have it, in both grouping modes:

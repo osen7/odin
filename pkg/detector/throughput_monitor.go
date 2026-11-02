@@ -164,6 +164,9 @@ func (d *ThroughputMonitor) detectOne(events []*event.Event) []*Scene {
 			scenes = append(scenes, &Scene{
 				ID:       "throughput_degradation",
 				Severity: event.SeverityWarning,
+				// The port. A cable or a NIC is the thing that degrades, and a
+				// node with two bad ports has two of them.
+				Subject: fmt.Sprintf("%s@%s", entity, node),
 				RootCause: fmt.Sprintf(
 					"Port %s throughput at %.0f%% of peer median (%.2f GB vs %.2f GB in last scrape)",
 					entity, ratio*100, throughput/1e9, medianThroughput/1e9,

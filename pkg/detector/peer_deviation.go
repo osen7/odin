@@ -313,6 +313,12 @@ func (d *PeerDeviationDetector) scene(
 		// here too. Critical is for damage that has already happened.
 		Severity:  event.SeverityWarning,
 		Workloads: []topology.WorkloadInfo{key.workload},
+		// The metric and the behavior group, not the outliers. One slow GPU
+		// drags a second one over the threshold and the outlier set changes
+		// while the condition does not; keying on the set would close this
+		// scene and open a new one for what a human reads as the same problem.
+		// The workload is already part of the identity, so it is not repeated.
+		Subject: fmt.Sprintf("%s/behavior-%d", metric, key.behavior),
 	}
 
 	direction := "below"
