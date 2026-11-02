@@ -64,6 +64,9 @@ func (d *ECCBurstDetector) Detect(events []*event.Event, topo *topology.Index) [
 			Events:   devEvents,
 			FirstTS:  devEvents[0].TS,
 			LastTS:   devEvents[len(devEvents)-1].TS,
+			// The device. Correctable ECC is a property of one card's memory,
+			// and two cards degrading on the same node are two problems.
+			Subject: deviceKey,
 		}
 
 		// Extract node from deviceKey

@@ -13,7 +13,26 @@ import (
 
 // Scene is the output of a detector: a diagnosed failure mode.
 type Scene struct {
-	ID        string   // "hardware_fault_impact" / "collective_hang" / ...
+	ID string // "hardware_fault_impact" / "collective_hang" / ...
+
+	// Subject names what this scene is about, at the granularity the detector
+	// actually judges at: a device key, a port, a metric, a rank.
+	//
+	// It exists so a consumer can tell "the same problem, still here" from "a
+	// second problem". Without it a detector's output is a snapshot with no
+	// identity across ticks, and the only thing a consumer can do with two
+	// snapshots is report both -- which is how one degraded GPU became one
+	// incident object every thirty seconds for as long as it stayed degraded.
+	//
+	// ID and Subject are deliberately separate. ID is the kind of problem and
+	// decides how it reads; Subject is which instance of it, and changing the
+	// wording of a RootCause must not split one ongoing condition into two.
+	//
+	// It is not the set of affected entities. A peer-deviation group can gain
+	// or lose an outlier while the condition underneath is unchanged, so the
+	// subject there is the metric, and the moving part belongs in Detail.
+	Subject string
+
 	Severity  event.Severity
 	RootCause string   // human-readable primary cause
 	Detail    []string // secondary causes or context
@@ -25,9 +44,9 @@ type Scene struct {
 	Ranks     []int // empty if rank info unavailable
 
 	// Evidence
-	Events    []*event.Event
-	FirstTS   uint64
-	LastTS    uint64
+	Events  []*event.Event
+	FirstTS uint64
+	LastTS  uint64
 }
 
 // Detector evaluates a window of events and returns 0-N scenes.

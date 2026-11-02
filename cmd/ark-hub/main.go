@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -17,11 +18,13 @@ import (
 	"github.com/osen7/ark-infra/api/v1alpha1"
 	"github.com/osen7/ark-infra/pkg/detector"
 	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/ark-infra/pkg/incident"
 	"github.com/osen7/ark-infra/pkg/source"
 	"github.com/osen7/ark-infra/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -140,6 +143,18 @@ func run(ctx context.Context) error {
 		&detector.LogPatternDetector{},
 	}
 
+	// The state across ticks, seeded from what a previous process already
+	// published. Without the seeding a restart re-opens every live condition
+	// as new, which is one duplicate object per condition per restart.
+	tracker := incident.NewTracker()
+	if err := adoptExisting(ctx, k8s, tracker); err != nil {
+		// Not fatal. Running with an empty tracker duplicates objects for
+		// conditions that are still live; refusing to start means detecting
+		// nothing at all. The first is a mess someone can clean up, the
+		// second is an outage of the thing that reports outages.
+		log.Printf("WARNING: could not adopt existing incidents, live faults may be duplicated: %v", err)
+	}
+
 	// Periodic detection loop
 	topoTicker := time.NewTicker(*topoInterval)
 	detectTicker := time.NewTicker(*detectInterval)
@@ -170,7 +185,7 @@ func run(ctx context.Context) error {
 			}
 
 		case <-detectTicker.C:
-			if err := runDetection(ctx, k8s, scrapers, detectors, topo); err != nil {
+			if err := runDetection(ctx, k8s, scrapers, detectors, topo, tracker); err != nil {
 				log.Printf("detection failed: %v", err)
 			}
 		}
@@ -195,7 +210,8 @@ func ignoreTopo(f func(context.Context) ([]*event.Event, error)) scrape {
 	}
 }
 
-func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper, detectors []detector.Detector, topo *topology.Index) error {
+func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
+	detectors []detector.Detector, topo *topology.Index, tracker *incident.Tracker) error {
 	var allEvents []*event.Event
 	counts := make([]string, 0, len(scrapers))
 
@@ -222,25 +238,176 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper, de
 		allScenes = append(allScenes, scenes...)
 	}
 
-	if len(allScenes) == 0 {
-		return nil // no incidents
+	// Nothing scraped at all is blindness, not health, and the difference
+	// matters because the tracker reads absence as recovery: an empty snapshot
+	// counts against every live condition and closes it after resolveAfter
+	// ticks. A network partition would therefore mark every real fault in the
+	// cluster resolved, and the hub's own logs would show it doing so.
+	//
+	// So a tick that observed nothing reconciles nothing. Absence of evidence
+	// is not evidence of absence, and the only honest move with no data is to
+	// leave the previous conclusion standing.
+	//
+	// Partial failure is different and deliberately not guarded: every source
+	// returns what it got alongside its error, so 118 of 121 nodes reporting
+	// is 118 nodes of real data, and the 3 that timed out are exactly what
+	// resolveAfter's hysteresis is for.
+	if len(allEvents) == 0 {
+		log.Print("no events scraped, skipping reconcile: cannot tell a healthy cluster from an unreachable one")
+		return nil
 	}
 
-	log.Printf("Detected %d scenes", len(allScenes))
+	// Reconcile, not write. The detectors are stateless and say the same true
+	// thing every tick, so writing their output directly produced one object
+	// per tick for as long as a fault lasted. The tracker holds what it
+	// believes is live and returns only the difference.
+	//
+	// Called even when there are no scenes: an empty snapshot over real data
+	// is how a fault ending is observed, and skipping the call on len==0 would
+	// mean the last fault before a recovery never resolved.
+	for _, ch := range tracker.Reconcile(allScenes) {
+		applyChange(ctx, k8s, tracker, ch)
+	}
 
-	// Write ArkIncident CRD for each scene
-	for _, scene := range allScenes {
-		incident := sceneToIncident(scene)
-		if err := k8s.Create(ctx, incident); err != nil {
-			// scene.ID, not incident.Name: with GenerateName the name is
-			// assigned by the API server, so on failure there is none to log.
-			log.Printf("create incident for %s: %v", scene.ID, err)
-			continue
-		}
-		log.Printf("Created incident: %s (%s)", incident.Name, scene.ID)
+	if n := tracker.Live(); n > 0 {
+		log.Printf("%d live conditions", n)
 	}
 
 	return nil
+}
+
+// adoptExisting rebuilds tracker state from the incidents already in the API
+// server, so a restarted hub continues the objects it left behind instead of
+// opening second ones beside them.
+//
+// Resolved incidents are skipped: they describe conditions that ended, and
+// adopting one would claim a fixed fault is live and then resolve it a second
+// time. Everything else is adopted, including Acknowledged, because a human
+// acknowledging a fault does not make it stop.
+func adoptExisting(ctx context.Context, k8s client.Client, tracker *incident.Tracker) error {
+	list := &v1alpha1.ArkIncidentList{}
+	if err := k8s.List(ctx, list); err != nil {
+		return fmt.Errorf("list incidents: %w", err)
+	}
+	adopted := 0
+	for i := range list.Items {
+		obj := &list.Items[i]
+		if obj.Status.Phase == phaseResolved {
+			continue
+		}
+		key := incident.Key{Scene: obj.Spec.Scene, Subject: obj.Spec.Subject}
+		if len(obj.Spec.Workloads) > 0 {
+			w := obj.Spec.Workloads[0]
+			key.Workload = topology.WorkloadInfo{
+				Kind: w.Kind, Name: w.Name, Namespace: w.Namespace,
+			}.String()
+		}
+		// An object written before spec.subject existed has an empty subject,
+		// and its key cannot be reconstructed: adopting it under the wrong
+		// key would leave it open forever while a correctly-keyed object
+		// opened beside it. Leaving it unadopted means it is duplicated once
+		// and then never touched again, which is the better of the two.
+		if key.Subject == "" {
+			log.Printf("incident %s/%s has no subject, not adopting (written by an older Ark)",
+				obj.Namespace, obj.Name)
+			continue
+		}
+		tracker.Adopt(key, obj.Namespace, obj.Name,
+			obj.Spec.FirstTS, int(obj.Status.Observations))
+		adopted++
+	}
+	if adopted > 0 {
+		log.Printf("Adopted %d live incidents from a previous process", adopted)
+	}
+	return nil
+}
+
+// applyChange makes the API server match one tracker decision.
+//
+// Failures are logged and dropped rather than returned: each change is an
+// independent object, and one rejected write must not skip the others. The
+// next tick retries, which is what level-triggered reconciliation buys.
+func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Tracker, ch incident.Change) {
+	switch ch.Action {
+	case incident.Create:
+		obj := sceneToIncident(ch.Scene)
+		obj.Spec.FirstTS = ch.FirstTS // when the condition started, not this tick
+		if err := k8s.Create(ctx, obj); err != nil {
+			// ch.Key, not obj.Name: with GenerateName the name comes from the
+			// API server, so a failed create has none to log.
+			log.Printf("create incident for %+v: %v", ch.Key, err)
+			// Forget it, so the next tick tries the create again. Leaving it
+			// confirmed-but-nameless would emit patches against an object
+			// that does not exist, forever, and the only symptom would be a
+			// real fault that was found and never reported.
+			tracker.Forget(ch.Key)
+			return
+		}
+		tracker.Created(ch.Key, obj.Namespace, obj.Name)
+		log.Printf("Incident opened: %s/%s (%s on %s)",
+			obj.Namespace, obj.Name, ch.Key.Scene, ch.Key.Subject)
+		// The status write is separate because status is a subresource: the
+		// API server drops whatever Create carried in .status.
+		patchStatus(ctx, k8s, obj.Namespace, obj.Name, map[string]any{
+			"phase":          phaseNew,
+			"observations":   ch.Observations,
+			"lastObservedTS": ch.Scene.LastTS,
+		})
+
+	case incident.Update:
+		// Status only. The spec holds the diagnosis as it read when the
+		// incident opened, and rewriting it under a human who is reading it
+		// would change the wording of a problem they are already working on.
+		//
+		// Phase is absent on purpose: someone may have set Acknowledged, and
+		// a detector tick is not entitled to undo that.
+		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
+			"observations":   ch.Observations,
+			"lastObservedTS": ch.Scene.LastTS,
+		})
+
+	case incident.Resolve:
+		log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times)",
+			ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations)
+		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
+			"phase":        phaseResolved,
+			"resolvedAt":   metav1.Now().UTC().Format(time.RFC3339),
+			"observations": ch.Observations,
+		})
+	}
+}
+
+// Incident phases. Acknowledged is set by humans, never by Ark.
+const (
+	phaseNew      = "New"
+	phaseResolved = "Resolved"
+)
+
+// patchStatus merges fields into one incident's status.
+//
+// A merge patch rather than a read-modify-write: there is nothing to read,
+// nothing here ever needs the old value, and a patch cannot lose a concurrent
+// edit to a field it does not mention. It also means a missing object is one
+// 404 to log rather than a nil to guard.
+func patchStatus(ctx context.Context, k8s client.Client, namespace, name string, status map[string]any) {
+	if name == "" {
+		// A tracked condition with no object name. Reachable only if Created
+		// was never called for it, which Forget is supposed to prevent; log it
+		// rather than send a patch to an empty name.
+		log.Printf("status patch skipped: no object name for %s/%s", namespace, name)
+		return
+	}
+	body, err := json.Marshal(map[string]any{"status": status})
+	if err != nil {
+		log.Printf("marshal status for %s/%s: %v", namespace, name, err)
+		return
+	}
+	obj := &v1alpha1.ArkIncident{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+	}
+	if err := k8s.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body)); err != nil {
+		log.Printf("patch status %s/%s: %v", namespace, name, err)
+	}
 }
 
 // dns1123Prefix makes a scene ID usable as a GenerateName.
@@ -309,6 +476,7 @@ func sceneToIncident(scene *detector.Scene) *v1alpha1.ArkIncident {
 		},
 		Spec: v1alpha1.ArkIncidentSpec{
 			Scene:         scene.ID,
+			Subject:       incident.KeyOf(scene).Subject,
 			Severity:      string(scene.Severity),
 			RootCause:     scene.RootCause,
 			Detail:        scene.Detail,

@@ -62,6 +62,11 @@ func (d *HWFaultDetector) Detect(events []*event.Event, topo *topology.Index) []
 			FirstTS:  faults[0].TS,
 			LastTS:   faults[len(faults)-1].TS,
 			Nodes:    []string{nodeID},
+			// The node, because this detector groups by node and reports one
+			// scene per node. A second fault class on the same node joins this
+			// scene rather than opening another, which is what "if multiple,
+			// they're likely cascade" above already assumes.
+			Subject: nodeID,
 		}
 
 		// Root cause from vendor code or class
