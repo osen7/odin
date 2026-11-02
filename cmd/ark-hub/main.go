@@ -155,10 +155,17 @@ func run(ctx context.Context) error {
 
 		case <-topoTicker.C:
 			log.Println("Rebuilding topology...")
-			topo, err = topoBuilder.Build(ctx)
+			// Assign only on success. Build is careful to hand back the previous
+			// index alongside its error, but the detectors' only defence against
+			// a nil topology should not be a promise made by another package:
+			// `topo, err = ...` overwrote the working topology with whatever the
+			// failure path happened to return, and a nil there is a panic on the
+			// next detect tick.
+			next, err := topoBuilder.Build(ctx)
 			if err != nil {
-				log.Printf("topology rebuild failed: %v", err)
+				log.Printf("topology rebuild failed, keeping previous: %v", err)
 			} else {
+				topo = next
 				log.Printf("Topology rebuilt: %+v", topo.Stats())
 			}
 

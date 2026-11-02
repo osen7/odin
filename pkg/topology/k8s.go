@@ -24,18 +24,36 @@ func NewBuilder(c client.Client) *Builder {
 }
 
 // Build performs a full rebuild from K8s API (startup or periodic refresh).
+//
+// It builds into a fresh index and publishes it only once both List calls have
+// succeeded. On failure the previous index is returned unchanged, along with the
+// error.
+//
+// This used to clear the live index as its first statement. A List that failed
+// then left the caller holding an index that had been emptied in place — the
+// same object the hub hands to every detector on every tick. One etcd timeout
+// and peer comparison had no workloads, found no peers, and reported a healthy
+// cluster for the next five minutes, having said "topology rebuild failed"
+// exactly once. Silent blindness is the worst outcome available to this
+// program: a false positive gets argued with, a missing report gets believed.
+//
+// Returning the old index rather than nil is the other half. The hub assigns
+// this unconditionally and the next detect tick calls methods on it, so a nil
+// here is a panic thirty seconds later — a transient API error killing the
+// process. Stale topology is worth strictly more than no process: pods move on
+// the scale of minutes, GPUs do not move at all.
 func (b *Builder) Build(ctx context.Context) (*Index, error) {
-	b.index.Clear()
+	next := NewIndex()
 
 	// Step 1: Get all pods with GPU/NPU requests
 	podList := &corev1.PodList{}
 	if err := b.client.List(ctx, podList); err != nil {
-		return nil, fmt.Errorf("list pods: %w", err)
+		return b.index, fmt.Errorf("list pods: %w", err)
 	}
 
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if err := b.indexPod(pod); err != nil {
+		if err := b.indexPod(next, pod); err != nil {
 			// Log but continue: partial topology better than none
 			continue
 		}
@@ -44,19 +62,20 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 	// Step 2: Get all nodes to build nodeDevices map
 	nodeList := &corev1.NodeList{}
 	if err := b.client.List(ctx, nodeList); err != nil {
-		return nil, fmt.Errorf("list nodes: %w", err)
+		return b.index, fmt.Errorf("list nodes: %w", err)
 	}
 
 	for i := range nodeList.Items {
 		node := &nodeList.Items[i]
-		b.indexNode(node)
+		b.indexNode(next, node)
 	}
 
+	b.index = next
 	return b.index, nil
 }
 
 // indexPod extracts device→pod→workload mappings from one pod.
-func (b *Builder) indexPod(pod *corev1.Pod) error {
+func (b *Builder) indexPod(idx *Index, pod *corev1.Pod) error {
 	// Only index Running/Pending pods with accelerators
 	if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
 		return nil
@@ -94,12 +113,12 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 	// — the second pod's "gpu-0" overwrites the first's. Real device→pod
 	// mapping must come from a source that knows the allocation: exporter
 	// metric labels (SetDevicePod) or the kubelet PodResources API.
-	b.index.SetPodPlacement(podKey, nodeID, int(gpuCount+npuCount))
+	idx.SetPodPlacement(podKey, nodeID, int(gpuCount+npuCount))
 
 	// The UID is how a process gets back to this pod. It is the one identifier
 	// a node-local source can read without the API server, because the kernel
 	// writes it into the cgroup path of every process in the pod.
-	b.index.SetPodUID(string(pod.UID), podKey)
+	idx.SetPodUID(string(pod.UID), podKey)
 
 	// Extract workload from ownerReferences
 	if len(pod.OwnerReferences) > 0 {
@@ -109,7 +128,7 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 			Name:      owner.Name,
 			Namespace: pod.Namespace,
 		}
-		b.index.SetPodWorkload(podKey, workload)
+		idx.SetPodWorkload(podKey, workload)
 
 		// Infer parallelism topology from pod environment variables.
 		// This is more reliable than labels because it reflects the actual runtime
@@ -120,7 +139,7 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 		if parallelism.IsConfigured() {
 			// Store inferred parallelism in workload annotations so detectors can
 			// use it. Annotations trump labels in the priority chain.
-			b.index.SetWorkloadAnnotations(workload, map[string]string{
+			idx.SetWorkloadAnnotations(workload, map[string]string{
 				"ark.inferred.dp": strconv.Itoa(parallelism.DP),
 				"ark.inferred.tp": strconv.Itoa(parallelism.TP),
 				"ark.inferred.pp": strconv.Itoa(parallelism.PP),
@@ -131,14 +150,14 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 
 	// Extract rank from labels (optional, multiple conventions)
 	if rank := extractRank(pod); rank >= 0 {
-		b.index.SetPodRank(podKey, rank)
+		idx.SetPodRank(podKey, rank)
 	}
 
 	return nil
 }
 
 // indexNode builds the nodeDevices map from node capacity.
-func (b *Builder) indexNode(node *corev1.Node) {
+func (b *Builder) indexNode(idx *Index, node *corev1.Node) {
 	nodeID := node.Name
 	var devices []string
 
@@ -165,7 +184,7 @@ func (b *Builder) indexNode(node *corev1.Node) {
 	}
 
 	if len(devices) > 0 {
-		b.index.SetNodeDevices(nodeID, devices)
+		idx.SetNodeDevices(nodeID, devices)
 	}
 }
 

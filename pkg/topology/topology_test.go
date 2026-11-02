@@ -2,6 +2,7 @@ package topology_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/osen7/ark-infra/pkg/topology"
@@ -403,5 +404,93 @@ func TestAttribute_FallsBackToTheNodesOnlyPod(t *testing.T) {
 	attr, err = idx.Attribute("gpu-0@node-empty", "node-empty")
 	if err != nil || attr.Rank != -1 || attr.Pod != (topology.PodKey{}) {
 		t.Errorf("empty node: got %+v, %v", attr, err)
+	}
+}
+
+// flakyClient fails List once armed, which is what a K8s API hiccup, an expired
+// token or a revoked RBAC rule looks like from in here. One object, flipped
+// mid-test, so the same Builder sees a good List and then a failing one.
+type flakyClient struct {
+	client.Client
+	fail   bool
+	failOn string // "pods" or "nodes"
+}
+
+func (c *flakyClient) List(
+	ctx context.Context, list client.ObjectList, opts ...client.ListOption,
+) error {
+	if c.fail {
+		switch list.(type) {
+		case *corev1.PodList:
+			if c.failOn == "pods" {
+				return errors.New("etcdserver: request timed out")
+			}
+		case *corev1.NodeList:
+			if c.failOn == "nodes" {
+				return errors.New("etcdserver: request timed out")
+			}
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// A failed rebuild must not destroy the topology that was already working.
+//
+// Build cleared the index as its first statement and only then called List, so
+// a List that failed left the caller holding an index that had been emptied in
+// place — the same object the hub passes to every detector. Thirty seconds
+// later peer comparison had no workloads, found no peers, and reported a
+// healthy cluster. A transient API error became silent blindness, and the log
+// line said "topology rebuild failed" once and never again.
+func TestBuilder_FailedRebuildKeepsTheOldTopology(t *testing.T) {
+	wl := topology.WorkloadInfo{Kind: "PyTorchJob", Name: "llama", Namespace: "train"}
+	podKey := topology.PodKey{Namespace: "train", Name: "llama-worker-0"}
+
+	for _, failOn := range []string{"pods", "nodes"} {
+		t.Run(failOn, func(t *testing.T) {
+			c := &flakyClient{
+				Client: newFakeClient(
+					gpuPod("llama-worker-0", "train", "node-a", 8, "llama", nil),
+					&corev1.Node{
+						ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+						Status: corev1.NodeStatus{
+							Capacity: corev1.ResourceList{
+								"nvidia.com/gpu": resource.MustParse("8"),
+							},
+						},
+					},
+				),
+				failOn: failOn,
+			}
+			b := topology.NewBuilder(c)
+
+			good, err := b.Build(context.Background())
+			if err != nil {
+				t.Fatalf("baseline Build: %v", err)
+			}
+			if got, ok := good.GetWorkloadByPod(podKey); !ok || got != wl {
+				t.Fatalf("baseline topology is empty: %v, %v", got, ok)
+			}
+
+			c.fail = true
+			idx, err := b.Build(context.Background())
+			if err == nil {
+				t.Fatal("Build returned no error on a failing List")
+			}
+
+			// The index the caller is still holding must be intact. The hub keeps
+			// using it until a rebuild succeeds, which is the whole point of
+			// logging the failure and carrying on.
+			if got, ok := good.GetWorkloadByPod(podKey); !ok || got != wl {
+				t.Errorf("the failed rebuild emptied the live index: %v, %v", got, ok)
+			}
+
+			// And the index returned alongside the error must not be nil. The hub
+			// assigns it unconditionally (`topo, err = b.Build(ctx)`) and the next
+			// detect tick calls methods on it.
+			if idx == nil {
+				t.Error("Build returned a nil index with its error — the caller dereferences this")
+			}
+		})
 	}
 }
