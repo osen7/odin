@@ -62,8 +62,45 @@ const (
 )
 
 func (d *LogPatternDetector) Detect(events []*event.Event, topo *topology.Index) []*Scene {
-	// Only look at KindProcessState events with metric "training_step_last"
-	stepEvents := make(map[string]*event.Event) // entityID -> event
+	byWorkload := d.progressByWorkload(events, topo)
+
+	var scenes []*Scene
+	// sortedWorkloads, not map order: incident reports must not reshuffle
+	// themselves every tick.
+	for _, wl := range sortedWorkloads(byWorkload) {
+		scenes = append(scenes, d.detectOne(byWorkload[wl], events, topo)...)
+	}
+	return scenes
+}
+
+// progressByWorkload collects each rank's latest step and splits the ranks into
+// one bucket per job.
+//
+// Two bugs live here, and they are the same bug seen from two sides.
+//
+// The step count is absolute, not a rate. A job started an hour ago is at step
+// 20 and the one running since last week is at step 50000, and both are
+// healthy. One median over both reports the younger job as 49980 steps behind
+// — past hangThreshold — on every tick, for every job on a hundred-job cluster
+// that is not the oldest one.
+//
+// And TrainingLogSource emits EntityID "rank-N" (training_log.go:198), which is
+// unique inside a job and collides across jobs. Keyed on that alone, the whole
+// cluster keeps one rank-0, and the other ninety-nine are silently discarded —
+// so the false positive above was hidden behind ranks that never arrived. The
+// key has to carry the pod, which is what makes a rank number mean something.
+//
+// Ranks whose pod does not resolve share one bucket rather than being dropped.
+// That is the compatibility floor: with no topology every rank lands there and
+// the behavior is the single global comparison this detector started with.
+func (d *LogPatternDetector) progressByWorkload(
+	events []*event.Event, topo *topology.Index,
+) map[topology.WorkloadInfo][]rankProgress {
+	type rankKey struct {
+		pod    topology.PodKey
+		entity string
+	}
+	latest := make(map[rankKey]*event.Event)
 	for _, e := range events {
 		if e.Kind != event.KindProcessState || e.Metric != "training_step_last" {
 			continue
@@ -71,31 +108,54 @@ func (d *LogPatternDetector) Detect(events []*event.Event, topo *topology.Index)
 		if e.Value.Kind != event.ValueNumeric {
 			continue
 		}
-		// Keep the latest event per rank (entityID is "rank-N")
-		if existing, ok := stepEvents[e.EntityID]; !ok || e.TS > existing.TS {
-			stepEvents[e.EntityID] = e
+		k := rankKey{
+			pod:    topology.PodKey{Namespace: e.Namespace, Name: e.PodName},
+			entity: e.EntityID,
+		}
+		if existing, ok := latest[k]; !ok || e.TS > existing.TS {
+			latest[k] = e
 		}
 	}
 
-	if len(stepEvents) < 3 {
-		// Need at least 3 ranks to compute a meaningful median and detect outliers.
-		return nil
-	}
-
-	infos := make([]rankProgress, 0, len(stepEvents))
-	for entityID, e := range stepEvents {
+	// The zero WorkloadInfo is the unresolved bucket; a real job always has a
+	// Kind and a Name, so it cannot collide with one.
+	var unresolved topology.WorkloadInfo
+	out := make(map[topology.WorkloadInfo][]rankProgress)
+	for k, e := range latest {
 		info := rankProgress{
-			entityID: entityID,
+			entityID: k.entity,
 			rank:     -1,
 			step:     e.Value.Numeric,
 			event:    e,
 		}
+		wl := unresolved
 		if e.PodName != "" && e.Namespace != "" {
-			info.pod = topology.PodKey{Namespace: e.Namespace, Name: e.PodName}
+			info.pod = k.pod
 			info.hasPod = true
-			info.rank = topo.GetRank(info.pod)
+			info.rank = topo.GetRank(k.pod)
+			if w, ok := topo.GetWorkloadByPod(k.pod); ok {
+				wl = w
+			}
 		}
-		infos = append(infos, info)
+		out[wl] = append(out[wl], info)
+	}
+	return out
+}
+
+// detectOne runs the whole comparison inside a single job.
+//
+// events and topo are still the full set: groupByBehavior buckets them by
+// workload itself, and the fingerprint metrics it reads are a different event
+// kind from the step counts bucketed above.
+func (d *LogPatternDetector) detectOne(
+	infos []rankProgress, events []*event.Event, topo *topology.Index,
+) []*Scene {
+	if len(infos) < 3 {
+		// Need at least 3 ranks to compute a meaningful median and detect
+		// outliers. Per job, not per cluster: a 2-rank job is not checked, which
+		// is the honest answer. Topping it up with another job's ranks to reach
+		// three is how the median got poisoned in the first place.
+		return nil
 	}
 
 	// Deterministic output: ranked entities first in rank order, then the rest
