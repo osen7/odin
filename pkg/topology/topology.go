@@ -42,6 +42,11 @@ type Index struct {
 	// and nothing else; the names, namespaces and ranks all live here, filled
 	// from the K8s API, so the UID is what turns one into the other.
 	uidToPod map[string]PodKey
+
+	// workload → labels/annotations: for extracting parallelism config.
+	// Key is WorkloadInfo.String() for uniqueness.
+	workloadLabels      map[string]map[string]string
+	workloadAnnotations map[string]map[string]string
 }
 
 // Placement is what the K8s API can tell us about a pod's accelerators: where
@@ -75,13 +80,15 @@ func (w WorkloadInfo) String() string {
 // NewIndex creates an empty topology index.
 func NewIndex() *Index {
 	return &Index{
-		deviceToPod:   make(map[string]PodKey),
-		podToWorkload: make(map[PodKey]WorkloadInfo),
-		podDevices:    make(map[PodKey][]string),
-		nodeDevices:   make(map[string][]string),
-		podRank:       make(map[PodKey]int),
-		podPlacement:  make(map[PodKey]Placement),
-		uidToPod:      make(map[string]PodKey),
+		deviceToPod:         make(map[string]PodKey),
+		podToWorkload:       make(map[PodKey]WorkloadInfo),
+		podDevices:          make(map[PodKey][]string),
+		nodeDevices:         make(map[string][]string),
+		podRank:             make(map[PodKey]int),
+		podPlacement:        make(map[PodKey]Placement),
+		uidToPod:            make(map[string]PodKey),
+		workloadLabels:      make(map[string]map[string]string),
+		workloadAnnotations: make(map[string]map[string]string),
 	}
 }
 
@@ -175,6 +182,36 @@ func (idx *Index) SetPodWorkload(pod PodKey, workload WorkloadInfo) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.podToWorkload[pod] = workload
+}
+
+// SetWorkloadLabels stores labels for a workload (for parallelism extraction).
+func (idx *Index) SetWorkloadLabels(workload WorkloadInfo, labels map[string]string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.workloadLabels[workload.String()] = labels
+}
+
+// SetWorkloadAnnotations stores annotations for a workload (for parallelism extraction).
+func (idx *Index) SetWorkloadAnnotations(workload WorkloadInfo, annotations map[string]string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.workloadAnnotations[workload.String()] = annotations
+}
+
+// GetWorkloadLabels retrieves labels for a workload.
+func (idx *Index) GetWorkloadLabels(workload WorkloadInfo) (map[string]string, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	labels, ok := idx.workloadLabels[workload.String()]
+	return labels, ok
+}
+
+// GetWorkloadAnnotations retrieves annotations for a workload.
+func (idx *Index) GetWorkloadAnnotations(workload WorkloadInfo) (map[string]string, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	annotations, ok := idx.workloadAnnotations[workload.String()]
+	return annotations, ok
 }
 
 // SetPodRank records rank info for a pod (optional).
@@ -313,6 +350,8 @@ func (idx *Index) Clear() {
 	idx.podRank = make(map[PodKey]int)
 	idx.podPlacement = make(map[PodKey]Placement)
 	idx.uidToPod = make(map[string]PodKey)
+	idx.workloadLabels = make(map[string]map[string]string)
+	idx.workloadAnnotations = make(map[string]map[string]string)
 }
 
 // RemovePod clears all mappings for a deleted pod.

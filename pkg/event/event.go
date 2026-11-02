@@ -55,6 +55,19 @@ const (
 	// maximum speed/width, and AER error counts.
 	KindLinkNet  Kind = "link.net"
 	KindLinkPCIe Kind = "link.pcie"
+
+	// Configuration baseline facts for drift detection. Firmware version, NUMA
+	// affinity, MTU, link layer. These are not performance metrics; they are
+	// node-local config snapshots that ConfigDriftDetector compares across the
+	// cluster. When 130 nodes report fw_version=20.36.2000 and one reports
+	// 20.35.1012, the minority is the misconfigured one.
+	KindConfigFact Kind = "config.fact"
+
+	// GPU kernel execution traces from CUPTI Activity API. Each event represents
+	// one kernel invocation: name, duration, stream, device. This is the GPU-layer
+	// counterpart to training_step logs — when a step is slow, these events say
+	// which kernel took the time. Corresponds to ARGUS GPU layer (§4.3).
+	KindGPUKernel Kind = "gpu.kernel"
 )
 
 func (k Kind) String() string { return string(k) }

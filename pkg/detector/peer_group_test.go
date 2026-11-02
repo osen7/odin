@@ -898,6 +898,64 @@ func TestGroupByBehavior_IdleClusterDoesNotDistortActiveJob(t *testing.T) {
 	}
 }
 
+// One node on this cluster runs 6 pods spanning 2 RayClusters, so a node can
+// belong to two workloads at once. Each workload groups its own devices and the
+// results are merged, and the node index must not let the second workload
+// silently overwrite the first: a host mem_used_ratio event on a shared node
+// cannot be attributed to one job's behavior group, because the host's memory
+// pressure is caused by both.
+//
+// Overwriting is worse than it looks. It is deterministic — last in sorted
+// workload order wins — so it would never show up as flakiness, just as a host
+// metric quietly compared against the wrong sixteen GPUs.
+func TestGroupByBehavior_SharedNodeInheritsNeitherWorkload(t *testing.T) {
+	jobA := topology.WorkloadInfo{Kind: "RayCluster", Name: "aaa", Namespace: "ns"}
+	jobB := topology.WorkloadInfo{Kind: "RayCluster", Name: "zzz", Namespace: "ns"}
+
+	topo := topology.NewIndex()
+	var events []*event.Event
+
+	// Both jobs put devices on the shared node, and each also has its own
+	// nodes so that each reaches 2*minPeers and actually produces groups.
+	add := func(wl topology.WorkloadInfo, node, suffix string, n int, fb, tensor, gr float64) {
+		pod := topology.PodKey{Namespace: wl.Namespace, Name: wl.Name + "-" + node}
+		topo.SetPodPlacement(pod, node, 8)
+		topo.SetPodWorkload(pod, wl)
+		for i := 0; i < n; i++ {
+			entity := fmt.Sprintf("gpu-%d-%s@%s", i, suffix, node)
+			topo.SetDevicePod(entity, pod)
+			events = append(events, fpEvents(node, entity, fb, tensor, gr)...)
+		}
+	}
+	// jobA: a split across its own two nodes, plus 2 devices on the shared one.
+	add(jobA, "node-a1", "a", 4, 72*gib, 0.42, 0.98)
+	add(jobA, "node-a2", "a", 4, 38*gib, 0.05, 0.55)
+	add(jobA, "node-shared", "a", 2, 72*gib, 0.42, 0.98)
+	// jobB: likewise, with 2 devices on the shared node.
+	add(jobB, "node-b1", "b", 4, 72*gib, 0.42, 0.98)
+	add(jobB, "node-b2", "b", 4, 38*gib, 0.05, 0.55)
+	add(jobB, "node-shared", "b", 2, 38*gib, 0.05, 0.55)
+
+	groups := groupByBehavior(events, topo)
+
+	if id, ok := groups.byNode["node-shared"]; ok {
+		t.Errorf("node-shared belongs to two workloads but inherited group %d; "+
+			"a host metric there would be compared against one job's peers", id)
+	}
+	hostEv := &event.Event{
+		TS: 1000, Kind: event.KindHostMem, Source: "node_exporter",
+		EntityID: "node-shared", NodeID: "node-shared", Metric: "mem_used_ratio",
+		Value: event.Value{Kind: event.ValueNumeric, Numeric: 0.9},
+	}
+	if got := groups.groupOf(hostEv); got != ungrouped {
+		t.Errorf("groupOf(host event on shared node) = %d, want ungrouped", got)
+	}
+	// The private nodes must still inherit, or the fix threw out the feature.
+	if _, ok := groups.byNode["node-a1"]; !ok {
+		t.Error("node-a1 hosts one workload's devices and should still inherit a group")
+	}
+}
+
 func nodesOf(gpus []liveGPU) []string {
 	seen := make(map[string]bool)
 	var nodes []string

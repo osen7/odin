@@ -110,6 +110,23 @@ func (b *Builder) indexPod(pod *corev1.Pod) error {
 			Namespace: pod.Namespace,
 		}
 		b.index.SetPodWorkload(podKey, workload)
+
+		// Infer parallelism topology from pod environment variables.
+		// This is more reliable than labels because it reflects the actual runtime
+		// config, not what someone wrote in a YAML file (which may be wrong, empty,
+		// or forgotten entirely).
+		envMap := extractEnvMap(pod)
+		parallelism := ExtractParallelismFromEnv(envMap)
+		if parallelism.IsConfigured() {
+			// Store inferred parallelism in workload annotations so detectors can
+			// use it. Annotations trump labels in the priority chain.
+			b.index.SetWorkloadAnnotations(workload, map[string]string{
+				"ark.inferred.dp": strconv.Itoa(parallelism.DP),
+				"ark.inferred.tp": strconv.Itoa(parallelism.TP),
+				"ark.inferred.pp": strconv.Itoa(parallelism.PP),
+				"ark.inferred.ep": strconv.Itoa(parallelism.EP),
+			})
+		}
 	}
 
 	// Extract rank from labels (optional, multiple conventions)
@@ -200,6 +217,26 @@ func atoiLabel(v string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// extractEnvMap builds a map of environment variables from a pod's containers.
+// All containers in a training pod typically share the same env vars (WORLD_SIZE,
+// RANK, etc), so we merge them into one map. If a variable appears in multiple
+// containers with different values, the last one wins — which is arbitrary, but
+// training pods almost never have conflicting env vars.
+func extractEnvMap(pod *corev1.Pod) map[string]string {
+	envMap := make(map[string]string)
+	for _, container := range pod.Spec.Containers {
+		for _, env := range container.Env {
+			if env.Value != "" {
+				envMap[env.Name] = env.Value
+			}
+			// ValueFrom (ConfigMap/Secret refs) not expanded here: we can't resolve
+			// them without querying the API server for each referenced object, and
+			// parallelism config is almost always literal values, not secrets.
+		}
+	}
+	return envMap
 }
 
 // GetIndex returns the current index (for read-only queries).
