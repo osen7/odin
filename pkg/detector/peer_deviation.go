@@ -107,17 +107,6 @@ var peerRules = map[event.Kind]map[string]peerRule{
 // straggler itself: one node at a tenth of the throughput drags the baseline
 // down and shrinks the very deviation this detector exists to find. The median
 // does not move.
-func median(vs []float64) float64 {
-	sort.Float64s(vs)
-	n := len(vs)
-	if n == 0 {
-		return 0
-	}
-	if n%2 == 1 {
-		return vs[n/2]
-	}
-	return (vs[n/2-1] + vs[n/2]) / 2
-}
 
 // deviates reports whether v is far enough from med to be worth reporting.
 //
@@ -181,11 +170,23 @@ func (d *PeerDeviationDetector) Detect(events []*event.Event, topo *topology.Ind
 	return scenes
 }
 
-// groupKey identifies a peer group: one workload, since that is the only scope
-// where peers are comparable.
+// groupKey identifies a peer group: one workload, narrowed to the ranks within
+// it that do comparable work.
+//
+// The workload alone is not enough, which cost us a live false positive. One
+// PyTorchJob on this cluster holds 32 GPUs that split internally into 16 doing
+// FSDP training and 16 doing rollout generation, and gr_engine_active differs
+// between the halves because the work differs. A single median across the
+// workload lands between the two clusters, and the rule's 0.6 ratio then
+// reports up to 16 healthy GPUs as stragglers. No label fixes that — nobody
+// annotates which GPUs are generating. See peer_group.go.
 type groupKey struct {
 	workload topology.WorkloadInfo
 	kind     event.Kind
+	// behavior is the observed peer group id, or ungrouped when the entity
+	// published no fingerprint. Comparing the ungrouped ones against each other
+	// is the old whole-workload behavior, which is the right floor.
+	behavior int
 }
 
 // collect builds workload → metric → one sample per node.
@@ -225,10 +226,16 @@ func (d *PeerDeviationDetector) collect(
 		latest[k] = e
 	}
 
+	// Behavior grouping runs over all events, not just the watched ones: the
+	// fingerprint metrics are a different set from peerRules, and fb_used_bytes
+	// in particular is deliberately absent from peerRules because memory use
+	// legitimately varies by role.
+	behavior := groupByBehavior(events, topo)
+
 	out := make(map[groupKey]map[string][]sample)
 	for _, e := range latest {
 		for _, wl := range workloadsOnNode(topo, e.NodeID) {
-			key := groupKey{workload: wl, kind: e.Kind}
+			key := groupKey{workload: wl, kind: e.Kind, behavior: behavior.groupOf(e)}
 			if out[key] == nil {
 				out[key] = make(map[string][]sample)
 			}
@@ -312,9 +319,17 @@ func (d *PeerDeviationDetector) scene(
 			o.entity, metric, o.value, rule.unit, med, o.value/med))
 	}
 
+	// The peer count is the behavior group, not the job. Say so when they
+	// differ, because "1 of 16" on a job a human knows to have 32 GPUs reads as
+	// a bug in the detector unless the report explains where the other 16 went.
+	scope := ""
+	if key.behavior != ungrouped {
+		scope = " [peers sharing this rank's measured workload, not the whole job]"
+	}
+
 	s.RootCause = fmt.Sprintf(
-		"%s: %d of %d %s peer median on %s (median %.3g %s)",
-		key.workload.String(), len(outliers), len(all), direction, metric, med, rule.unit)
+		"%s: %d of %d %s peer median on %s (median %.3g %s)%s",
+		key.workload.String(), len(outliers), len(all), direction, metric, med, rule.unit, scope)
 
 	// Several outlier GPUs can share a node, so the node, pod and rank lists
 	// have to be deduplicated. Reporting one node eight times would read as
