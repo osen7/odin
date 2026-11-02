@@ -86,9 +86,10 @@ func portsByWorkload(
 
 // detectOne runs the median comparison inside a single bucket of peers.
 func (d *ThroughputMonitor) detectOne(events []*event.Event) []*Scene {
-	// Group by entity (e.g., "mlx5_0/1") and sum tx+rx deltas.
+	// Group by entity (e.g., "node1:mlx5_0/1") and sum tx+rx deltas.
 	entityThroughput := make(map[string]float64)
 	entityNode := make(map[string]string)
+	entityDevice := make(map[string]string)
 	entityEvents := make(map[string][]*event.Event)
 
 	for _, e := range events {
@@ -109,78 +110,106 @@ func (d *ThroughputMonitor) detectOne(events []*event.Event) []*Scene {
 		if strings.Contains(e.Metric, "xmit_bytes") || strings.Contains(e.Metric, "rcv_bytes") {
 			entityThroughput[e.EntityID] += e.Value.Numeric
 			entityNode[e.EntityID] = e.NodeID
+			// EntityID is "node:device" like "node1:mlx5_0/1". Extract the device
+			// part so we can group ports by device name: comparing mlx5_0/1 on one
+			// node against mlx5_1/1 on another would flag every unused NIC on the
+			// cluster, since nodes often have multiple devices where only some are
+			// wired to the training network.
+			if idx := strings.Index(e.EntityID, ":"); idx >= 0 {
+				entityDevice[e.EntityID] = e.EntityID[idx+1:]
+			} else {
+				// Fallback: if the format changes, treat the whole ID as the device.
+				entityDevice[e.EntityID] = e.EntityID
+			}
 			entityEvents[e.EntityID] = append(entityEvents[e.EntityID], e)
 		}
 	}
 
-	if len(entityThroughput) < 3 {
-		// Need at least 3 peers to compute a meaningful median. A job with two
-		// ports is not checked, which is the honest answer: with two readings
-		// there is no majority to be the odd one out. Folding it back into the
-		// cluster-wide pool to get a number would be the bug this function
-		// exists to avoid.
-		return nil
-	}
-
-	// Compute median throughput across this job's entities.
-	var values []float64
-	for _, v := range entityThroughput {
-		values = append(values, v)
-	}
-	sort.Float64s(values)
-	medianThroughput := values[len(values)/2]
-
-	// A port is slow if its throughput is less than 50% of the median AND the
-	// median is nonzero (to avoid firing when the entire cluster is idle).
-	const thresholdRatio = 0.5
-	const minMedianBytes = 1e9 // 1 GB, to filter out idle clusters
-
-	if medianThroughput < minMedianBytes {
-		return nil
+	// Group entities by device name. Each device group gets its own median.
+	deviceGroups := make(map[string][]string)
+	for entity, device := range entityDevice {
+		deviceGroups[device] = append(deviceGroups[device], entity)
 	}
 
 	var scenes []*Scene
-	for entity, throughput := range entityThroughput {
-		if throughput < medianThroughput*thresholdRatio && throughput > 0 {
-			node := entityNode[entity]
-			evs := entityEvents[entity]
+	for device, entities := range deviceGroups {
+		if len(entities) < 3 {
+			// Need at least 3 peers of the same device to compute a meaningful
+			// median. A job with two nodes is not checked, which is the honest
+			// answer: with two readings there is no majority to be the odd one
+			// out.
+			continue
+		}
 
-			// Find first and last timestamp from the evidence.
-			firstTS, lastTS := evs[0].TS, evs[0].TS
-			for _, e := range evs {
-				if e.TS < firstTS {
-					firstTS = e.TS
+		// Compute median throughput across this device group.
+		var values []float64
+		for _, entity := range entities {
+			values = append(values, entityThroughput[entity])
+		}
+		sort.Float64s(values)
+		medianThroughput := values[len(values)/2]
+
+		// A port is slow if its throughput is less than 50% of the median.
+		const thresholdRatio = 0.5
+		const minMedianBytes = 1e9 // 1 GB, to filter out idle device groups
+
+		if medianThroughput < minMedianBytes {
+			// This device group is idle or lightly loaded across the whole job.
+			// That is normal: not every NIC serves training traffic, and a job's
+			// NCCL topology may use only a subset of available devices.
+			continue
+		}
+
+		for _, entity := range entities {
+			throughput := entityThroughput[entity]
+			// The old code excluded throughput == 0 with `&& throughput > 0`,
+			// justified by "idle or failed, cannot distinguish". Now we can: if
+			// one port of this device is at zero while its same-device peers in
+			// the same job are saturated, that is not idle — it is dead. Keeping
+			// the exclusion here would silence exactly the failure mode this
+			// detector exists to catch.
+			if throughput < medianThroughput*thresholdRatio {
+				node := entityNode[entity]
+				evs := entityEvents[entity]
+
+				// Find first and last timestamp from the evidence.
+				firstTS, lastTS := evs[0].TS, evs[0].TS
+				for _, e := range evs {
+					if e.TS < firstTS {
+						firstTS = e.TS
+					}
+					if e.TS > lastTS {
+						lastTS = e.TS
+					}
 				}
-				if e.TS > lastTS {
-					lastTS = e.TS
-				}
+
+				// Convert bytes to GB/s. The delta is in bytes; the scrape interval
+				// is typically 30s, but we don't hardcode it. Instead, report the
+				// raw ratio so the user sees "port X is at 25% of median".
+				ratio := throughput / medianThroughput
+
+				scenes = append(scenes, &Scene{
+					ID:       "throughput_degradation",
+					Severity: event.SeverityWarning,
+					// The port. A cable or a NIC is the thing that degrades, and a
+					// node with two bad ports has two of them.
+					Subject: fmt.Sprintf("%s@%s", entity, node),
+					RootCause: fmt.Sprintf(
+						"Port %s throughput at %.0f%% of peer median (%.2f GB vs %.2f GB in last scrape)",
+						device, ratio*100, throughput/1e9, medianThroughput/1e9,
+					),
+					Detail: []string{
+						fmt.Sprintf("Median peer throughput: %.2f GB", medianThroughput/1e9),
+						fmt.Sprintf("This port: %.2f GB", throughput/1e9),
+						fmt.Sprintf("Compared against %d peers with device %s", len(entities)-1, device),
+						"Possible causes: network congestion, cable degradation, NIC firmware bug, or workload imbalance",
+					},
+					Nodes:   []string{node},
+					Events:  evs,
+					FirstTS: firstTS,
+					LastTS:  lastTS,
+				})
 			}
-
-			// Convert bytes to GB/s. The delta is in bytes; the scrape interval
-			// is typically 30s, but we don't hardcode it. Instead, report the
-			// raw ratio so the user sees "port X is at 25% of median".
-			ratio := throughput / medianThroughput
-
-			scenes = append(scenes, &Scene{
-				ID:       "throughput_degradation",
-				Severity: event.SeverityWarning,
-				// The port. A cable or a NIC is the thing that degrades, and a
-				// node with two bad ports has two of them.
-				Subject: fmt.Sprintf("%s@%s", entity, node),
-				RootCause: fmt.Sprintf(
-					"Port %s throughput at %.0f%% of peer median (%.2f GB vs %.2f GB in last scrape)",
-					entity, ratio*100, throughput/1e9, medianThroughput/1e9,
-				),
-				Detail: []string{
-					fmt.Sprintf("Median peer throughput: %.2f GB", medianThroughput/1e9),
-					fmt.Sprintf("This port: %.2f GB", throughput/1e9),
-					"Possible causes: network congestion, cable degradation, NIC firmware bug, or workload imbalance",
-				},
-				Nodes:   []string{node},
-				Events:  evs,
-				FirstTS: firstTS,
-				LastTS:  lastTS,
-			})
 		}
 	}
 
