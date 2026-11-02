@@ -79,9 +79,11 @@ func TestThroughputMonitor_IgnoresIdleCluster(t *testing.T) {
 	}
 }
 
-func TestThroughputMonitor_RequiresNonzeroDelta(t *testing.T) {
-	// One port has high cumulative counters but zero delta — it was active in
-	// the past but is idle now. Should not fire.
+func TestThroughputMonitor_ZeroThroughputBesideActivePeers(t *testing.T) {
+	// One port of a device has zero delta while two peers of the same device are
+	// saturated. Before per-device grouping this was excluded as "idle or failed,
+	// cannot distinguish". Now we can: zero beside active same-device peers in
+	// the same job is not idle — it is dead.
 	events := []*event.Event{
 		numEvent(100, event.KindLinkNet, "node1:mlx5_0/1", "node1", "xmit_bytes_delta", 100e9),
 		numEvent(100, event.KindLinkNet, "node1:mlx5_0/1", "node1", "rcv_bytes_delta", 100e9),
@@ -89,9 +91,8 @@ func TestThroughputMonitor_RequiresNonzeroDelta(t *testing.T) {
 		numEvent(100, event.KindLinkNet, "node2:mlx5_0/1", "node2", "xmit_bytes_delta", 100e9),
 		numEvent(100, event.KindLinkNet, "node2:mlx5_0/1", "node2", "rcv_bytes_delta", 100e9),
 
-		// This port has zero delta but high cumulative — idle now.
-		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "xmit_bytes", 1e12), // cumulative
-		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "rcv_bytes", 1e12),
+		// This port at zero is the signal: its device is in use (peers prove it),
+		// but this one node's instance is silent.
 		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "xmit_bytes_delta", 0),
 		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "rcv_bytes_delta", 0),
 	}
@@ -99,9 +100,48 @@ func TestThroughputMonitor_RequiresNonzeroDelta(t *testing.T) {
 	d := &ThroughputMonitor{}
 	scenes := d.Detect(events, topology.NewIndex())
 
-	// Should not fire: zero delta means idle, not slow.
+	// Should fire: zero delta beside active peers of the same device is a failure.
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1", len(scenes))
+	}
+	if n := scenes[0].Nodes; len(n) != 1 || n[0] != "node3" {
+		t.Errorf("Nodes = %v, want [node3]", n)
+	}
+	if !strings.Contains(scenes[0].RootCause, "0%") {
+		t.Errorf("RootCause should mention 0%% ratio: %q", scenes[0].RootCause)
+	}
+}
+
+func TestThroughputMonitor_IdleDeviceGroupIsNotReported(t *testing.T) {
+	// All ports of a device are at zero or near-zero. This is a legitimately
+	// idle device (maybe unused by the job's NCCL topology), not a fault.
+	events := []*event.Event{
+		// mlx5_0 ports all idle across the job.
+		numEvent(100, event.KindLinkNet, "node1:mlx5_0/1", "node1", "xmit_bytes_delta", 0),
+		numEvent(100, event.KindLinkNet, "node1:mlx5_0/1", "node1", "rcv_bytes_delta", 0),
+		numEvent(100, event.KindLinkNet, "node2:mlx5_0/1", "node2", "xmit_bytes_delta", 0),
+		numEvent(100, event.KindLinkNet, "node2:mlx5_0/1", "node2", "rcv_bytes_delta", 0),
+		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "xmit_bytes_delta", 0),
+		numEvent(100, event.KindLinkNet, "node3:mlx5_0/1", "node3", "rcv_bytes_delta", 0),
+
+		// Meanwhile mlx5_1 ports are active — the job uses that device, not mlx5_0.
+		numEvent(100, event.KindLinkNet, "node1:mlx5_1/1", "node1", "xmit_bytes_delta", 100e9),
+		numEvent(100, event.KindLinkNet, "node1:mlx5_1/1", "node1", "rcv_bytes_delta", 100e9),
+		numEvent(100, event.KindLinkNet, "node2:mlx5_1/1", "node2", "xmit_bytes_delta", 100e9),
+		numEvent(100, event.KindLinkNet, "node2:mlx5_1/1", "node2", "rcv_bytes_delta", 100e9),
+		numEvent(100, event.KindLinkNet, "node3:mlx5_1/1", "node3", "xmit_bytes_delta", 100e9),
+		numEvent(100, event.KindLinkNet, "node3:mlx5_1/1", "node3", "rcv_bytes_delta", 100e9),
+	}
+
+	d := &ThroughputMonitor{}
+	scenes := d.Detect(events, topology.NewIndex())
+
+	// The mlx5_0 group median is below minMedianBytes, so it does not fire.
+	// The mlx5_1 group is uniform, so it does not fire either.
 	if len(scenes) != 0 {
-		t.Errorf("fired on zero-delta port: %+v", scenes)
+		for _, s := range scenes {
+			t.Errorf("fired on idle device group: %s — %s", s.Subject, s.RootCause)
+		}
 	}
 }
 
