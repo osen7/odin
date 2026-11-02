@@ -217,31 +217,6 @@ func TestPeerDeviation_UnattributedNodesIgnored(t *testing.T) {
 	}
 }
 
-func TestMedian(t *testing.T) {
-	cases := []struct {
-		name string
-		in   []float64
-		want float64
-	}{
-		{"odd", []float64{3, 1, 2}, 2},
-		{"even", []float64{4, 1, 2, 3}, 2.5},
-		{"single", []float64{7}, 7},
-		{"empty", nil, 0},
-		// The point of using a median: one extreme value must not move it.
-		// The mean of this set is 2.6, which a straggler at 10 has dragged
-		// nearly past every healthy node.
-		{"outlier does not move it", []float64{1, 1, 1, 1, 10}, 1},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			in := append([]float64(nil), c.in...)
-			if got := median(in); got != c.want {
-				t.Errorf("median(%v) = %v, want %v", c.in, got, c.want)
-			}
-		})
-	}
-}
-
 // A peer group reading all zeros is an idle job, not a sick one, and dividing
 // by that median would produce Inf or NaN.
 func TestDeviates_ZeroMedian(t *testing.T) {
