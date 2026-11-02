@@ -20,6 +20,11 @@ Thumbs.db
 *.so
 *.dylib
 
+# Go binaries built in place by `go build -o <name> ./cmd/<name>`. 100MB each
+# and rebuilt from source every time, so they have no business in the tree.
+/ark-agent
+/ark-hub
+
 # Logs
 *.log
 

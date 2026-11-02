@@ -110,9 +110,11 @@ func nodeIdentity() string {
 // whatever interval the caller happened to use, making a byte-rate depend on
 // scrape timing rather than on the hardware.
 type collection struct {
-	node string
-	rdma *source.RDMASource
-	proc *source.ProcSource
+	node        string
+	rdma        *source.RDMASource
+	proc        *source.ProcSource
+	trainingLog *source.TrainingLogSource
+	cuptiKernel *source.CUPTIKernelSource
 
 	mu     sync.RWMutex
 	events []*event.Event
@@ -124,9 +126,11 @@ type collection struct {
 
 func newCollection(node, root string) *collection {
 	return &collection{
-		node: node,
-		rdma: source.NewRDMASourceAt(root, node),
-		proc: source.NewProcSourceAt(root, node),
+		node:        node,
+		rdma:        source.NewRDMASourceAt(root, node),
+		proc:        source.NewProcSourceAt(root, node),
+		trainingLog: source.NewTrainingLogSource(node),
+		cuptiKernel: source.NewCUPTIKernelSource(node),
 	}
 }
 
@@ -137,6 +141,8 @@ func newCollection(node, root string) *collection {
 // set: it gets the previous complete read instead.
 func (c *collection) refresh() {
 	events := append(c.rdma.Collect(), c.proc.Collect()...)
+	events = append(events, c.trainingLog.Collect()...)
+	events = append(events, c.cuptiKernel.Collect()...)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

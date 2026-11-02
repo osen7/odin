@@ -237,11 +237,46 @@ func (s *RDMASource) Collect() []*event.Event {
 	var out []*event.Event
 
 	for _, dev := range s.fs.listDir("sys", "class", "infiniband") {
+		out = append(out, s.collectDeviceConfig(ts, dev)...)
 		for _, port := range s.fs.listDir("sys", "class", "infiniband", dev, "ports") {
 			out = append(out, s.collectPort(ts, dev, port)...)
 		}
 		out = append(out, s.collectDevicePCIe(ts, dev)...)
 	}
+	return out
+}
+
+// collectDeviceConfig emits device-level configuration facts: firmware version,
+// NUMA node, node GUID. These are not counters; they are baseline snapshots
+// emitted every scrape so ConfigDriftDetector can compare them across 131 nodes
+// and flag the minority as misconfigured.
+func (s *RDMASource) collectDeviceConfig(ts uint64, dev string) []*event.Event {
+	base := s.fs.path("sys", "class", "infiniband", dev)
+	var out []*event.Event
+
+	// Firmware version. A node running fw 20.35.1012 when 130 peers report
+	// 20.36.2000 is the one that needs updating, not the other way around.
+	if raw, ok := s.fs.readStrAt(filepath.Join(base, "fw_ver")); ok {
+		out = append(out, s.text(ts, event.KindConfigFact, dev, "fw_version", raw))
+	}
+
+	// NUMA node. A NIC on node 0 when its peers are on node 1 can bottleneck
+	// cross-socket traffic. NUMA placement is set at boot; drift here means
+	// the BIOS config or the physical slot changed.
+	if raw, ok := s.fs.readStrAt(filepath.Join(base, "device", "numa_node")); ok {
+		if numa, ok := parseLeadingFloat(raw); ok {
+			out = append(out, s.num(ts, event.KindConfigFact, dev, "numa_node", numa))
+		}
+	}
+
+	// Node GUID. Should be stable across reboots; a change means the card was
+	// replaced or the firmware was reset. Not strictly config drift, but if
+	// one node's GUID flipped, the fabric manager may not have updated its
+	// tables yet, which breaks routing.
+	if raw, ok := s.fs.readStrAt(filepath.Join(base, "node_guid")); ok {
+		out = append(out, s.text(ts, event.KindConfigFact, dev, "node_guid", raw))
+	}
+
 	return out
 }
 
@@ -321,6 +356,7 @@ func (s *RDMASource) portState(ts uint64, entity, base string) []*event.Event {
 	if raw, ok := s.fs.readStrAt(filepath.Join(base, "link_layer")); ok {
 		out = append(out, s.text(ts, event.KindLinkNet, entity, "link_layer", raw))
 	}
+
 	return out
 }
 

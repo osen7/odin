@@ -129,6 +129,15 @@ func run(ctx context.Context) error {
 		// the hardware reports about itself; this one reads the cases where
 		// nothing is reported and a node is simply off its peers.
 		&detector.PeerDeviationDetector{},
+		// Real-time throughput monitoring inspired by BCCL: while BCCL instruments
+		// NCCL for per-communicator bandwidth, we observe port-level throughput from
+		// sysfs. A port at 25% of peer median is the early warning that training
+		// will degrade before it crashes.
+		&detector.ThroughputMonitor{},
+		// Training progress monitoring: parse training logs for step numbers,
+		// detect hung/slow ranks without NCCL instrumentation (Megatrace-inspired,
+		// but non-invasive: read logs from /var/log/containers, no patching).
+		&detector.LogPatternDetector{},
 	}
 
 	// Periodic detection loop

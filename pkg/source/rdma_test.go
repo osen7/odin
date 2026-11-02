@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/osen7/ark-infra/pkg/event"
 )
 
 func TestParseLeadingFloat(t *testing.T) {
@@ -303,3 +305,62 @@ func TestRDMAMissingTreeIsNotAnError(t *testing.T) {
 		t.Errorf("invented %d events from an empty tree", len(events))
 	}
 }
+
+func TestRDMAConfigFacts(t *testing.T) {
+	root := t.TempDir()
+	dev := "mlx5_0"
+	base := filepath.Join(root, "sys", "class", "infiniband", dev)
+
+	writeFixture(t, filepath.Join(base, "fw_ver"), "20.36.2000")
+	writeFixture(t, filepath.Join(base, "node_guid"), "0x506b4b0300e4da50")
+	writeFixture(t, filepath.Join(base, "device", "numa_node"), "1")
+
+	// Also add a port so Collect doesn't skip the device.
+	portBase := filepath.Join(base, "ports", "1")
+	writeFixture(t, filepath.Join(portBase, "state"), "4: ACTIVE")
+	writeFixture(t, filepath.Join(portBase, "rate"), "100 Gb/sec (4X EDR)")
+
+	s := NewRDMASourceAt(root, "n1")
+	events := s.Collect()
+
+	// Firmware version is a text fact — majority voting compares strings.
+	if got := text(t, events, dev, "fw_version"); got != "20.36.2000" {
+		t.Errorf("fw_version = %q, want %q", got, "20.36.2000")
+	}
+
+	// NUMA node is numeric — but the detector takes the mode, not median,
+	// because NUMA node 0/1/2/... is an enum that happens to be numeric.
+	if got := numeric(t, events, dev, "numa_node"); got != 1 {
+		t.Errorf("numa_node = %v, want 1", got)
+	}
+
+	// Node GUID is text — it's a hardware identifier, not a quantity.
+	if got := text(t, events, dev, "node_guid"); got != "0x506b4b0300e4da50" {
+		t.Errorf("node_guid = %q, want %q", got, "0x506b4b0300e4da50")
+	}
+
+	// All three must be KindConfigFact so ConfigDriftDetector sees them.
+	for _, metric := range []string{"fw_version", "numa_node", "node_guid"} {
+		ev, ok := find(events, dev, metric)
+		if !ok {
+			t.Errorf("missing %s", metric)
+			continue
+		}
+		if ev.Kind != event.KindConfigFact {
+			t.Errorf("%s Kind = %v, want %v", metric, ev.Kind, event.KindConfigFact)
+		}
+	}
+}
+
+func text(t *testing.T, events []*event.Event, entity, metric string) string {
+	t.Helper()
+	ev, ok := find(events, entity, metric)
+	if !ok {
+		t.Fatalf("no %s/%s", entity, metric)
+	}
+	if ev.Value.Kind != event.ValueText {
+		t.Fatalf("%s/%s is %v, not text", entity, metric, ev.Value.Kind)
+	}
+	return ev.Value.Text
+}
+

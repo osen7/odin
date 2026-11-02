@@ -181,6 +181,15 @@ func groupByBehavior(events []*event.Event, topo *topology.Index) behaviorGroups
 		byNode:   make(map[string]int),
 		byPod:    make(map[topology.PodKey]int),
 	}
+	// A node can belong to two workloads: one node on this cluster runs 6 pods
+	// spanning 2 RayClusters. Each workload is grouped independently, so the
+	// merge has to notice the collision instead of letting the second write win.
+	// Last-in-sorted-order would win deterministically, which is the bad kind of
+	// bug — never flaky, just a host metric quietly compared against the wrong
+	// job's GPUs. A shared node's memory pressure is caused by both jobs and
+	// belongs to neither group, so it is withdrawn to ungrouped.
+	nodeClaims := make(map[string]int)
+
 	// Group ids must not collide between workloads, so each workload's ids are
 	// offset past every id handed out so far.
 	next := 0
@@ -192,12 +201,20 @@ func groupByBehavior(events []*event.Event, topo *topology.Index) behaviorGroups
 			high = max(high, next+id+1)
 		}
 		for node, id := range g.byNode {
+			nodeClaims[node]++
 			merged.byNode[node] = next + id
 		}
 		for pod, id := range g.byPod {
+			// Pods need no such check: a pod belongs to one workload by
+			// construction, so two workloads cannot claim the same PodKey.
 			merged.byPod[pod] = next + id
 		}
 		next = high
+	}
+	for node, claims := range nodeClaims {
+		if claims > 1 {
+			delete(merged.byNode, node)
+		}
 	}
 	return merged
 }
@@ -286,8 +303,12 @@ func workloadOfEvent(e *event.Event, topo *topology.Index) (topology.WorkloadInf
 
 // sortedWorkloads orders the buckets so group ids are assigned deterministically
 // across runs; map iteration order would otherwise renumber them every tick.
-func sortedWorkloads(
-	byWorkload map[topology.WorkloadInfo][]*event.Event,
+//
+// Generic in the value type because three detectors now bucket by workload and
+// they bucket different things — events, ports, rank progress. The ordering has
+// nothing to do with the value, so neither should the function.
+func sortedWorkloads[T any](
+	byWorkload map[topology.WorkloadInfo]T,
 ) []topology.WorkloadInfo {
 	out := make([]topology.WorkloadInfo, 0, len(byWorkload))
 	for wl := range byWorkload {
