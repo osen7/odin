@@ -80,6 +80,20 @@ spec:
           protocol: TCP
         # /sys 和 /proc 挂在 /host 下,配合 -sys-root。两者都是 readOnly:
         # 这是只读约束在内核层面的兜底,而不是只靠代码自觉。
+        #
+        # 这里故意没有挂容器日志目录。TrainingLogSource 现在认 -sys-root 了,
+        # 所以"加一个 /host/var/log/containers 挂载"看起来就差这一步——不是。
+        # 实测(2026-11-02,全部 114 个运行中的 GPU pod,整日志扫描):
+        #   1. 容器 stdout 里没有训练 step。0/114 命中任何已知格式。104 个是
+        #      Ray worker,整个 stdout 就 11 行 `ray start --block` 横幅,
+        #      Ray 把 actor/driver 输出重定向到容器内文件了。
+        #   2. 这些节点上 /var/log/pods 是 drwxr-x--- root:root,日志文件是
+        #      -rw-r----- root:root。agent 是 uid 65534,挂进来也打不开。
+        #   3. /var/log/containers 下全是指向 /var/log/pods 绝对路径的符号链接,
+        #      挂到 /host/var/log/containers 之后每个链接都指向容器内不存在的路径。
+        # 三条各自独立致命。要让它工作得同时:改 runAsUser 为 0(放弃本文件
+        # 顶部那整套"按实测收紧"的前提)、挂真实路径、并且让训练框架把 step
+        # 打到 stdout。前两条是权限上的退步,第三条不在我们手里。
         volumeMounts:
         - name: host-sys
           mountPath: /host/sys

@@ -39,6 +39,20 @@ import (
 // before exec'ing the trainer, and a 32-GPU job read as 4-rank DDP. Declared
 // parallelism is kept as a fallback for jobs that publish honest labels on
 // clusters with no DCGM. See groupRanks and peer_group.go.
+//
+// It reports nothing on the cluster this was written for, and the reason is
+// upstream of here: its only input is TrainingLogSource, and no GPU pod on
+// these nodes puts training steps on container stdout. Measured over all 114
+// running GPU pods, whole-log scan, zero matches — Ray redirects actor and
+// driver output to files inside the container, and 104 of the 114 are Ray
+// workers whose entire stdout is an 11-line startup banner. See the comment on
+// TrainingLogSource for that measurement and for the two further things that
+// block it independently.
+//
+// So if you are here because `ark job why` never says a rank is hung: the
+// comparison below is not what is failing, and neither is the grouping. The
+// data never arrives. Nothing in this file can fix that, and no threshold here
+// is worth tuning until something feeds it.
 type LogPatternDetector struct{}
 
 func (d *LogPatternDetector) Name() string { return "log_pattern" }
