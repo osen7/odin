@@ -3,6 +3,7 @@ package source
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/osen7/ark-infra/pkg/event"
@@ -190,9 +191,9 @@ func TestExtractRankFromPodName(t *testing.T) {
 
 func TestParsePodNameFromLogPath(t *testing.T) {
 	cases := []struct {
-		path      string
-		wantPod   string
-		wantNS    string
+		path    string
+		wantPod string
+		wantNS  string
 	}{
 		{
 			"/var/log/containers/train-worker-3_default_main-abc123.log",
@@ -220,6 +221,199 @@ func TestParsePodNameFromLogPath(t *testing.T) {
 	}
 }
 
+// TestTrainingLogSource_ReadsOnlyTheTailOfALargeFile pins the read cost. The
+// previous implementation scanned from byte zero and kept a sliding window, so
+// a 10 MB log cost 10 MB per scrape to look at its last few hundred lines.
+func TestTrainingLogSource_ReadsOnlyTheTailOfALargeFile(t *testing.T) {
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "train-worker-0_default_main.log")
+
+	// 4 MiB of filler ahead of the real tail, past the 1 MiB read budget.
+	var b strings.Builder
+	filler := strings.Repeat("x", 200) + "\n"
+	for b.Len() < 4<<20 {
+		b.WriteString(filler)
+	}
+	// A step that must NOT be seen: it is buried beyond the budget, and a
+	// reader that finds it is reading the whole file.
+	b.WriteString("[Rank 0] Step 1, loss=0.9, time=1.0s\n")
+	for i := 0; i < 2000; i++ {
+		b.WriteString(filler)
+	}
+	b.WriteString("[Rank 0] Step 7000, loss=0.1, time=1.0s\n")
+	writeFile(t, logPath, b.String())
+
+	s := NewTrainingLogSource("node-tail")
+	s.logDir = logDir
+	events := s.Collect()
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	if events[0].Value.Numeric != 7000 {
+		t.Errorf("step = %v, want 7000 (the tail)", events[0].Value.Numeric)
+	}
+
+	// The budget is what bounds the cost; assert it rather than the elapsed
+	// time, which would make this test a flake on a loaded machine.
+	lines, err := s.readTailLines(logPath)
+	if err != nil {
+		t.Fatalf("readTailLines: %v", err)
+	}
+	if len(lines) > s.tailLines {
+		t.Errorf("read %d lines, want at most tailLines=%d", len(lines), s.tailLines)
+	}
+	var read int
+	for _, l := range lines {
+		read += len(l) + 1
+	}
+	if int64(read) > s.tailBytes {
+		t.Errorf("read %d bytes, want at most tailBytes=%d", read, s.tailBytes)
+	}
+}
+
+// TestTrainingLogSource_ShortFileKeepsItsFirstLine guards the partial-line
+// drop. Seeking into the middle of a file lands mid-line and that fragment is
+// discarded, but a file read from offset zero has no fragment — dropping one
+// there would silently eat a real line.
+func TestTrainingLogSource_ShortFileKeepsItsFirstLine(t *testing.T) {
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "train-worker-0_default_main.log")
+	// No leading newline: the step is the very first byte of the file.
+	writeFile(t, logPath, "[Rank 0] Step 42, loss=0.5, time=1.0s\n")
+
+	s := NewTrainingLogSource("node-short")
+	s.logDir = logDir
+	events := s.Collect()
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1 (the first line must survive)", len(events))
+	}
+	if events[0].Value.Numeric != 42 {
+		t.Errorf("step = %v, want 42", events[0].Value.Numeric)
+	}
+}
+
+// TestTrainingLogSource_LongLineIsNotDropped covers bufio's 64 KiB default. A
+// progress bar that never emits a newline, or a stack trace on one line, used
+// to stop the scanner and take the rest of the tail with it.
+func TestTrainingLogSource_LongLineIsNotDropped(t *testing.T) {
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "train-worker-0_default_main.log")
+	writeFile(t, logPath, strings.Repeat("y", 200*1024)+"\n"+
+		"[Rank 0] Step 55, loss=0.5, time=1.0s\n")
+
+	s := NewTrainingLogSource("node-longline")
+	s.logDir = logDir
+	events := s.Collect()
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	if events[0].Value.Numeric != 55 {
+		t.Errorf("step = %v, want 55", events[0].Value.Numeric)
+	}
+}
+
+// TestTrainingLogSource_UnreadableFileIsNotSilent is the failure this source
+// would actually hit in production: the files exist and the agent cannot open
+// them. /var/log/pods is drwxr-x--- root:root on these nodes and the logs are
+// -rw-r----- root:root, while the agent runs as uid 65534.
+func TestTrainingLogSource_UnreadableFileIsNotSilent(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root: file modes do not deny a read")
+	}
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "train-worker-0_default_main.log")
+	writeFile(t, logPath, "[Rank 0] Step 10, loss=0.5, time=1.0s\n")
+	if err := os.Chmod(logPath, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	s := NewTrainingLogSource("node-denied")
+	s.logDir = logDir
+
+	if events := s.Collect(); len(events) != 0 {
+		t.Fatalf("got %d events from an unreadable file, want 0", len(events))
+	}
+	if !strings.Contains(s.lastReport, "unreadable") {
+		t.Errorf("lastReport = %q, want it to name the unreadable files",
+			s.lastReport)
+	}
+}
+
+// TestTrainingLogSource_SilenceSaysWhich pins the three outcomes apart. They
+// were one silent nil, which is how a source that reaches nothing and a node
+// that has nothing to report became indistinguishable.
+func TestTrainingLogSource_SilenceSaysWhich(t *testing.T) {
+	t.Run("no files", func(t *testing.T) {
+		s := NewTrainingLogSource("node-empty-dir")
+		s.logDir = t.TempDir()
+		s.Collect()
+		if !strings.Contains(s.lastReport, "no log files matched") {
+			t.Errorf("lastReport = %q", s.lastReport)
+		}
+	})
+
+	t.Run("no parseable line", func(t *testing.T) {
+		logDir := t.TempDir()
+		writeFile(t, filepath.Join(logDir, "train-a_ns_main.log"),
+			"INFO ray start --block\nthis command will now block forever\n")
+
+		s := NewTrainingLogSource("node-ray")
+		s.logDir = logDir
+		s.Collect()
+		if !strings.Contains(s.lastReport, "no line matched") {
+			t.Errorf("lastReport = %q", s.lastReport)
+		}
+	})
+
+	t.Run("found events", func(t *testing.T) {
+		logDir := t.TempDir()
+		writeFile(t, filepath.Join(logDir, "train-a_ns_main.log"),
+			"[Rank 0] Step 3, loss=0.5, time=1.0s\n")
+
+		s := NewTrainingLogSource("node-ok")
+		s.logDir = logDir
+		s.Collect()
+		if !strings.Contains(s.lastReport, "1 events") {
+			t.Errorf("lastReport = %q", s.lastReport)
+		}
+	})
+}
+
+// TestTrainingLogSource_RepeatedSilenceReportsOnce keeps the logging from
+// becoming the noise it exists to cut through: these states are steady, and a
+// line every 15 seconds for a month is a line nobody reads.
+func TestTrainingLogSource_RepeatedSilenceReportsOnce(t *testing.T) {
+	s := NewTrainingLogSource("node-quiet")
+	s.logDir = t.TempDir()
+
+	s.Collect()
+	first := s.lastReport
+	if first == "" {
+		t.Fatal("first scrape reported nothing")
+	}
+	for i := 0; i < 5; i++ {
+		s.Collect()
+	}
+	if s.lastReport != first {
+		t.Errorf("lastReport changed to %q, want it unchanged at %q",
+			s.lastReport, first)
+	}
+}
+
+func TestNewTrainingLogSourceAt_HonorsRoot(t *testing.T) {
+	s := NewTrainingLogSourceAt("/host", "node-a")
+	if s.logDir != "/host/var/log/containers" {
+		t.Errorf("logDir = %q, want /host/var/log/containers", s.logDir)
+	}
+	// Empty root means the live host, matching NewRDMASourceAt.
+	if d := NewTrainingLogSourceAt("", "node-a").logDir; d != "/var/log/containers" {
+		t.Errorf("logDir = %q, want /var/log/containers", d)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
@@ -234,8 +428,10 @@ func TestTrainingLogSource_GenericStepFormat(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Create a log with generic training_step=N format (actual cluster format).
-	// Pod name mimics real cluster: bt-sshe5-...-worker-9w00-1-d0g3k where 1 is rank.
+	// A log in training_step=N format. The pod name is shaped like this
+	// cluster's, but the content is not: no GPU pod here puts steps on stdout
+	// (see the measurement in training_log.go). This test fixes the parsing of
+	// a format the code claims to support, nothing about what the cluster emits.
 	logPath := filepath.Join(tmpDir, "bt-sshe5-297868ca-6ba9-train-chat-db3f35-worker-9w00-1-d0g3k_xjdlp3-agent_pytorch-abc123.log")
 	content := `[TaskRunnerV1 pid=9593] Training Progress:  31%|███       | 93/300 [2:42:33<6:24:08, 111.35s/it]
 [TaskRunnerV1 pid=9593] [RolloutServerStatus] training_step=94 interval_seconds=60.002

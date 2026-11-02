@@ -129,7 +129,7 @@ func newCollection(node, root string) *collection {
 		node:        node,
 		rdma:        source.NewRDMASourceAt(root, node),
 		proc:        source.NewProcSourceAt(root, node),
-		trainingLog: source.NewTrainingLogSource(node),
+		trainingLog: source.NewTrainingLogSourceAt(root, node),
 		cuptiKernel: source.NewCUPTIKernelSource(node),
 	}
 }

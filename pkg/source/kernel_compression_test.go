@@ -84,9 +84,9 @@ func TestCompressKernelDurations_BimodalDistribution(t *testing.T) {
 // TestCompressKernelDurations_EdgeCases tests boundary conditions.
 func TestCompressKernelDurations_EdgeCases(t *testing.T) {
 	tests := []struct {
-		name     string
-		samples  []float64
-		wantLen  int
+		name    string
+		samples []float64
+		wantLen int
 	}{
 		{
 			name:    "empty",
@@ -156,7 +156,7 @@ func TestPercentile(t *testing.T) {
 		want float64
 	}{
 		{0.0, 10},
-		{0.5, 55},  // median
+		{0.5, 55}, // median
 		{1.0, 100},
 		{0.25, 32.5},
 		{0.75, 77.5},
@@ -172,7 +172,23 @@ func TestPercentile(t *testing.T) {
 
 // generateLogNormal generates samples from a log-normal distribution.
 // Parameters are specified as (p50, p99) for interpretability.
+// generateLogNormal draws from a fixed seed, not the global source.
+//
+// It used the global rand, which Go 1.20 and later seed randomly at startup.
+// So every run drew a different sample and then asserted a cluster count and
+// two percentiles against it, which failed a few runs in a hundred: observed
+// once as "Expected 1 cluster, got 2" with count 438 of 1000. A test that
+// fails occasionally for no reason teaches everyone to re-run it, and the next
+// real regression gets re-run too.
+//
+// Fixed seed, not a loosened threshold. The thresholds are what the test is
+// about; the sample being different each time was never part of it.
 func generateLogNormal(n int, p50, p99 float64) []float64 {
+	// Derived from the parameters so the two peaks in the bimodal test get
+	// different sequences, and the same ones on every run.
+	rng := rand.New(rand.NewSource(int64(n)*1_000_003 +
+		int64(p50)*1009 + int64(p99)))
+
 	// Derive log-normal parameters from percentiles
 	mu := math.Log(p50)
 	sigma := (math.Log(p99) - math.Log(p50)) / 2.326
@@ -180,8 +196,8 @@ func generateLogNormal(n int, p50, p99 float64) []float64 {
 	samples := make([]float64, n)
 	for i := 0; i < n; i++ {
 		// Box-Muller transform for normal distribution
-		u1 := rand.Float64()
-		u2 := rand.Float64()
+		u1 := rng.Float64()
+		u2 := rng.Float64()
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 
 		// Log-normal: exp(μ + σZ)
