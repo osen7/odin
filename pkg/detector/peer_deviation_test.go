@@ -343,3 +343,124 @@ func TestPeerDeviation_ZeroThroughputIsTheSignal(t *testing.T) {
 		t.Errorf("Detail = %v, want gpu-0@node-c", scenes[0].Detail)
 	}
 }
+
+// A GPU belongs to one job. On a shared node it must be compared against that
+// job's GPUs and no others.
+//
+// collect grouped every event by workloadsOnNode, which fans a reading out to
+// every workload on the node. For a host metric that is right — a node that is
+// paging holds up every job on it. For a GPU it is wrong: the card is allocated
+// to exactly one pod, DCGM says which (SetDevicePod, from the exporter's own
+// labels), and fanning it out puts job A's cards into job B's median and job
+// B's into job A's.
+//
+// This cluster has such a node: one of 108 runs 6 pods across 2 RayClusters.
+// Here job-a's eight cards idle at 0.02 and job-b's eight run at 0.99, both
+// uniform, both healthy. Pooled, the median lands between them and every card
+// on the node is reported — twice, once per workload.
+func TestPeerDeviation_SharedNodeComparesEachJobsOwnGPUs(t *testing.T) {
+	jobA := topology.WorkloadInfo{Kind: "RayCluster", Name: "job-a", Namespace: "ray"}
+	jobB := topology.WorkloadInfo{Kind: "RayCluster", Name: "job-b", Namespace: "ray"}
+
+	topo := topology.NewIndex()
+	var events []*event.Event
+
+	// Both jobs put a pod on node-shared, and each has three more nodes of its
+	// own so that either job alone clears minPeers.
+	place := func(wl topology.WorkloadInfo, node string, rank int, firstGPU int, util float64) {
+		pod := topology.PodKey{
+			Namespace: wl.Namespace,
+			Name:      fmt.Sprintf("%s-worker-%d", wl.Name, rank),
+		}
+		topo.SetPodPlacement(pod, node, 8)
+		topo.SetPodWorkload(pod, wl)
+		topo.SetPodRank(pod, rank)
+		for g := firstGPU; g < firstGPU+8; g++ {
+			dev := fmt.Sprintf("gpu-%d@%s", g, node)
+			topo.SetDevicePod(dev, pod)
+			events = append(events, gpuEvent(1000, node, dev,
+				event.KindComputeUtil, "gr_engine_active", util))
+		}
+	}
+
+	// job-a is between steps: uniformly idle, which is healthy.
+	place(jobA, "node-shared", 0, 0, 0.02)
+	place(jobA, "node-a1", 1, 0, 0.02)
+	place(jobA, "node-a2", 2, 0, 0.02)
+	place(jobA, "node-a3", 3, 0, 0.02)
+	// job-b is mid-step on the other half of the shared node's cards.
+	place(jobB, "node-shared", 0, 8, 0.99)
+	place(jobB, "node-b1", 1, 0, 0.99)
+	place(jobB, "node-b2", 2, 0, 0.99)
+	place(jobB, "node-b3", 3, 0, 0.99)
+
+	scenes := (&PeerDeviationDetector{}).Detect(events, topo)
+
+	for _, s := range scenes {
+		t.Errorf("reported: %s", s.RootCause)
+	}
+	if len(scenes) != 0 {
+		t.Fatalf("got %d scenes, want 0 — each job is uniform within itself", len(scenes))
+	}
+}
+
+// The flip side: a straggler on the shared node still has to be found, and
+// attributed to the job that owns the card rather than to its neighbour.
+func TestPeerDeviation_SharedNodeStillFindsTheStraggler(t *testing.T) {
+	jobA := topology.WorkloadInfo{Kind: "RayCluster", Name: "job-a", Namespace: "ray"}
+	jobB := topology.WorkloadInfo{Kind: "RayCluster", Name: "job-b", Namespace: "ray"}
+
+	topo := topology.NewIndex()
+	var events []*event.Event
+	place := func(wl topology.WorkloadInfo, node string, rank, firstGPU int, util float64, slow int) {
+		pod := topology.PodKey{
+			Namespace: wl.Namespace,
+			Name:      fmt.Sprintf("%s-worker-%d", wl.Name, rank),
+		}
+		topo.SetPodPlacement(pod, node, 8)
+		topo.SetPodWorkload(pod, wl)
+		topo.SetPodRank(pod, rank)
+		for g := firstGPU; g < firstGPU+8; g++ {
+			dev := fmt.Sprintf("gpu-%d@%s", g, node)
+			topo.SetDevicePod(dev, pod)
+			v := util
+			if g == slow {
+				v = 0.1
+			}
+			events = append(events, gpuEvent(1000, node, dev,
+				event.KindComputeUtil, "gr_engine_active", v))
+		}
+	}
+
+	// job-b owns gpu-8..15 on the shared node, and gpu-12 is the straggler.
+	place(jobA, "node-shared", 0, 0, 0.02, -1)
+	place(jobA, "node-a1", 1, 0, 0.02, -1)
+	place(jobA, "node-a2", 2, 0, 0.02, -1)
+	place(jobA, "node-a3", 3, 0, 0.02, -1)
+	place(jobB, "node-shared", 0, 8, 0.99, 12)
+	place(jobB, "node-b1", 1, 0, 0.99, -1)
+	place(jobB, "node-b2", 2, 0, 0.99, -1)
+	place(jobB, "node-b3", 3, 0, 0.99, -1)
+
+	scenes := (&PeerDeviationDetector{}).Detect(events, topo)
+
+	if len(scenes) != 1 {
+		for _, s := range scenes {
+			t.Logf("got: %s", s.RootCause)
+		}
+		t.Fatalf("got %d scenes, want 1", len(scenes))
+	}
+	s := scenes[0]
+	if len(s.Detail) != 1 || !strings.Contains(s.Detail[0], "gpu-12@node-shared") {
+		t.Errorf("Detail = %v, want gpu-12@node-shared", s.Detail)
+	}
+	// Attributed to job-b, which owns the card. Blaming job-a sends someone to
+	// read the wrong job's logs.
+	if len(s.Workloads) != 1 || s.Workloads[0].Name != "job-b" {
+		t.Errorf("Workloads = %v, want job-b", s.Workloads)
+	}
+	// Compared against job-b's 32 cards, not all 64 on the node's two jobs.
+	if !strings.Contains(s.RootCause, "1 of 32") {
+		t.Errorf("RootCause = %q, want 1 of 32", s.RootCause)
+	}
+}

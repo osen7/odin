@@ -274,29 +274,49 @@ func bucketByWorkload(
 	return out
 }
 
-// workloadOfEvent resolves the workload owning an event's subject.
+// workloadsOfEvent resolves the workloads an event's subject belongs to, using
+// the most specific identity the event carries.
 //
 // Device, then pod, then node — the same precedence as groupOf, for the same
-// reason. The node path is last and is only trusted when the node runs exactly
-// one workload: 107 of 108 nodes here hold a single GPU pod, but the one
-// exception spans two RayClusters, and guessing on that node would put another
-// job's cards into this job's median.
-func workloadOfEvent(e *event.Event, topo *topology.Index) (topology.WorkloadInfo, bool) {
+// reason. A device resolves to exactly one workload, because a GPU is allocated
+// to exactly one pod and DCGM reports which (SetDevicePod, from the exporter's
+// own labels). So does a pod. Only the node path can return several, and it
+// returns all of them rather than guessing: 107 of 108 nodes here hold a single
+// GPU pod, but one runs 6 pods across 2 RayClusters.
+//
+// Several is the right answer for a host reading and not a failure to decide. A
+// node that is paging holds up every job on it, and each job's own peers are
+// the right yardstick for its ranks, so the sample belongs in both groups. What
+// is wrong is doing that to a *device* reading: the card is job A's, and putting
+// it in job B's median moves job B's baseline for no reason.
+func workloadsOfEvent(e *event.Event, topo *topology.Index) []topology.WorkloadInfo {
+	if topo == nil {
+		return nil
+	}
 	if e.EntityID != "" {
 		if wl, ok := topo.GetWorkloadByDevice(e.EntityID); ok {
-			return wl, true
+			return []topology.WorkloadInfo{wl}
 		}
 	}
 	if e.PodName != "" && e.Namespace != "" {
 		pod := topology.PodKey{Namespace: e.Namespace, Name: e.PodName}
 		if wl, ok := topo.GetWorkloadByPod(pod); ok {
-			return wl, true
+			return []topology.WorkloadInfo{wl}
 		}
 	}
 	if e.NodeID != "" {
-		if wls := workloadsOnNode(topo, e.NodeID); len(wls) == 1 {
-			return wls[0], true
-		}
+		return workloadsOnNode(topo, e.NodeID)
+	}
+	return nil
+}
+
+// workloadOfEvent is workloadsOfEvent for the callers that need one answer or
+// none: bucketing a fingerprint, where an event that could belong to either of
+// two jobs must belong to neither. Guessing on the shared node would put
+// another job's cards into this job's median.
+func workloadOfEvent(e *event.Event, topo *topology.Index) (topology.WorkloadInfo, bool) {
+	if wls := workloadsOfEvent(e, topo); len(wls) == 1 {
+		return wls[0], true
 	}
 	return topology.WorkloadInfo{}, false
 }

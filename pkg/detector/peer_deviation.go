@@ -189,16 +189,25 @@ type groupKey struct {
 	behavior int
 }
 
-// collect builds workload → metric → one sample per node.
+// collect builds workload → metric → one sample per entity.
 //
-// The grouping has to run workload → nodes, not the other way round, because
-// these events carry only NodeID: node-exporter reads the host, so there is no
-// PodName on a mem_used_ratio event and ByWorkload sees nothing. The path back
-// is PodsOnNode followed by GetWorkloadByPod, which needs no new topology API.
+// Each sample is filed under whoever owns its subject, which workloadsOfEvent
+// decides from the identity the event actually carries. Two shapes of event
+// arrive here and they resolve differently:
 //
-// A node hosting two jobs lands in both groups. That is correct, not a
-// duplicate: a node that is paging holds up every job running on it, and each
-// job's peers are the right yardstick for its own ranks.
+// A host reading has only a NodeID — node-exporter reads the host, so there is
+// no PodName on a mem_used_ratio event. It lands in the group of every job on
+// that node, and that is correct rather than duplicated: a node that is paging
+// holds up every job running on it, and each job's peers are the right
+// yardstick for its own ranks.
+//
+// A device reading carries the device as its EntityID, and a GPU belongs to
+// exactly one pod. Fanning those out by node was a bug: on the one node here
+// that runs 6 pods across 2 RayClusters, job A's eight cards joined job B's
+// median and shifted the baseline job B's own cards were judged against.
+// Grouping by behavior did not save it, because a fingerprint needs all three
+// of its metrics present and a scrape that is missing one leaves every card
+// ungrouped.
 func (d *PeerDeviationDetector) collect(
 	events []*event.Event, topo *topology.Index,
 ) map[groupKey]map[string][]sample {
@@ -234,7 +243,7 @@ func (d *PeerDeviationDetector) collect(
 
 	out := make(map[groupKey]map[string][]sample)
 	for _, e := range latest {
-		for _, wl := range workloadsOnNode(topo, e.NodeID) {
+		for _, wl := range workloadsOfEvent(e, topo) {
 			key := groupKey{workload: wl, kind: e.Kind, behavior: behavior.groupOf(e)}
 			if out[key] == nil {
 				out[key] = make(map[string][]sample)
