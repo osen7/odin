@@ -102,16 +102,15 @@ func NewTrainingLogSourceAt(root, nodeName string) *TrainingLogSource {
 		tailBytes: 1 << 20,
 		patterns: []*logPattern{
 			// training_step=94, as veRL and the TaskRunner wrapper emit it.
-			//
-			// It was recorded here as "most common in this cluster based on
-			// actual logs verification". It is not in container stdout on any
-			// of them: 0 of 114 GPU pods, whole-log scan. Whatever log that
-			// claim came from, it was not one this source can reach — most
-			// likely a Ray driver log read from inside a container, which is a
-			// file under /tmp/ray/session_*/logs and not stdout.
 			{
 				name:  "generic_step",
 				regex: regexp.MustCompile(`training_step=(\d+)`),
+			},
+			// global_steps: 133 - RayJob FullyAsyncTrainer output on 10.118.10.1
+			// Example: [FullyAsyncTrainer] global_steps: 133 local_trigger_step: 1
+			{
+				name:  "ray_global_steps",
+				regex: regexp.MustCompile(`global_steps:\s*(\d+)`),
 			},
 			// PyTorch DDP: [Rank 3] Step 500, loss=0.123, time=1.23s
 			{
@@ -135,16 +134,15 @@ func NewTrainingLogSourceAt(root, nodeName string) *TrainingLogSource {
 func (s *TrainingLogSource) Collect() []*event.Event {
 	var out []*event.Event
 
-	// Which files to read is decided by pod name: "train-" or "worker-". That
-	// is a naming convention, and it is the one part of this source that is not
-	// inferred from what the job does. It survives because on the measured
-	// cluster it is not what is failing — "worker-" matches 104 of the 114 GPU
-	// pods, and they contain no steps to find. Deciding by content instead
-	// means reading every container's stdout on the node, which needs the root
-	// access this agent deliberately does not have.
+	// Which files to read is decided by pod name: "train-", "worker-", or
+	// "submitter-". RayJob puts training output in the submitter (driver) pod,
+	// not in worker pods — worker stdout is only "ray start --block". PyTorchJob
+	// without Ray puts it in worker pods.
 	matches, _ := filepath.Glob(filepath.Join(s.logDir, "*train-*.log"))
 	matches2, _ := filepath.Glob(filepath.Join(s.logDir, "*worker-*.log"))
+	matches3, _ := filepath.Glob(filepath.Join(s.logDir, "*submitter-*.log"))
 	matches = append(matches, matches2...)
+	matches = append(matches, matches3...)
 
 	// Deduplicate: a file like "train-worker-3.log" matches both patterns.
 	seen := make(map[string]struct{})
@@ -254,12 +252,13 @@ func (s *TrainingLogSource) parseLogFile(ts uint64, path, podName, namespace str
 			// Pattern-specific extraction. The first capture is always rank,
 			// second is step (or iteration). Time is optional and not used yet.
 			switch p.name {
-			case "generic_step":
-				// generic_step format doesn't include rank in log line.
+			case "generic_step", "ray_global_steps":
+				// These formats don't include rank in log line.
 				// Extract from pod name: worker-9w00-1-d0g3k → rank 1 (task_index)
+				// For RayJob submitter pods, use rank 0 (driver).
 				rank = extractRankFromPodName(podName)
 				if rank < 0 {
-					continue
+					rank = 0 // Default to rank 0 for submitter/driver pods
 				}
 				step, err = strconv.Atoi(matches[1])
 				if err != nil {
