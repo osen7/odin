@@ -78,17 +78,18 @@ func (b *realCUPTIBackend) Collect() ([]KernelTrace, error) {
 	traces := make([]KernelTrace, int(count))
 	for i := 0; i < int(count); i++ {
 		ct := &buf[i]
+		// C side provides duration_ms as elapsed time in milliseconds
+		// Convert to nanoseconds for consistency
+		durationNs := uint64(ct.duration_ms * 1e6)
+
 		traces[i] = KernelTrace{
 			Name:     C.GoString(&ct.name[0]),
 			DeviceID: uint32(ct.device),
 			StreamID: uint32(ct.stream),
-			Start:    0, // C side reports duration directly
-			End:      0,
+			Start:    0,
+			End:      durationNs, // End-Start = duration when Start=0
 			PID:      uint32(ct.pid),
 		}
-		// Store duration in nanoseconds for consistency with KernelTrace.Duration()
-		durationNs := uint64(ct.duration_ms * 1e6)
-		traces[i].End = durationNs
 	}
 
 	return traces, nil

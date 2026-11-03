@@ -45,9 +45,17 @@ static unsigned long g_total_kernels = 0;
 static unsigned long g_dropped_kernels = 0;
 
 // Helper: check if buffer is full (leave 10% headroom for backpressure)
-static int buffer_full() {
+// Must be called with g_buffer_lock held, or accept stale reads for optimization.
+static int buffer_full_unlocked() {
     int used = (g_write_idx - g_read_idx + BUFFER_SIZE) % BUFFER_SIZE;
     return used > (BUFFER_SIZE * 9 / 10);
+}
+
+static int buffer_full() {
+    pthread_mutex_lock(&g_buffer_lock);
+    int full = buffer_full_unlocked();
+    pthread_mutex_unlock(&g_buffer_lock);
+    return full;
 }
 
 // Helper: check if current process should be traced
