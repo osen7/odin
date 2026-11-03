@@ -212,6 +212,13 @@ func ignoreTopo(f func(context.Context) ([]*event.Event, error)) scrape {
 
 func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 	detectors []detector.Detector, topo *topology.Index, tracker *incident.Tracker) error {
+
+	// Guard against nil topology during startup or rebuild failure
+	if topo == nil {
+		log.Printf("Skipping detection cycle: topology not ready")
+		return nil
+	}
+
 	var allEvents []*event.Event
 	counts := make([]string, 0, len(scrapers))
 

@@ -85,6 +85,13 @@ static void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *ma
     // Pre-allocate 8MB buffer per request
     *size = 8 * 1024 * 1024;
     *buffer = (uint8_t *)malloc(*size);
+    if (*buffer == NULL) {
+        // malloc failed: signal CUPTI to not use this buffer
+        *size = 0;
+        *maxNumRecords = 0;
+        fprintf(stderr, "[CUPTI] malloc failed for activity buffer\n");
+        return;
+    }
     *maxNumRecords = 0;
 }
 

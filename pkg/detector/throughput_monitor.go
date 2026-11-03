@@ -147,7 +147,15 @@ func (d *ThroughputMonitor) detectOne(events []*event.Event) []*Scene {
 			values = append(values, entityThroughput[entity])
 		}
 		sort.Float64s(values)
-		medianThroughput := values[len(values)/2]
+
+		// Properly compute median for both odd and even lengths
+		var medianThroughput float64
+		n := len(values)
+		if n%2 == 1 {
+			medianThroughput = values[n/2]
+		} else {
+			medianThroughput = (values[n/2-1] + values[n/2]) / 2
+		}
 
 		// A port is slow if its throughput is less than 50% of the median.
 		const thresholdRatio = 0.5

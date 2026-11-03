@@ -292,7 +292,8 @@ func (s *LocalStorage) QueryEvents(ctx context.Context, opts storage.EventQueryO
 
 	query += " ORDER BY timestamp DESC"
 	if opts.Limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", opts.Limit)
+		query += " LIMIT ?"
+		args = append(args, opts.Limit)
 	}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -503,7 +504,8 @@ func (s *LocalStorage) ListIncidents(ctx context.Context, opts storage.IncidentQ
 
 	query += " ORDER BY timestamp DESC"
 	if opts.Limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", opts.Limit)
+		query += " LIMIT ?"
+		args = append(args, opts.Limit)
 	}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)

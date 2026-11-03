@@ -314,10 +314,33 @@ func (a *Agent) collectRDMA(ctx context.Context) map[string]*RDMAMetrics {
 
 	a.mu.Lock()
 	delta := now.Sub(a.lastRDMATime).Seconds()
+	lastTime := a.lastRDMATime
 	a.mu.Unlock()
 
-	if delta <= 0 {
-		return nil
+	// On first collection or clock adjustment, update baseline and return empty
+	if delta <= 0 || lastTime.IsZero() {
+		entries, err := os.ReadDir("/sys/class/infiniband")
+		if err != nil {
+			return nil
+		}
+
+		a.mu.Lock()
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "mlx5_") || strings.Contains(entry.Name(), "bond") {
+				continue
+			}
+			countersPath := filepath.Join("/sys/class/infiniband", entry.Name(), "ports/1/counters")
+			a.lastRDMACounters[entry.Name()] = RDMACounters{
+				TxBytes:   readCounter(countersPath, "port_xmit_data") * 4,
+				RxBytes:   readCounter(countersPath, "port_rcv_data") * 4,
+				TxPackets: readCounter(countersPath, "port_xmit_packets"),
+				RxPackets: readCounter(countersPath, "port_rcv_packets"),
+			}
+		}
+		a.lastRDMATime = now
+		a.mu.Unlock()
+
+		return nil // Return nil on first collection
 	}
 
 	entries, err := os.ReadDir("/sys/class/infiniband")

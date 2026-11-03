@@ -56,7 +56,8 @@ func (d *HWFaultDetector) Detect(events []*event.Event, topo *topology.Index) []
 		hw := primary.Value.HWError
 
 		scene := &Scene{
-			ID:       "hardware_fault_impact",
+			// Use node-specific ID to avoid collision across nodes
+			ID:       fmt.Sprintf("hardware_fault_impact:%s", nodeID),
 			Severity: hw.Severity,
 			Events:   faults,
 			FirstTS:  faults[0].TS,

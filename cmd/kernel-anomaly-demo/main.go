@@ -114,7 +114,11 @@ func generateLogNormal(n int, p50, p99 float64) []float64 {
 
 	samples := make([]float64, n)
 	for i := 0; i < n; i++ {
+		// Box-Muller transform: guard against u1=0
 		u1 := rand.Float64()
+		for u1 == 0 {
+			u1 = rand.Float64()
+		}
 		u2 := rand.Float64()
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 		samples[i] = math.Exp(mu + sigma*z)
