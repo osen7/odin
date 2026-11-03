@@ -469,3 +469,45 @@ func TestTrainingLogSource_GenericStepFormat(t *testing.T) {
 		t.Errorf("expected Namespace xjdlp3-agent, got %s", e.Namespace)
 	}
 }
+
+func TestTrainingLogSource_RayJobGlobalSteps(t *testing.T) {
+	logDir := t.TempDir()
+	// RayJob submitter pod naming pattern from 10.118.10.1
+	logPath := filepath.Join(logDir, "bt-chgao3-0aebc5e8-b101-rayjob-submitter-hmr4s_default_submitter.log")
+
+	// Actual RayJob output from cluster verification
+	writeFile(t, logPath, `
+[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [SessionBatchAssert] step=133 prompts={'math_high': 64} responses={'math_high': 128} n=2
+[36m(WorkerDict pid=1344, ip=10.118.60.2)[0m [optimizer_step] Unscale: 0.00 ms | Clip grad: 8.84 ms | Optimizer step: 16.98 ms | Total: 25.92 ms
+[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 133 local_trigger_step: 1 trigger_parameter_sync_step: 1 10:21:05.023
+[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 134 local_trigger_step: 2 trigger_parameter_sync_step: 2 10:21:06.045
+[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 135 local_trigger_step: 3 trigger_parameter_sync_step: 3 10:21:07.102
+`)
+
+	s := NewTrainingLogSource("node-a")
+	s.logDir = logDir
+	events := s.Collect()
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+
+	e := events[0]
+	if e.Kind != event.KindProcessState {
+		t.Errorf("Kind = %v, want KindProcessState", e.Kind)
+	}
+	// Submitter pod defaults to rank 0
+	if e.EntityID != "rank-0" {
+		t.Errorf("EntityID = %q, want %q", e.EntityID, "rank-0")
+	}
+	if e.Metric != "training_step_last" {
+		t.Errorf("Metric = %q, want %q", e.Metric, "training_step_last")
+	}
+	// Should capture the highest step (135)
+	if e.Value.Numeric != 135 {
+		t.Errorf("Value = %v, want 135", e.Value.Numeric)
+	}
+	if !strings.HasPrefix(e.PodName, "bt-chgao3") || !strings.Contains(e.PodName, "submitter") {
+		t.Errorf("PodName = %q, want RayJob submitter pod", e.PodName)
+	}
+}
