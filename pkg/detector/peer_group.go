@@ -386,8 +386,9 @@ func buildFingerprints(events []*event.Event) []fingerprint {
 		if raw[e.EntityID] == nil {
 			raw[e.EntityID] = make([]reading, len(fingerprintMetrics))
 		}
+		// Keep newer event: prev.ts < e.TS (not >)
 		if prev := raw[e.EntityID][i]; prev.have && prev.ts > e.TS {
-			continue
+			continue // Skip older event
 		}
 		raw[e.EntityID][i] = reading{value: e.Value.Numeric, ts: e.TS, have: true}
 		nodes[e.EntityID] = e.NodeID

@@ -41,6 +41,8 @@ type ArkIncident struct {
 // ArkIncidentSpec holds the diagnostic output.
 type ArkIncidentSpec struct {
 	// Scene identifies the fault pattern matched
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
 	Scene string `json:"scene"`
 
 	// Subject names what the scene is about, at the granularity the detector
@@ -55,9 +57,13 @@ type ArkIncidentSpec struct {
 	Subject string `json:"subject,omitempty"`
 
 	// Severity of the incident
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=critical;warning;info
 	Severity string `json:"severity"`
 
 	// RootCause is the primary diagnosis
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
 	RootCause string `json:"rootCause"`
 
 	// Detail holds secondary causes or context

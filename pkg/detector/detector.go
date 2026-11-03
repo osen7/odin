@@ -81,6 +81,9 @@ func ByNode(events []*event.Event) map[string][]*event.Event {
 // ByWorkload groups events by workload (via topology).
 func ByWorkload(events []*event.Event, topo *topology.Index) map[string][]*event.Event {
 	m := make(map[string][]*event.Event)
+	if topo == nil {
+		return m
+	}
 	for _, e := range events {
 		if e.PodName != "" {
 			pod := topology.PodKey{Namespace: e.Namespace, Name: e.PodName}

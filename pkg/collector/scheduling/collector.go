@@ -173,18 +173,21 @@ func (c *Collector) processPod(ctx context.Context, pod *corev1.Pod) {
 	// PodScheduled=False with a message explaining why.
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
+			// Use pod UID + condition type as stable ID (not LastTransitionTime)
+			// to avoid duplicates when condition flips False→True→False
 			ev := &types.Event{
-				ID:        fmt.Sprintf("pod-unschedulable-%s-%d", pod.UID, cond.LastTransitionTime.Unix()),
+				ID:        fmt.Sprintf("pod-unschedulable-%s", pod.UID),
 				Timestamp: cond.LastTransitionTime.Time,
 				Layer:     types.LayerScheduling,
 				Severity:  types.SeverityWarning,
 				SID:       sid,
 				Type:      "pod_unschedulable",
 				Details: map[string]interface{}{
-					"pod_name":  pod.Name,
-					"namespace": pod.Namespace,
-					"reason":    cond.Reason,
-					"message":   cond.Message,
+					"pod_name":           pod.Name,
+					"namespace":          pod.Namespace,
+					"reason":             cond.Reason,
+					"message":            cond.Message,
+					"last_transition_ts": cond.LastTransitionTime.Unix(),
 				},
 			}
 			c.storage.AppendEvent(ctx, ev)
