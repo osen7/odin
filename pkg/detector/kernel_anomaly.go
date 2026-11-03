@@ -143,6 +143,7 @@ func wassersteinDistance(cdf1, cdf2 *KernelCDF) float64 {
 
 		prevX = x
 		prevDiff = diff
+		prevDiff = diff
 	}
 
 	return integral

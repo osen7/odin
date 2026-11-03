@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -12,6 +13,7 @@ import (
 // Builder constructs topology from K8s API.
 type Builder struct {
 	client client.Client
+	mu     sync.RWMutex
 	index  *Index
 }
 
@@ -70,8 +72,11 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 		b.indexNode(next, node)
 	}
 
+	b.mu.Lock()
 	b.index = next
-	return b.index, nil
+	b.mu.Unlock()
+
+	return next, nil
 }
 
 // indexPod extracts device→pod→workload mappings from one pod.

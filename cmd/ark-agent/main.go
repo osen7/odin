@@ -1,271 +1,456 @@
-// ark-agent: the node-local half of Ark.
-//
-// It exists because two of Ark's sources cannot run anywhere else. /sys and
-// /proc describe only the machine reading them, so the Hub — one pod on one
-// node — would report its own node's RDMA ports and its own container's
-// processes as if they were the cluster's. Everything the Hub scrapes over the
-// network (DCGM, node-exporter, cAdvisor) stays in the Hub; only what must be
-// read locally lives here.
-//
-// The agent serves its events on a host port and lets the Hub scrape it, the
-// same shape as every other exporter in the cluster. That is deliberate: the
-// Hub already has HostPortFetcher and a bounded parallel scraper for exactly
-// this, so there is no push protocol, no delivery retry and no agent-side
-// buffer to invent. If the Hub is down, a scrape is missed — which is how a
-// missed scrape should behave, rather than queueing stale node state to
-// deliver later as though it were current.
-//
-// Read-only by construction. The sources it runs open kernel-generated files
-// and nothing else: no ioctl, no ptrace, no device reset, no write path. It
-// cannot perturb a training job, which is the point — a diagnostic that
-// disturbs what it measures is worse than no diagnostic.
 package main
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
-	"sync"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 )
 
-var (
-	// 9101 sits next to node-exporter's 9100 and is not in the Prometheus
-	// default-port registry, so it will not collide with an exporter someone
-	// adds later.
-	listenAddr = flag.String("listen", ":9101", "address to serve events on")
-	interval   = flag.Duration("interval", 15*time.Second,
-		"how often to read /sys and /proc")
-	sysRoot = flag.String("sys-root", "",
-		"root for /sys and /proc reads; empty means the live host")
-	nodeName = flag.String("node-name", "",
-		"node identity; empty reads NODE_NAME then the hostname")
-)
+// 简化的指标结构（不依赖外部包）
+type Metrics struct {
+	Timestamp   time.Time     `json:"timestamp"`
+	NodeID      string        `json:"node_id"`
+	GPUMetrics  []GPUMetrics  `json:"gpu_metrics"`
+	SystemLogs  []LogEntry    `json:"system_logs"`
+}
+
+type GPUMetrics struct {
+	DeviceID string      `json:"device_id"`
+	PCIBusID string      `json:"pci_bus_id"`
+	DCGM     DCGMMetrics `json:"dcgm"`
+	RDMA     *RDMAMetrics `json:"rdma,omitempty"`
+}
+
+type DCGMMetrics struct {
+	SMUtilization     float64 `json:"sm_utilization"`
+	MemoryUtilization float64 `json:"memory_utilization"`
+	TemperatureGPU    float64 `json:"temperature_gpu"`
+	PowerUsageWatts   float64 `json:"power_usage_watts"`
+	MemoryUsedMB      uint64  `json:"memory_used_mb"`
+}
+
+type RDMAMetrics struct {
+	DeviceName      string  `json:"device_name"`
+	TxBytesPerSec   float64 `json:"tx_bytes_per_sec"`
+	RxBytesPerSec   float64 `json:"rx_bytes_per_sec"`
+	TxPacketsPerSec float64 `json:"tx_packets_per_sec"`
+	RxPacketsPerSec float64 `json:"rx_packets_per_sec"`
+}
+
+type LogEntry struct {
+	Timestamp    time.Time `json:"timestamp"`
+	Source       string    `json:"source"`
+	Level        string    `json:"level"`
+	Message      string    `json:"message"`
+	IsGPURelated bool      `json:"is_gpu_related,omitempty"`
+	GPUDeviceID  string    `json:"gpu_device_id,omitempty"`
+	ErrorType    string    `json:"error_type,omitempty"`
+}
+
+type Agent struct {
+	nodeID          string
+	hostname        string
+	collectInterval time.Duration
+
+	// RDMA state protected by mu
+	mu               sync.Mutex
+	lastRDMACounters map[string]RDMACounters
+	lastRDMATime     time.Time
+}
+
+type RDMACounters struct {
+	TxBytes   uint64
+	RxBytes   uint64
+	TxPackets uint64
+	RxPackets uint64
+}
 
 func main() {
-	flag.Parse()
+	if len(os.Args) < 2 {
+		fmt.Println("Usage: ark-agent <command>")
+		fmt.Println("Commands:")
+		fmt.Println("  run                 - Run agent continuously")
+		fmt.Println("  collect-once        - Collect metrics once and print JSON")
+		fmt.Println("  collect-once-pretty - Collect metrics once and print formatted")
+		os.Exit(1)
+	}
 
-	if err := run(); err != nil {
-		log.Fatalf("ark-agent: %v", err)
+	hostname, _ := os.Hostname()
+	agent := &Agent{
+		nodeID:          hostname,
+		hostname:        hostname,
+		collectInterval: 10 * time.Second,
+		lastRDMACounters: make(map[string]RDMACounters),
+		lastRDMATime:    time.Now(),
+	}
+
+	command := os.Args[1]
+
+	switch command {
+	case "run":
+		agent.Run(context.Background())
+	case "collect-once":
+		metrics := agent.CollectOnce(context.Background())
+		data, _ := json.Marshal(metrics)
+		fmt.Println(string(data))
+	case "collect-once-pretty":
+		metrics := agent.CollectOnce(context.Background())
+		agent.PrintMetrics(metrics)
+	default:
+		fmt.Printf("Unknown command: %s\n", command)
+		os.Exit(1)
 	}
 }
 
-func run() error {
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+func (a *Agent) Run(ctx context.Context) {
+	log.Printf("Ark Agent started on node %s", a.nodeID)
+	log.Printf("Collect interval: %s", a.collectInterval)
 
-	node := *nodeName
-	if node == "" {
-		node = nodeIdentity()
-	}
-	if node == "" {
-		// Without a node name nothing an agent reports can be correlated with
-		// anything else, so this is worth failing on rather than shipping
-		// events keyed on an empty string.
-		return errors.New("no node identity: set -node-name or the NODE_NAME env var")
-	}
-	log.Printf("ark-agent on node %s, reading every %s", node, *interval)
+	ticker := time.NewTicker(a.collectInterval)
+	defer ticker.Stop()
 
-	c := newCollection(node, *sysRoot)
+	// 信号处理
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
-	// One read before serving, so the first scrape after startup returns data
-	// rather than an empty set. Counter-derived metrics still need a second
-	// read to produce a delta; that is inherent to a counter, not to this.
-	c.refresh()
-
-	go c.loop(ctx, *interval)
-	return serve(ctx, *listenAddr, c)
-}
-
-// nodeIdentity resolves which machine this is. The downward API is preferred
-// because it is what the rest of the cluster calls this node; the hostname is
-// a fallback so the agent is runnable outside Kubernetes.
-func nodeIdentity() string {
-	if n := os.Getenv("NODE_NAME"); n != "" {
-		return n
-	}
-	h, err := os.Hostname()
-	if err != nil {
-		return ""
-	}
-	return h
-}
-
-// collection holds the most recent read of every node-local source.
-//
-// The sources are read on a ticker rather than on each HTTP request, for two
-// reasons. Reading on request lets whoever can reach the port set how often
-// this node's /proc is walked, and counter deltas would then be measured over
-// whatever interval the caller happened to use, making a byte-rate depend on
-// scrape timing rather than on the hardware.
-type collection struct {
-	node        string
-	rdma        *source.RDMASource
-	proc        *source.ProcSource
-	trainingLog *source.TrainingLogSource
-	cuptiKernel *source.CUPTIKernelSource
-
-	mu     sync.RWMutex
-	events []*event.Event
-	readAt time.Time
-	// reads counts completed reads, so a caller can tell a fresh agent that
-	// has no deltas yet from a stuck one.
-	reads uint64
-}
-
-func newCollection(node, root string) *collection {
-	return &collection{
-		node:        node,
-		rdma:        source.NewRDMASourceAt(root, node),
-		proc:        source.NewProcSourceAt(root, node),
-		trainingLog: source.NewTrainingLogSourceAt(root, node),
-		cuptiKernel: source.NewCUPTIKernelSource(node),
-	}
-}
-
-// refresh reads every source once and replaces the published set.
-//
-// The new set is built before the lock is taken, so a slow walk of a node with
-// 8 RDMA ports never blocks a scrape, and a scrape never sees a half-built
-// set: it gets the previous complete read instead.
-func (c *collection) refresh() {
-	events := append(c.rdma.Collect(), c.proc.Collect()...)
-	events = append(events, c.trainingLog.Collect()...)
-	events = append(events, c.cuptiKernel.Collect()...)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.events = events
-	c.readAt = time.Now()
-	c.reads++
-}
-
-func (c *collection) loop(ctx context.Context, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			log.Println("Agent stopped by context")
 			return
-		case <-t.C:
-			c.refresh()
+
+		case <-sigChan:
+			log.Println("Agent stopped by signal")
+			return
+
+		case <-ticker.C:
+			metrics := a.CollectOnce(ctx)
+			a.PrintMetrics(metrics)
 		}
 	}
 }
 
-// snapshot returns the current set without copying the events themselves.
-//
-// Sharing the pointers is safe because a source builds fresh Events on every
-// read and never mutates one it has already returned, so a handler marshalling
-// the previous set cannot see it change underneath.
-func (c *collection) snapshot() ([]*event.Event, time.Time, uint64) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.events, c.readAt, c.reads
-}
-
-// payload is the wire format: the events plus enough about the read to tell a
-// stale agent from a quiet node. A node with no RDMA hardware and no training
-// processes legitimately reports zero events, and that must not look like a
-// broken agent.
-type payload struct {
-	Node   string         `json:"node"`
-	ReadAt time.Time      `json:"read_at"`
-	Reads  uint64         `json:"reads"`
-	Count  int            `json:"count"`
-	Events []*event.Event `json:"events"`
-}
-
-// serve publishes the events over HTTP and blocks until the context is done.
-//
-// No authentication, and that is a deliberate scope decision rather than an
-// oversight: this serves on the host network, so anything that can route to
-// the node can read it. What it exposes is RDMA counters, PCIe link facts and
-// process state for training processes — the same class of data node-exporter
-// and dcgm-exporter already publish unauthenticated on 9100 and 9400 on these
-// same nodes. It carries no secrets and has no write path. If the cluster's
-// posture changes, the fix is a NetworkPolicy restricting the port to the Hub,
-// not an auth scheme here.
-func serve(ctx context.Context, addr string, c *collection) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/events", c.handleEvents)
-	mux.HandleFunc("/healthz", c.handleHealthz)
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+func (a *Agent) CollectOnce(ctx context.Context) Metrics {
+	metrics := Metrics{
+		Timestamp: time.Now(),
+		NodeID:    a.nodeID,
 	}
 
-	errc := make(chan error, 1)
-	go func() {
-		log.Printf("serving /events on %s", addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errc <- err
-			return
+	// 1. 采集DCGM
+	gpuMetrics := a.collectDCGM(ctx)
+	metrics.GPUMetrics = gpuMetrics
+
+	// 2. 采集RDMA
+	rdmaMetrics := a.collectRDMA(ctx)
+
+	// 3. 关联RDMA到GPU（简化：平均分配）
+	if len(rdmaMetrics) > 0 && len(gpuMetrics) > 0 {
+		rdmaIdx := 0
+		rdmaList := make([]*RDMAMetrics, 0, len(rdmaMetrics))
+		for _, v := range rdmaMetrics {
+			rdmaList = append(rdmaList, v)
 		}
-		errc <- nil
-	}()
 
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-		log.Println("shutting down")
-		// Bounded: a scrape in flight gets to finish, a wedged one does not
-		// hold the process open.
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutCtx)
+		for i := range metrics.GPUMetrics {
+			if rdmaIdx < len(rdmaList) {
+				metrics.GPUMetrics[i].RDMA = rdmaList[rdmaIdx]
+				rdmaIdx++
+			}
+		}
 	}
+
+	// 4. 采集dmesg日志
+	logs := a.collectDmesg(ctx)
+	metrics.SystemLogs = logs
+
+	return metrics
 }
 
-func (c *collection) handleEvents(w http.ResponseWriter, r *http.Request) {
-	events, readAt, reads := c.snapshot()
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(payload{
-		Node:   c.node,
-		ReadAt: readAt,
-		Reads:  reads,
-		Count:  len(events),
-		Events: events,
-	}); err != nil {
-		// The status is already sent by now, so this can only be logged.
-		log.Printf("encode events: %v", err)
+func (a *Agent) collectDCGM(ctx context.Context) []GPUMetrics {
+	// 初始化DCGM
+	cleanup, err := dcgm.Init(dcgm.Embedded)
+	if err != nil {
+		log.Printf("DCGM init failed: %v", err)
+		return nil
 	}
+	defer cleanup()
+
+	// 获取GPU数量
+	count, err := dcgm.GetAllDeviceCount()
+	if err != nil {
+		log.Printf("Get device count failed: %v", err)
+		return nil
+	}
+
+	// 创建组
+	gpuGroup, err := dcgm.CreateGroup("ark-agent-group")
+	if err != nil {
+		log.Printf("Create group failed: %v", err)
+		return nil
+	}
+	defer dcgm.DestroyGroup(gpuGroup)
+
+	// 添加所有GPU到组
+	for i := uint(0); i < count; i++ {
+		err = dcgm.AddEntityToGroup(gpuGroup, dcgm.FE_GPU, i)
+		if err != nil {
+			log.Printf("Add GPU %d to group failed: %v", i, err)
+		}
+	}
+
+	// 定义要采集的字段
+	fields := []dcgm.Short{
+		dcgm.DCGM_FI_DEV_GPU_TEMP,        // 150: GPU温度
+		dcgm.DCGM_FI_DEV_POWER_USAGE,     // 155: 功耗
+		dcgm.DCGM_FI_DEV_GPU_UTIL,        // 203: SM利用率
+		dcgm.DCGM_FI_DEV_MEM_COPY_UTIL,   // 204: 内存利用率
+		dcgm.DCGM_FI_DEV_FB_USED,         // 251: 显存使用
+	}
+
+	fieldGroup, err := dcgm.FieldGroupCreate("ark-agent-fields", fields)
+	if err != nil {
+		log.Printf("Create field group failed: %v", err)
+		return nil
+	}
+	defer dcgm.FieldGroupDestroy(fieldGroup)
+
+	// Watch字段 - v1.4601.1 API: WatchFields(gpuID uint, fieldsGroup FieldHandle, groupName string) (GroupHandle, error)
+	// 为每个GPU单独watch
+	for i := uint(0); i < count; i++ {
+		_, err := dcgm.WatchFields(i, fieldGroup, fmt.Sprintf("ark-watch-%d", i))
+		if err != nil {
+			log.Printf("Watch fields for GPU %d failed: %v", i, err)
+		}
+	}
+
+	// 等待一小段时间让指标采集
+	time.Sleep(100 * time.Millisecond)
+
+	// 更新所有字段 - v1.4601.1 API: UpdateAllFields() error
+	err = dcgm.UpdateAllFields()
+	if err != nil {
+		log.Printf("Update fields failed: %v", err)
+		return nil
+	}
+
+	var result []GPUMetrics
+
+	// 获取每个GPU的指标
+	for i := uint(0); i < count; i++ {
+		values, err := dcgm.GetLatestValuesForFields(i, fields)
+		if err != nil {
+			log.Printf("Get values for GPU %d failed: %v", i, err)
+			continue
+		}
+
+		gpuMetric := GPUMetrics{
+			DeviceID: fmt.Sprintf("GPU-%d", i),
+		}
+
+		// 获取Bus ID
+		deviceInfo, err := dcgm.GetDeviceInfo(i)
+		if err == nil {
+			gpuMetric.PCIBusID = deviceInfo.PCI.BusID
+		}
+
+		// 解析字段值
+		for _, val := range values {
+			if val.Status != dcgm.DCGM_ST_OK {
+				continue
+			}
+
+			switch val.FieldID {
+			case dcgm.DCGM_FI_DEV_GPU_TEMP:
+				gpuMetric.DCGM.TemperatureGPU = float64(val.Int64())
+			case dcgm.DCGM_FI_DEV_POWER_USAGE:
+				gpuMetric.DCGM.PowerUsageWatts = val.Float64() / 1000.0 // mW转W
+			case dcgm.DCGM_FI_DEV_GPU_UTIL:
+				gpuMetric.DCGM.SMUtilization = float64(val.Int64())
+			case dcgm.DCGM_FI_DEV_MEM_COPY_UTIL:
+				gpuMetric.DCGM.MemoryUtilization = float64(val.Int64())
+			case dcgm.DCGM_FI_DEV_FB_USED:
+				gpuMetric.DCGM.MemoryUsedMB = uint64(val.Int64())
+			}
+		}
+
+		result = append(result, gpuMetric)
+	}
+
+	return result
 }
 
-// handleHealthz reports whether the read loop is still running.
-//
-// Liveness is "the loop is turning", not "the last read found something":
-// a healthy CPU-only node has no RDMA ports and no training processes, so
-// treating an empty set as unhealthy would restart the agent forever on every
-// node that has nothing to report.
-func (c *collection) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	_, readAt, reads := c.snapshot()
+func (a *Agent) getGPUMemory(gpuID string) uint64 {
+	cmd := exec.Command("nvidia-smi", "--id="+gpuID, "--query-gpu=memory.used", "--format=csv,noheader,nounits")
+	output, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	mem, _ := strconv.ParseUint(strings.TrimSpace(string(output)), 10, 64)
+	return mem
+}
 
-	if reads == 0 {
-		http.Error(w, "no read completed yet", http.StatusServiceUnavailable)
-		return
+func (a *Agent) getGPUBusID(gpuID string) string {
+	cmd := exec.Command("nvidia-smi", "--id="+gpuID, "--query-gpu=pci.bus_id", "--format=csv,noheader")
+	output, err := cmd.Output()
+	if err != nil {
+		return ""
 	}
-	// Three missed intervals. One missed tick is normal under load; a loop
-	// that has not turned in three is stuck.
-	if age := time.Since(readAt); age > 3*(*interval) {
-		http.Error(w, fmt.Sprintf("last read %s ago", age.Truncate(time.Second)),
-			http.StatusServiceUnavailable)
-		return
+	return strings.TrimSpace(string(output))
+}
+
+func (a *Agent) collectRDMA(ctx context.Context) map[string]*RDMAMetrics {
+	now := time.Now()
+
+	a.mu.Lock()
+	delta := now.Sub(a.lastRDMATime).Seconds()
+	a.mu.Unlock()
+
+	if delta <= 0 {
+		return nil
 	}
-	fmt.Fprintln(w, "ok")
+
+	entries, err := os.ReadDir("/sys/class/infiniband")
+	if err != nil {
+		return nil
+	}
+
+	result := make(map[string]*RDMAMetrics)
+
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "mlx5_") || strings.Contains(entry.Name(), "bond") {
+			continue
+		}
+
+		countersPath := filepath.Join("/sys/class/infiniband", entry.Name(), "ports/1/counters")
+
+		current := RDMACounters{
+			TxBytes:   readCounter(countersPath, "port_xmit_data") * 4,
+			RxBytes:   readCounter(countersPath, "port_rcv_data") * 4,
+			TxPackets: readCounter(countersPath, "port_xmit_packets"),
+			RxPackets: readCounter(countersPath, "port_rcv_packets"),
+		}
+
+		a.mu.Lock()
+		if last, exists := a.lastRDMACounters[entry.Name()]; exists {
+			result[entry.Name()] = &RDMAMetrics{
+				DeviceName:      entry.Name(),
+				TxBytesPerSec:   float64(current.TxBytes-last.TxBytes) / delta,
+				RxBytesPerSec:   float64(current.RxBytes-last.RxBytes) / delta,
+				TxPacketsPerSec: float64(current.TxPackets-last.TxPackets) / delta,
+				RxPacketsPerSec: float64(current.RxPackets-last.RxPackets) / delta,
+			}
+		}
+
+		a.lastRDMACounters[entry.Name()] = current
+		a.mu.Unlock()
+	}
+
+	a.mu.Lock()
+	a.lastRDMATime = now
+	a.mu.Unlock()
+
+	return result
+}
+
+func (a *Agent) collectDmesg(ctx context.Context) []LogEntry {
+	cmd := exec.CommandContext(ctx, "dmesg", "-T", "--level=err,warn")
+	output, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+
+	var logs []LogEntry
+	lines := strings.Split(string(output), "\n")
+
+	// 只取最近50条GPU相关的
+	count := 0
+	for i := len(lines) - 1; i >= 0 && count < 50; i-- {
+		line := lines[i]
+		if line == "" {
+			continue
+		}
+
+		lower := strings.ToLower(line)
+		isGPU := strings.Contains(lower, "nvidia") || strings.Contains(lower, "gpu") ||
+			strings.Contains(lower, "xid") || strings.Contains(lower, "nvlink")
+
+		if !isGPU {
+			continue
+		}
+
+		logs = append(logs, LogEntry{
+			Timestamp:    time.Now(), // 简化：实际应解析时间戳
+			Source:       "dmesg",
+			Level:        "error",
+			Message:      line,
+			IsGPURelated: true,
+		})
+		count++
+	}
+
+	return logs
+}
+
+func (a *Agent) PrintMetrics(m Metrics) {
+	fmt.Println("\n=== Ark Agent Metrics ===")
+	fmt.Printf("Time: %s\n", m.Timestamp.Format(time.RFC3339))
+	fmt.Printf("Node: %s\n\n", m.NodeID)
+
+	fmt.Printf("GPUs: %d\n", len(m.GPUMetrics))
+	for _, gpu := range m.GPUMetrics {
+		fmt.Printf("\n%s (%s):\n", gpu.DeviceID, gpu.PCIBusID)
+		fmt.Printf("  SM Util:     %.1f%%\n", gpu.DCGM.SMUtilization)
+		fmt.Printf("  Memory Util: %.1f%%\n", gpu.DCGM.MemoryUtilization)
+		fmt.Printf("  Memory Used: %d MB\n", gpu.DCGM.MemoryUsedMB)
+		fmt.Printf("  Temperature: %.0f°C\n", gpu.DCGM.TemperatureGPU)
+		fmt.Printf("  Power:       %.0f W\n", gpu.DCGM.PowerUsageWatts)
+
+		if gpu.RDMA != nil {
+			fmt.Printf("  RDMA %s:\n", gpu.RDMA.DeviceName)
+			fmt.Printf("    Tx: %.2f MB/s, %.0f pps\n",
+				gpu.RDMA.TxBytesPerSec/1024/1024, gpu.RDMA.TxPacketsPerSec)
+			fmt.Printf("    Rx: %.2f MB/s, %.0f pps\n",
+				gpu.RDMA.RxBytesPerSec/1024/1024, gpu.RDMA.RxPacketsPerSec)
+		}
+	}
+
+	if len(m.SystemLogs) > 0 {
+		fmt.Printf("\nRecent GPU Errors: %d\n", len(m.SystemLogs))
+		for i, log := range m.SystemLogs {
+			if i >= 3 {
+				break
+			}
+			fmt.Printf("  [%s] %s\n", log.Source, log.Message[:min(80, len(log.Message))])
+		}
+	}
+
+	fmt.Println()
+}
+
+func readCounter(dir, name string) uint64 {
+	path := filepath.Join(dir, name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	val, _ := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	return val
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

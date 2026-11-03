@@ -64,6 +64,13 @@ func CompressKernelDurations(samples []float64) []KernelCluster {
 func scottsRule(sorted []float64) float64 {
 	n := float64(len(sorted))
 	stddev := standardDeviation(sorted)
+
+	// Guard against zero variance (all samples identical)
+	if stddev == 0 {
+		// Return minimal bandwidth to avoid division by zero
+		return 1e-10
+	}
+
 	return 1.06 * stddev * math.Pow(n, -0.2)
 }
 

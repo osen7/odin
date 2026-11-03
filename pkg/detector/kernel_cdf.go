@@ -77,11 +77,18 @@ func (cdf *KernelCDF) logNormalCDF(x, p50, p99 float64) float64 {
 	// Derive log-normal parameters from percentiles
 	// At p50: Φ(0) = 0.5, so μ = ln(p50)
 	// At p99: Φ(2.326) ≈ 0.99, so σ = (ln(p99) - μ) / 2.326
+
+	// Guard against inverted percentiles (data error)
+	if p99 < p50 {
+		// Swap to make valid distribution
+		p50, p99 = p99, p50
+	}
+
 	mu := math.Log(p50)
 	sigma := (math.Log(p99) - math.Log(p50)) / 2.326
 
 	if sigma <= 0 {
-		// Degenerate case
+		// Degenerate case (p50 == p99 after swap, or numerical error)
 		if x < p50 {
 			return 0
 		}
@@ -110,12 +117,17 @@ func (cdf *KernelCDF) SamplePoints(numPoints int) ([]float64, []float64) {
 	minP50 := cdf.clusters[0].P50
 	maxP99 := cdf.clusters[0].P99
 	for _, c := range cdf.clusters {
-		if c.P50 < minP50 {
+		if c.P50 < minP50 && c.P50 > 0 {
 			minP50 = c.P50
 		}
 		if c.P99 > maxP99 {
 			maxP99 = c.P99
 		}
+	}
+
+	// Guard against invalid range
+	if minP50 <= 0 || maxP99 <= 0 {
+		return nil, nil
 	}
 
 	// Use log-scale for better coverage

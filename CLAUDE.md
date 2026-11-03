@@ -83,10 +83,100 @@ Linus式问题分解思考
 代码审查输出
 看到代码时，立即进行三层判断：
 【品味评分】  
-������ 好品味 / ������ 凑合 / ������ 垃圾  
+������ 好品味 / ������ 凑合 / ������ 垃圾  
 【致命问题】  
 - [如果有，直接指出最糟糕的部分]  
 【改进方向】  
 "把这个特殊情况消除掉"  
 "这10行可以变成3行"  
-"数据结构错了，应该是..."  
+"数据结构错了，应该是..."
+
+---
+
+## 代码质量检查
+
+### OpenCodeReview (ocr) 集成规范
+
+所有代码提交前必须通过 `ocr` AI code review 工具检查。该工具由阿里巴巴开源，已在内部服务数万开发者并识别数百万代码缺陷。
+
+#### 工具配置
+
+```bash
+# 首次使用需配置 LLM（已配置可跳过）
+ocr config provider    # 选择供应商（anthropic/openai/自定义）
+ocr config model       # 选择模型
+```
+
+配置文件位于 `~/.config/opencodereview/config.yaml`。
+
+#### 使用场景
+
+| 场景 | 命令 | 说明 |
+|------|------|------|
+| **提交前自查** | `ocr review` | review 当前工作区所有改动（staged + unstaged + untracked） |
+| **PR/MR 检查** | `ocr review --from main --to feature-branch` | review 分支相对 main 的差异 |
+| **单次提交** | `ocr review --commit abc123` | review 指定 commit |
+| **全量扫描** | `ocr scan` | 扫描整个仓库（不看 diff，review 完整文件） |
+| **目录扫描** | `ocr scan --path pkg/agent` | 扫描指定目录 |
+| **CI 集成** | `ocr review --format json --output result.json` | 输出 JSON 供脚本处理 |
+| **预览模式** | `ocr review --preview` | 查看哪些文件会被 review（不调 LLM） |
+| **恢复会话** | `ocr review --resume <session-id>` | 继续之前中断的 review |
+
+#### 问题优先级
+
+ocr 输出的问题分三个级别：
+
+- **High**：必须修复。通常是数据正确性、并发安全、资源泄漏、边界条件等核心缺陷。
+- **Medium**：应该修复。错误处理不当、Context 未响应、效率问题等。
+- **Low**：建议修复。硬编码、死代码、命名问题等。
+
+#### 强制要求
+
+1. **提交前必须本地 review**
+   ```bash
+   ocr review
+   ```
+   High 级问题必须全部修复才能提交。
+
+2. **PR 必须通过 CI review**  
+   CI 会自动运行 `ocr review --from main --to $BRANCH`，未通过不允许合并。
+
+3. **重构前必须全量扫描**
+   ```bash
+   ocr scan --path <target-dir>
+   ```
+   识别潜在风险，避免在脆弱代码上叠加复杂度。
+
+#### 自定义规则（可选）
+
+在项目根目录创建 `.opencodereview/rule.json`：
+
+```json
+{
+  "rules": [
+    {
+      "name": "go-error-handling",
+      "description": "Go error handling patterns",
+      "filePatterns": ["**/*.go"],
+      "prompt": "Check: 1) unchecked errors 2) error wrapping 3) defer resource cleanup"
+    },
+    {
+      "name": "dcgm-lifecycle",
+      "description": "DCGM library lifecycle correctness",
+      "filePatterns": ["**/collector*.go", "**/dcgm*.go"],
+      "prompt": "Check: 1) Init/Cleanup in correct scope 2) Group/FieldGroup reuse 3) API version compatibility"
+    }
+  ],
+  "exclude": ["vendor/**", "**/*_test.go", "**/*.pb.go"]
+}
+```
+
+#### Linus 式判断标准
+
+ocr 是工具，最终判断靠人脑：
+
+- **数据质量问题优先修**：时间戳错误、计数器溢出、第一次采集缺数据 → 垃圾数据进，垃圾诊断出。
+- **架构问题其次**：Init 位置错误、并发不安全 → 定时炸弹，迟早爆。
+- **Low 级最后搞**：死代码、硬编码 → 不影响正确性，但代码像垃圾场。
+
+工具会给你 100 条意见，你的任务是识别出那 3 条真正致命的。  

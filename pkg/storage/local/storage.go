@@ -83,7 +83,7 @@ func NewLocalStorage(rootDir string) (*LocalStorage, error) {
 		closeCh:     make(chan struct{}),
 	}
 
-	// Background index flusher
+	// Background index flusher (start after all initialization succeeds)
 	go s.flushIndexLoop()
 
 	return s, nil

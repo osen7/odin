@@ -31,12 +31,20 @@ func (t *ParallelismTopology) IsConfigured() bool {
 }
 
 // WorldSize returns the total number of ranks in this configuration.
+// Returns -1 if the product would overflow int.
 func (t *ParallelismTopology) WorldSize() int {
 	dp := max(t.DP, 1)
 	tp := max(t.TP, 1)
 	pp := max(t.PP, 1)
 	ep := max(t.EP, 1)
-	return dp * tp * pp * ep
+
+	// Check for overflow: use int64 for intermediate calculation
+	product := int64(dp) * int64(tp) * int64(pp) * int64(ep)
+	if product > int64(^uint(0)>>1) { // max int
+		return -1 // signal overflow
+	}
+
+	return int(product)
 }
 
 // SameGroup returns true if rank1 and rank2 are in the same comparison group
