@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -315,73 +316,53 @@ func (a *Agent) collectRDMA(ctx context.Context) map[string]*RDMAMetrics {
 	a.mu.Lock()
 	delta := now.Sub(a.lastRDMATime).Seconds()
 	lastTime := a.lastRDMATime
+	lastCounters := a.lastRDMACounters
 	a.mu.Unlock()
 
-	// On first collection or clock adjustment, update baseline and return empty
-	if delta <= 0 || lastTime.IsZero() {
-		entries, err := os.ReadDir("/sys/class/infiniband")
-		if err != nil {
-			return nil
-		}
-
-		a.mu.Lock()
-		for _, entry := range entries {
-			if !strings.HasPrefix(entry.Name(), "mlx5_") || strings.Contains(entry.Name(), "bond") {
-				continue
-			}
-			countersPath := filepath.Join("/sys/class/infiniband", entry.Name(), "ports/1/counters")
-			a.lastRDMACounters[entry.Name()] = RDMACounters{
-				TxBytes:   readCounter(countersPath, "port_xmit_data") * 4,
-				RxBytes:   readCounter(countersPath, "port_rcv_data") * 4,
-				TxPackets: readCounter(countersPath, "port_xmit_packets"),
-				RxPackets: readCounter(countersPath, "port_rcv_packets"),
-			}
-		}
-		a.lastRDMATime = now
-		a.mu.Unlock()
-
-		return nil // Return nil on first collection
-	}
-
+	// Read all RDMA counters without holding lock
 	entries, err := os.ReadDir("/sys/class/infiniband")
 	if err != nil {
 		return nil
 	}
 
-	result := make(map[string]*RDMAMetrics)
-
+	currentCounters := make(map[string]RDMACounters)
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name(), "mlx5_") || strings.Contains(entry.Name(), "bond") {
 			continue
 		}
-
 		countersPath := filepath.Join("/sys/class/infiniband", entry.Name(), "ports/1/counters")
-
-		current := RDMACounters{
+		currentCounters[entry.Name()] = RDMACounters{
 			TxBytes:   readCounter(countersPath, "port_xmit_data") * 4,
 			RxBytes:   readCounter(countersPath, "port_rcv_data") * 4,
 			TxPackets: readCounter(countersPath, "port_xmit_packets"),
 			RxPackets: readCounter(countersPath, "port_rcv_packets"),
 		}
+	}
 
-		a.mu.Lock()
-		if last, exists := a.lastRDMACounters[entry.Name()]; exists {
-			result[entry.Name()] = &RDMAMetrics{
-				DeviceName:      entry.Name(),
+	// Update state atomically
+	a.mu.Lock()
+	a.lastRDMACounters = currentCounters
+	a.lastRDMATime = now
+	a.mu.Unlock()
+
+	// On first collection or clock adjustment, return empty
+	if delta <= 0 || lastTime.IsZero() {
+		return nil
+	}
+
+	// Calculate rates
+	result := make(map[string]*RDMAMetrics)
+	for name, current := range currentCounters {
+		if last, exists := lastCounters[name]; exists {
+			result[name] = &RDMAMetrics{
+				DeviceName:      name,
 				TxBytesPerSec:   float64(current.TxBytes-last.TxBytes) / delta,
 				RxBytesPerSec:   float64(current.RxBytes-last.RxBytes) / delta,
 				TxPacketsPerSec: float64(current.TxPackets-last.TxPackets) / delta,
 				RxPacketsPerSec: float64(current.RxPackets-last.RxPackets) / delta,
 			}
 		}
-
-		a.lastRDMACounters[entry.Name()] = current
-		a.mu.Unlock()
 	}
-
-	a.mu.Lock()
-	a.lastRDMATime = now
-	a.mu.Unlock()
 
 	return result
 }

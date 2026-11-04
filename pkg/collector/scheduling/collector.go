@@ -258,7 +258,11 @@ func extractSIDFromInvolvedObject(obj corev1.ObjectReference) string {
 	if obj.Kind == "PodGroup" {
 		return obj.Name
 	}
-	// TODO: query the pod to get its podgroup annotation if InvolvedObject is a Pod.
+	if obj.Kind == "Pod" {
+		// TODO: This synchronous lookup in the hot path is expensive.
+		// Should use the cached podSID map, but processEvent doesn't have access.
+		return ""
+	}
 	return ""
 }
 

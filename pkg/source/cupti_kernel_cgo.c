@@ -1,4 +1,4 @@
-// go:build cupti
+//go:build cupti
 // +build cupti
 
 /*
@@ -109,15 +109,22 @@ static void CUPTIAPI buffer_completed(CUcontext ctx, uint32_t streamId, uint8_t 
 
                 CUpti_ActivityKernel4 *kernel = (CUpti_ActivityKernel4 *)record;
 
-                // Backpressure: drop if buffer near full
-                if (buffer_full()) {
+                // Validate kernel name before use
+                if (kernel->name == NULL) {
+                    continue;
+                }
+
+                // Backpressure + write must be atomic to avoid TOCTOU
+                pthread_mutex_lock(&g_buffer_lock);
+
+                // Check if buffer full while holding lock
+                if (buffer_full_unlocked()) {
+                    pthread_mutex_unlock(&g_buffer_lock);
                     __sync_fetch_and_add(&g_dropped_kernels, 1);
                     continue;
                 }
 
                 // Write to ring buffer
-                pthread_mutex_lock(&g_buffer_lock);
-
                 KernelTrace *trace = &g_buffer[g_write_idx];
                 strncpy(trace->name, kernel->name, sizeof(trace->name) - 1);
                 trace->name[sizeof(trace->name) - 1] = '\0';
