@@ -70,17 +70,17 @@ func ClassifyHWError(raw string) *HWError {
 		base.Severity = SeverityWarning
 		base.Scope = ScopeDevice
 		return base
-	case strings.Contains(t, "fallen off the bus"), strings.Contains(t, "device lost"):
+	case strings.Contains(t, "fallen off the bus") || strings.Contains(t, "device lost"):
 		base.Class = HWClassDeviceLost
 		base.Severity = SeverityFatal
 		base.Scope = ScopeNode
 		return base
-	case strings.Contains(t, "thermal"), strings.Contains(t, "overtemp"):
+	case strings.Contains(t, "thermal") || strings.Contains(t, "overtemp"):
 		base.Class = HWClassThermal
 		base.Severity = SeverityCritical
 		base.Scope = ScopeDevice
 		return base
-	case strings.Contains(t, "nvlink"), strings.Contains(t, "hccs"), strings.Contains(t, "pcie"):
+	case strings.Contains(t, "nvlink") || strings.Contains(t, "hccs") || strings.Contains(t, "pcie"):
 		base.Class = HWClassInterconnect
 		base.Severity = SeverityCritical
 		base.Scope = ScopeLink
@@ -225,12 +225,12 @@ func ClassifyProcState(raw string) ProcState {
 		return ProcZombie
 	case strings.Contains(t, "exit"), strings.Contains(t, "dead"), t == "x":
 		return ProcExit
-	case strings.Contains(t, "stall"), strings.Contains(t, "hang"),
-		strings.Contains(t, "waiting"), strings.Contains(t, "timeout"):
+	case strings.Contains(t, "stall") || strings.Contains(t, "hang") ||
+		strings.Contains(t, "waiting") || strings.Contains(t, "timeout"):
 		return ProcStalled
-	case strings.Contains(t, "io_wait"), strings.Contains(t, "iowait"), t == "d":
+	case strings.Contains(t, "io_wait") || strings.Contains(t, "iowait") || t == "d":
 		return ProcIOWait
-	case strings.Contains(t, "run"), t == "r", t == "s":
+	case strings.Contains(t, "run") || t == "r" || t == "s":
 		return ProcRunning
 	default:
 		return ProcUnknown

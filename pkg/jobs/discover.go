@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"github.com/osen7/ark-infra/pkg/logsrc"
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +50,7 @@ type Discoverer struct {
 	client client.Client
 	// gvkOK caches which candidate GVKs this API server actually serves, so a
 	// cluster missing RayJob does not pay for a failed list every cycle.
+	mu    sync.RWMutex
 	gvkOK map[string]bool
 }
 
@@ -70,7 +72,12 @@ func (d *Discoverer) List(ctx context.Context, frameworks ...Framework) ([]Job, 
 	for _, fw := range frameworks {
 		for _, gvk := range gvkCandidates[fw] {
 			key := gvk.String()
-			if ok, tried := d.gvkOK[key]; tried && !ok {
+
+			d.mu.RLock()
+			ok, tried := d.gvkOK[key]
+			d.mu.RUnlock()
+
+			if tried && !ok {
 				continue
 			}
 
@@ -80,12 +87,17 @@ func (d *Discoverer) List(ctx context.Context, frameworks ...Framework) ([]Job, 
 			if err := d.client.List(ctx, list); err != nil {
 				// No such CRD, or no permission: remember and move on.
 				if apierrors.IsNotFound(err) || isNoMatch(err) || apierrors.IsForbidden(err) {
+					d.mu.Lock()
 					d.gvkOK[key] = false
+					d.mu.Unlock()
 					continue
 				}
 				return nil, err
 			}
+
+			d.mu.Lock()
 			d.gvkOK[key] = true
+			d.mu.Unlock()
 
 			for i := range list.Items {
 				if ownedByAJob(&list.Items[i]) {
