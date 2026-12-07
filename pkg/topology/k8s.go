@@ -53,9 +53,18 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 		return b.index, fmt.Errorf("list pods: %w", err)
 	}
 
+	pods := make([]*corev1.Pod, len(podList.Items))
 	for i := range podList.Items {
-		pod := &podList.Items[i]
-		if err := b.indexPod(next, pod); err != nil {
+		pods[i] = &podList.Items[i]
+	}
+
+	// Ray's parallelism is a property of the whole cluster, not of one pod:
+	// counting worker pods requires the complete list. Grouping happens here
+	// and each Ray worker uses its cluster's result below.
+	rayParallelism := ExtractParallelismFromRayPods(pods)
+
+	for i := range pods {
+		if err := b.indexPod(next, pods[i], rayParallelism); err != nil {
 			// Log but continue: partial topology better than none
 			continue
 		}
@@ -80,7 +89,11 @@ func (b *Builder) Build(ctx context.Context) (*Index, error) {
 }
 
 // indexPod extracts device→pod→workload mappings from one pod.
-func (b *Builder) indexPod(idx *Index, pod *corev1.Pod) error {
+//
+// rayParallelism is the cluster-wide Ray inference computed once per Build,
+// keyed by ray.io/cluster. It cannot be computed per pod: one worker pod does
+// not know how many siblings it has.
+func (b *Builder) indexPod(idx *Index, pod *corev1.Pod, rayParallelism map[string]RayParallelism) error {
 	// Only index Running/Pending pods with accelerators
 	if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
 		return nil
@@ -135,21 +148,45 @@ func (b *Builder) indexPod(idx *Index, pod *corev1.Pod) error {
 		}
 		idx.SetPodWorkload(podKey, workload)
 
-		// Infer parallelism topology from pod environment variables.
-		// This is more reliable than labels because it reflects the actual runtime
-		// config, not what someone wrote in a YAML file (which may be wrong, empty,
-		// or forgotten entirely).
-		envMap := extractEnvMap(pod)
-		parallelism := ExtractParallelismFromEnv(envMap)
-		if parallelism.IsConfigured() {
-			// Store inferred parallelism in workload annotations so detectors can
-			// use it. Annotations trump labels in the priority chain.
-			idx.SetWorkloadAnnotations(workload, map[string]string{
-				"odin.inferred.dp": strconv.Itoa(parallelism.DP),
-				"odin.inferred.tp": strconv.Itoa(parallelism.TP),
-				"odin.inferred.pp": strconv.Itoa(parallelism.PP),
-				"odin.inferred.ep": strconv.Itoa(parallelism.EP),
-			})
+		// Resolve parallelism with an explicit priority: labels first (a
+		// declaration by the job owner), then container environment, then the
+		// Ray cluster's shape.
+		//
+		// The detector consults these annotations before workload labels, so
+		// they must contain the winner, never just the most recent inference.
+		// Writing env output unconditionally would let an inference outrank a
+		// declaration if the workload carried labels. The old code also never
+		// looked at pod labels at all.
+		//
+		// Ray is a special case: the worker count lives in the pod list, not
+		// in any one pod, so a one-pod resolution cannot see it.
+		resolution := ResolveParallelismFromPod(pod)
+		if !resolution.IsKnown() {
+			if cluster, isWorker := RayWorkerCluster(pod); isWorker {
+				if ray, ok := rayParallelism[cluster]; ok && ray.Topology.IsConfigured() {
+					resolution = ParallelismResolution{
+						Topology: ray.Topology,
+						Source:   ParallelismSourceRay,
+						Notes:    ray.Notes,
+					}
+				}
+			}
+		}
+		if resolution.IsKnown() {
+			annotations := map[string]string{
+				"odin.inferred.dp":     strconv.Itoa(resolution.Topology.DP),
+				"odin.inferred.tp":     strconv.Itoa(resolution.Topology.TP),
+				"odin.inferred.pp":     strconv.Itoa(resolution.Topology.PP),
+				"odin.inferred.ep":     strconv.Itoa(resolution.Topology.EP),
+				"odin.inferred.source": string(resolution.Source),
+			}
+			if resolution.Incomplete {
+				annotations["odin.inferred.incomplete"] = "true"
+			}
+			if conflicts := resolution.ConflictSummary(); conflicts != "" {
+				annotations["odin.inferred.conflicts"] = conflicts
+			}
+			idx.SetWorkloadAnnotations(workload, annotations)
 		}
 	}
 
