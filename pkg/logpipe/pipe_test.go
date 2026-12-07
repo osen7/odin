@@ -437,3 +437,176 @@ func TestNewNilProviderDefaultsToVerl(t *testing.T) {
 		t.Errorf("step events = %d, want 1; a nil provider must not disable step parsing", steps)
 	}
 }
+
+// taskRunnerLine is a real TaskRunnerV1 line from the production index (shape
+// and values from bt-chgao3-bc73e58c-68de), truncated after the sequence-length
+// fields. The production line is 45 KiB and also carries training/global_step
+// further down; this sample keeps only the head and the seq.* block so the test
+// proves the seq metrics are parsed from a runner line independently of the
+// step marker.
+const taskRunnerLine = "\x1b[36m(TaskRunnerV1 pid=1691, ip=10.118.60.106)\x1b[0m step:7 - " +
+	"critic/score/mean:0.59765625 - critic/rewards/mean:0.59765625 - " +
+	"response/aborted_ratio:0.0 - actor/entropy:0.5630970597267151 - " +
+	"global_seqlen/min:19014.0 - global_seqlen/max:119664.0 - " +
+	"global_seqlen/minmax_diff:100650.0 - global_seqlen/balanced_min:50697.0 - " +
+	"global_seqlen/balanced_max:55216.0 - global_seqlen/mean:51874.875"
+
+// TestRunFiltersServerSideByContent asserts the request carries the OR of the
+// two line markers. It must not be a `must`: no production line carries both
+// markers, so AND-ing them returns nothing.
+func TestRunFiltersServerSideByContent(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f := &fakeES{hits: []string{esHit(base, "sid-a", prodAtStep(1100), 1)}}
+	p := newTestPipe(t, f, 0)
+
+	if _, err := p.Run(context.Background(), "job-1", []string{"sid-a"}, base, base.Add(time.Minute)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if f.queryCount() != 1 {
+		t.Fatalf("queries = %d, want 1", f.queryCount())
+	}
+	raw, _ := json.Marshal(f.queries[0])
+	body := string(raw)
+	for _, want := range []string{
+		`"should":[{"match_phrase":{"message":"training/global_step"}},{"match_phrase":{"message":"global_seqlen"}}]`,
+		`"minimum_should_match":1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("query missing %s: %s", want, body)
+		}
+	}
+	if strings.Contains(body, `"must":[{"match_phrase"`) {
+		t.Errorf("markers were AND-ed, which no production line satisfies: %s", body)
+	}
+}
+
+// TestRunDisablesTheFilterWhenAsked covers the explicit opt-out used to
+// reproduce the pre-filter behaviour. A nil field means the default filter; an
+// empty non-nil slice is the only way to send the old query.
+func TestRunDisablesTheFilterWhenAsked(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f := &fakeES{hits: []string{esHit(base, "sid-a", prodAtStep(1100), 1)}}
+	p := newTestPipe(t, f, 0)
+	p.MatchPhrases = []string{}
+
+	if _, err := p.Run(context.Background(), "job-1", []string{"sid-a"}, base, base.Add(time.Minute)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	raw, _ := json.Marshal(f.queries[0])
+	if strings.Contains(string(raw), "match_phrase") || strings.Contains(string(raw), "minimum_should_match") {
+		t.Errorf("filter sent despite opt-out: %s", raw)
+	}
+}
+
+// TestRunEmitsSeqEventsFromATaskRunnerLine is the regression test for
+// rl_seq_imbalance: all four seq.* metrics come from the task runner line, not
+// from the trainer line.
+func TestRunEmitsSeqEventsFromATaskRunnerLine(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f := &fakeES{hits: []string{esHit(base, "sid-runner", taskRunnerLine, 1)}}
+	p := newTestPipe(t, f, 0)
+
+	events, err := p.Run(context.Background(), "job-1", []string{"sid-runner"}, base, base.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	want := map[string]float64{
+		"seq.min":          19014,
+		"seq.max":          119664,
+		"seq.balanced_min": 50697,
+		"seq.balanced_max": 55216,
+	}
+	got := make(map[string]float64)
+	for _, e := range events {
+		if e.Metric == stepmark.MetricStepDuration {
+			t.Errorf("task runner line produced a step event: %+v", e)
+			continue
+		}
+		if _, ok := want[e.Metric]; !ok {
+			continue
+		}
+		got[e.Metric] = e.Value.Numeric
+		if e.EntityID != "sid-runner" {
+			t.Errorf("%s: EntityID = %q, want sid-runner", e.Metric, e.EntityID)
+		}
+		if e.TS != uint64(base.UnixMilli()) {
+			t.Errorf("%s: TS = %d, want %d", e.Metric, e.TS, base.UnixMilli())
+		}
+	}
+	for name, value := range want {
+		if got[name] != value {
+			t.Errorf("%s = %v, want %v", name, got[name], value)
+		}
+	}
+}
+
+// pagedES returns one scripted page per request instead of repeating a fixed
+// hit set, so a test can observe where paging stops.
+type pagedES struct {
+	mu      sync.Mutex
+	pages   [][]string
+	queries []map[string]any
+}
+
+func (f *pagedES) handler(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var q map[string]any
+	_ = json.Unmarshal(raw, &q)
+
+	f.mu.Lock()
+	n := len(f.queries)
+	f.queries = append(f.queries, q)
+	var page []string
+	if n < len(f.pages) {
+		page = f.pages[n]
+	}
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"hits":{"hits":[`+strings.Join(page, ",")+`]}}`)
+}
+
+// TestRunDocumentCapComesFromConfig drives the cap through two pages: with
+// MaxDocs=3 and PageSize=2, Run takes the first two pages, stops, and never
+// processes the fourth document. The old hardcoded 5000 would keep paging.
+func TestRunDocumentCapComesFromConfig(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f := &pagedES{pages: [][]string{
+		{
+			esHit(base, "sid-a", prodAtStep(1100), 1),
+			esHit(base.Add(1*time.Second), "sid-a", prodAtStep(1101), 2),
+		},
+		{
+			esHit(base.Add(2*time.Second), "sid-a", prodAtStep(1102), 3),
+			esHit(base.Add(3*time.Second), "sid-a", prodAtStep(1103), 4),
+		},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	defer srv.Close()
+
+	p := New(&source.ESLogClient{
+		BaseURL: srv.URL, Index: "idx-*", PageSize: 2, MaxDocs: 1000,
+	}, steplog.Verl{})
+	p.MaxDocs = 3
+
+	events, err := p.Run(context.Background(), "job-1", []string{"sid-a"}, base, base.Add(10*time.Second))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Three documents: 33 metrics, and a step at 1101 and at 1102.
+	if len(events) != 35 {
+		t.Fatalf("events = %d, want 35 (3 documents)", len(events))
+	}
+	f.mu.Lock()
+	requests := len(f.queries)
+	f.mu.Unlock()
+	if requests != 2 {
+		t.Errorf("requests = %d, want 2: the cap must stop paging at 3 documents", requests)
+	}
+	for _, e := range events {
+		if e.TS == uint64(base.Add(3*time.Second).UnixMilli()) {
+			t.Errorf("event from the document past the cap: %+v", e)
+		}
+	}
+}

@@ -31,10 +31,36 @@
 // # Bounds
 //
 // ESLogClient already bounds a search by window and page count. Run adds the
-// document bound it promises: at most MaxDocs documents per call (default 5000).
-// Because Elasticsearch returns the window in ascending time order, the
+// document bound it promises: at most MaxDocs documents per call (default
+// 20000). Because Elasticsearch returns the window in ascending time order, the
 // documents that do not fit are the later ones, and Run records that the cap was
 // reached instead of silently returning a short window.
+//
+// # Why the query filters on content
+//
+// A production job's log is dominated by rollout output. Measured on
+// bt-kjlin-9a786cc5-97ba: a 60-minute window held 16,231 documents and four
+// trainer lines, and the first 5000 documents -- the old cap -- contained
+// exactly those four. Fetching the window and selecting client-side therefore
+// spends the whole document budget on lines that carry no whitelisted metric.
+//
+// So Run asks Elasticsearch for the lines it needs. Two markers cover every
+// production line with a metric:
+//
+//   - training/global_step: the verl trainer's per-step line, which carries the
+//     step counter and most whitelisted metrics.
+//   - global_seqlen: the sequence-length distribution, which is printed by the
+//     task runner rather than the trainer. Selecting it by its own marker keeps
+//     the seq.* samples even for a runner format that omits the global step.
+//
+// They are OR-ed (bool.should with minimum_should_match 1) because the two
+// markers identify different line kinds and one window needs both. On the
+// production jobs measured for this change the runner line also carried
+// training/global_step, so the second clause was redundant there; it is kept
+// because seq.* is the only reason rl_seq_imbalance has data at all, and a
+// format that drops the step marker must not silently zero it. A line with
+// neither marker is, in the formats measured so far, rollout output with no
+// step number and no whitelisted metric.
 package logpipe
 
 import (
@@ -57,11 +83,31 @@ const (
 	// opposed to a metric scraped from DCGM or a probe.
 	SourceName = "verl-log"
 
-	// DefaultMaxDocs bounds one Run. A six-hour window of one job at one step
-	// per second is ~21,600 lines, so the default covers roughly 80 minutes of
-	// a fast job; a caller watching a longer window must paginate or narrow it.
-	DefaultMaxDocs = 5000
+	// DefaultMaxDocs bounds one Run after the server-side filter has removed
+	// rollout output. The filter leaves only metric-bearing lines, so the
+	// default is hours of data, not minutes: the measured RL job prints one
+	// trainer line every ~2-5 minutes (102 lines in 8 hours), and even a job at
+	// one step per second fills 20,000 lines in ~5.5 hours. A caller watching a
+	// longer or faster window must raise MaxDocs.
+	DefaultMaxDocs = 20000
 )
+
+// DefaultMatchPhrases returns the content markers Run filters on when
+// Pipe.MatchPhrases is nil.
+//
+// The list is deliberately short. Every phrase is a match_phrase evaluated
+// against every candidate document, and these two are the only markers that
+// appear on a production line carrying a whitelisted metric.
+func DefaultMatchPhrases() []string {
+	return []string{
+		// The verl trainer's per-step line: step number plus most metrics.
+		"training/global_step",
+		// The task runner's sequence-length distribution: the only source of
+		// seq.*. Kept as its own marker so the selection does not depend on the
+		// runner also printing the global step.
+		"global_seqlen",
+	}
+}
 
 // Pipe reads one job's log window and converts it to events.
 //
@@ -75,6 +121,16 @@ type Pipe struct {
 	// DefaultMaxDocs. A stricter MaxDocs on the ESLogClient is honoured; a
 	// looser one is ignored, because this field is the call's contract.
 	MaxDocs int
+
+	// MatchPhrases is the server-side OR filter that selects the lines Run
+	// needs (bool.should, minimum_should_match 1). Nil means the default,
+	// DefaultMatchPhrases: the trainer line and the task-runner line.
+	//
+	// An empty non-nil slice disables the filter. That is only for a store
+	// that cannot run match_phrase, or for a replay that must reproduce the
+	// pre-filter behaviour; unfiltered, a busy job fills MaxDocs with rollout
+	// output and Run returns almost no metrics.
+	MatchPhrases []string
 }
 
 // New returns a Pipe that reads through es and recognises step markers with
@@ -92,12 +148,26 @@ func New(es *source.ESLogClient, provider steplog.Provider) *Pipe {
 	return &Pipe{es: es, provider: provider, MaxDocs: DefaultMaxDocs}
 }
 
+// matchPhrases returns the content filter for this Pipe, applying the default
+// when the field is nil. A non-nil empty slice is an explicit opt-out.
+func (p *Pipe) matchPhrases() []string {
+	if p.MatchPhrases != nil {
+		return p.MatchPhrases
+	}
+	return DefaultMatchPhrases()
+}
+
 // Run reads job's logs for the given sids in [from, to] and returns the events
 // they carry.
 //
 // EntityID is the document's sid, so every event names the sequence it belongs
 // to. The window is passed to ES unchanged; the client enforces its own maximum
 // window and returns an error for an empty or inverted one.
+//
+// The search carries the content filter described in the package comment, so
+// the window returns the job's metric-bearing lines rather than its rollout
+// output. A window whose filter matches nothing returns no events and no
+// error: a job that printed no metric is not a failed query.
 //
 // A search failure is returned as an error and no partial event slice: a caller
 // that received half a window could mistake a truncated query for a quiet job.
@@ -130,7 +200,16 @@ func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time
 	}
 	documentCap := client.MaxDocs
 
-	hits, err := client.Search(ctx, source.ESLogQuery{SIDs: sids, From: from, To: to})
+	hits, err := client.Search(ctx, source.ESLogQuery{
+		SIDs:               sids,
+		From:               from,
+		To:                 to,
+		ShouldMatchPhrases: p.matchPhrases(),
+		MinimumShouldMatch: 1,
+		// The effective cap, not the Pipe field: a stricter client cap wins,
+		// and the query and the log line must report the same number.
+		MaxDocs: documentCap,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("logpipe: job %q: %w", job, err)
 	}
