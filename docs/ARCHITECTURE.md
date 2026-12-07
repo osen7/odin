@@ -19,7 +19,7 @@
 
 ```
 L0 采集    进程外 + 内核态 + 已有日志（见 §2 矩阵）
-L1 发现    时间序列：抖动 vs 阶跃回归                      ← 未实现，且来源未定（见 §3）
+L1 发现    时间序列：抖动 vs 阶跃回归                      ← 组件已实现（步源 + 检测器），尚未接线（见 §3）
 L2 归因    并行组路由 + peer 比较；CDF + W1 距离             ← 已实现
 L3 验证    候选集内主动测试/重放，把"可疑"变成"确认"          ← 未实现
 L4 事故    Scene{ID,Subject} → Key → 跨时间收敛成一个对象     ← 已实现
@@ -62,14 +62,16 @@ eBPF 这部分依赖 `github.com/cilium/ebpf`（Apache-2.0），生成的 `sched
   结论：ES 是拿**失败行**（OOM、NCCL timeout、Ray task error）的正确位置，但它给不了迭代时间序列。L1 只能靠 uprobe 的集合通信时序，不能指望日志。
 - **RoCE 交换机侧**：待定。
 - **跨层因果**：多源同时异常时谁引起谁，现在没有因果边，只有并列证据。
-- **迭代时间（L1）：verl 负载上已解决，DDP 负载上是另一条路**。三条路的结果：
-  1. **日志——对 verl 成立**。生产主力是 verl（`fully_async_main` + Megatron core，Python 驱动），它的 trainer 每一步打印 `step:N - training/global_step:N - training/epoch:X - ...`，这些行已经进了 ES。`pkg/logsrc.ParseVerlStep` 解析它，相邻 `global_step` 的时间差就是步时长。**注意稀疏**：3000 条窗口里只有 2 条，必须按内容过滤，不能按频率采样。之前"日志拿不到"的结论来自混合采样、被 rollout 噪声淹没，是错的。
-  2. 集合通信间隔——**不成立**：DDP 每个梯度 bucket 一次 allreduce（约 25 次/step），Megatron 每层一次 allgather + reduce-scatter，梯度累积再乘一次；而且这些序列高度规律，单靠间隔的任何统计检验都无法区分"1 次/step"和"25 次/step"。
-  3. per-step 符号——**DDP 上验证过**（`c10d::Reducer::prepare_for_backward` 等三个符号在 libtorch 2.5.1 里是 FUNC/GLOBAL，偏移已解析），**但生产主力不是 DDP**：verl 走 Python + Megatron，这个锚点对当前集群的主负载不适用。
+- **迭代时间（L1）：按负载分多条 provider，没有一条能覆盖全部**。
+  1. **日志（默认 provider）**：verl 每一步打印 `step:N - training/global_step:N.0 - ...`，这些行已经在 ES 里。`pkg/logsrc.ParseVerlStep` + `pkg/steplog` 把它拼成步时长。生产窗口实测：400 条含该字段的日志，**400 条解析成功、20 个作业产出步序列**。三个真实格式都覆盖了（整数/浮点 global_step、只有 step 没有 global_step、以及**必须排除的** rollout task runner）。Megatron 自己的 `iteration N/ ... elapsed time per iteration` 也已支持（当前集群没有独立 Megatron 作业，未在真实数据上验证）。
+  2. **DDP 符号**：`c10d::Reducer::prepare_for_backward` 等三个符号在 libtorch 2.5.1 上是 FUNC/GLOBAL，偏移已解析，`pkg/stepmark` 实现。对 verl 负载不适用。
+  3. **集合通信间隔**：**不成立**，理由见 `pkg/nccl/doc.go`（DDP 每 bucket 一次、Megatron 每层两次，且序列规律到无法用统计区分 1 次/step 与 25 次/step）。
 
-  所以 L1 有两条并行的信号源，覆盖不同负载：verl → 日志，DDP → uprobe 锚点。两者都零侵入。
+  覆盖率必须如实报：没有 provider 认出的作业就是**未覆盖**，不是"没问题"。`steplog.Detect` 就是用来做这件事的——拿一段日志直接问有哪些 provider 认得出，而不是假设。
 
-L1 现在的准确状态是：**verl 上有可用的日志信号（已实现解析器），DDP 上有验证过的符号锚点**；缺的是把两者接进同一个步时长事件流，以及 FSDP/Megatron 独立训练这类既无日志约定又无稳定符号的场景。
+  当前未覆盖：没有日志约定的框架（自研训练循环）、纯 Megatron 但关掉了 iteration 日志的作业、stripped 构建且无 DDP 锚点的场景。
+
+L1 现在的准确状态是：**信号源和检测器都有了，缺接线**（agent 要产出 `step_duration_ms` 事件，hub 才能喂给 `StepTimeDetector`）。另外检测器的阈值（3× 抖动、1.5× 回归等）**还没有在任何真实步序列上校准过**——现在有真实数据了，这是下一件该做的事。
 
 ## 4. 待接：UFM（IB fabric）
 
