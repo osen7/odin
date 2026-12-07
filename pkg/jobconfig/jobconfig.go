@@ -197,7 +197,11 @@ func parse(doc map[string]any) Config {
 	p.cfg.ContextParallel = p.intField(fieldCP, parallelPaths("context_parallel_size"), actor, critic)
 	p.cfg.ExpertParallel = p.intField(fieldEP, parallelPaths("expert_model_parallel_size"), actor, critic)
 
-	p.cfg.TotalSteps = p.intField(fieldSteps, [][]string{{"total_training_steps"}}, actor, critic)
+	// verl puts the step budget under the optimizer config, not directly on the
+	// actor: actor_rollout_ref.actor.optim.total_training_steps. A first version
+	// looked only at actor.total_training_steps and reported no budget on a job
+	// that had one, which silently removed the progress denominator.
+	p.cfg.TotalSteps = p.intField(fieldSteps, [][]string{{"optim", "total_training_steps"}, {"total_training_steps"}}, actor, critic)
 	p.cfg.LearningRate, p.cfg.HasLR = p.floatField(fieldLR, [][]string{{"optim", "lr"}}, actor, critic)
 	p.cfg.PPOMiniBatch = p.intField(fieldPPOBatch, [][]string{{"ppo_mini_batch_size"}}, actor, critic)
 
