@@ -74,7 +74,7 @@ func podRank(pod *corev1.Pod) int {
 			}
 		}
 	}
-	if v, ok := pod.Annotations["ark.io/rank"]; ok {
+	if v, ok := pod.Annotations["odin.io/rank"]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}

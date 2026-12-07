@@ -40,7 +40,7 @@ func (s sysFS) readStr(parts ...string) (string, bool) {
 }
 
 // readUintAt reads a file holding a single unsigned integer. Counters wider
-// than int64 are parsed as float64, matching how the rest of Ark carries
+// than int64 are parsed as float64, matching how the rest of Odin carries
 // numerics; the precision loss only bites above 2^53, which no port counter
 // reaches in a machine's lifetime.
 func (s sysFS) readUintAt(p string) (float64, bool) {
@@ -134,7 +134,7 @@ func parseLeadingFloat(raw string) (float64, bool) {
 //
 // Both halves are returned because both get used: the code is comparable
 // without a lookup table, and the name is what a human needs to see in
-// `ark job why` output. A string with no colon yields just the name, since
+// `odin job why` output. A string with no colon yields just the name, since
 // some drivers report bare enums.
 func parseEnumState(raw string) (code float64, name string, ok bool) {
 	if raw == "" {

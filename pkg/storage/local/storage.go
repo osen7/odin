@@ -12,13 +12,13 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/osen7/ark-infra/pkg/storage"
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/storage"
+	"github.com/osen7/odin/pkg/types"
 )
 
 // LocalStorage implements storage.Storage using local PVC filesystem.
 // Layout:
-//   /var/lib/ark-hub/
+//   /var/lib/odin-hub/
 //     events/2026-09-21.jsonl      - append-only daily files
 //     jobs/bt-chgao3-xxx.json      - one file per job
 //     timelines/2026-09-21/        - daily subdirs

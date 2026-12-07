@@ -3,11 +3,11 @@ package main
 import (
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/topology"
 )
 
-// The live cluster rejected every one of Ark's scene IDs with a 422, because
+// The live cluster rejected every one of Odin's scene IDs with a 422, because
 // object names are RFC 1123 subdomains and scene IDs are written with
 // underscores. These are the three real IDs plus the edge shapes the API
 // server's regex also refuses.
@@ -59,7 +59,7 @@ func TestDNS1123Prefix_BoundsLength(t *testing.T) {
 }
 
 // An incident must land where the person who needs it can see it. A workload's
-// namespace is the first choice, a pod's next, and Ark's own only when the
+// namespace is the first choice, a pod's next, and Odin's own only when the
 // fault has no owner at all.
 func TestIncidentNamespace(t *testing.T) {
 	workload := &detector.Scene{
@@ -71,7 +71,7 @@ func TestIncidentNamespace(t *testing.T) {
 	}
 
 	// Pod attribution without workload attribution: still a user's namespace,
-	// and still better than Ark's.
+	// and still better than Odin's.
 	podOnly := &detector.Scene{
 		Pods: []topology.PodKey{{Name: "ray-head", Namespace: "team-b"}},
 	}
@@ -82,8 +82,8 @@ func TestIncidentNamespace(t *testing.T) {
 	// A device fault nothing was running on. There is no user to show it to, so
 	// it goes where the operators look.
 	unowned := &detector.Scene{Nodes: []string{"node-a"}}
-	if got := incidentNamespace(unowned); got != arkFallbackNamespace {
-		t.Errorf("namespace = %q, want %q", got, arkFallbackNamespace)
+	if got := incidentNamespace(unowned); got != odinFallbackNamespace {
+		t.Errorf("namespace = %q, want %q", got, odinFallbackNamespace)
 	}
 
 	// An empty namespace on a workload is not a namespace. Taking it would make
@@ -91,7 +91,7 @@ func TestIncidentNamespace(t *testing.T) {
 	blank := &detector.Scene{
 		Workloads: []topology.WorkloadInfo{{Kind: "PyTorchJob", Name: "x"}},
 	}
-	if got := incidentNamespace(blank); got != arkFallbackNamespace {
-		t.Errorf("namespace = %q, want %q", got, arkFallbackNamespace)
+	if got := incidentNamespace(blank); got != odinFallbackNamespace {
+		t.Errorf("namespace = %q, want %q", got, odinFallbackNamespace)
 	}
 }

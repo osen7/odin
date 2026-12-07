@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 func TestCUPTIKernelSource_Collect_Success(t *testing.T) {

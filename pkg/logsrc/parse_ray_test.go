@@ -3,7 +3,7 @@ package logsrc
 import (
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/types"
 )
 
 func TestParseRayHostOOM(t *testing.T) {

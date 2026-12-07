@@ -1,8 +1,8 @@
-// Package local implements PVC-backed storage for ark-infra observability data.
+// Package local implements PVC-backed storage for odin-infra observability data.
 //
 // # Storage Layout
 //
-// All data lives under a single root directory (typically /var/lib/ark-hub
+// All data lives under a single root directory (typically /var/lib/odin-hub
 // mounted from a PVC):
 //
 //   events/

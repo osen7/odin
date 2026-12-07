@@ -4,8 +4,8 @@ import (
 	"math"
 	"sort"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // Peer grouping: which ranks of a job are actually comparable to each other.

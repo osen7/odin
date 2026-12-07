@@ -9,7 +9,7 @@ import (
 )
 
 // TaskConfig holds task metadata from MySQL dls_task_config table.
-// This enriches ArkIncidents with user context, resource allocation, and timing.
+// This enriches Incidents with user context, resource allocation, and timing.
 type TaskConfig struct {
 	SID          string
 	UserID       string

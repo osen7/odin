@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // CUPTIKernelSource reads GPU kernel execution traces via CUPTI Activity API.
@@ -43,7 +43,7 @@ import (
 // - Node-local: CUPTI traces only this node's GPUs. It belongs in the agent,
 //   not the hub, same reason /sys and /proc do.
 // - No storage: events flow to the hub and die. CUPTI generates 10K events/sec
-//   on a busy GPU; storing them is a time-series database's job, not ours. Ark
+//   on a busy GPU; storing them is a time-series database's job, not ours. Odin
 //   reports "now", not "last week".
 type CUPTIKernelSource struct {
 	nodeName string
@@ -77,7 +77,7 @@ type CUPTIBackend interface {
 }
 
 // KernelTrace is one GPU kernel execution, extracted from a CUPTI activity record.
-// This is the boundary between C (CUPTI API) and Go (Ark events). The cgo layer
+// This is the boundary between C (CUPTI API) and Go (Odin events). The cgo layer
 // translates CUpti_ActivityKernel6 → KernelTrace, and this source translates
 // KernelTrace → event.Event.
 type KernelTrace struct {
@@ -193,7 +193,7 @@ func (s *CUPTIKernelSource) traceToEvent(ts uint64, t *KernelTrace) *event.Event
 		// For now, they're dropped. Not critical: kernel name + duration + device is
 		// enough to diagnose "allreduce on GPU 3 is slow". Stream and correlation
 		// matter for deeper analysis ("which host thread launched it"), not for the
-		// initial triage Ark does.
+		// initial triage Odin does.
 	}
 }
 

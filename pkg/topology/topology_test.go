@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/topology"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -249,7 +249,7 @@ func TestBuild_AscendNPU(t *testing.T) {
 	}
 }
 
-// Pods without accelerators are ignored: Ark only attributes GPU/NPU faults.
+// Pods without accelerators are ignored: Odin only attributes GPU/NPU faults.
 func TestBuild_SkipsPodsWithoutAccelerators(t *testing.T) {
 	c := newFakeClient(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},

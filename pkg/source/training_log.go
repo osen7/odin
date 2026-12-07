@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // TrainingLogSource reads container stdout on the local node, parses rank/step
@@ -46,7 +46,7 @@ import (
 // works here.
 //
 // Boundaries:
-//   - Only the current .log file, never rotated .log.*.gz. Ark reports "now",
+//   - Only the current .log file, never rotated .log.*.gz. Odin reports "now",
 //     not "yesterday".
 //   - Only the tail, read by seeking from the end. Reading forward from byte
 //     zero to keep the last 1000 lines costs the whole file on every scrape,

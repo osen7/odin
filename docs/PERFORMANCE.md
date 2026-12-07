@@ -1,11 +1,14 @@
 # Performance Baseline
 
-本页提供 Ark 当前版本的最小性能基线流程，目标是让每次优化都可量化回归。
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
+
+本页提供 Odin 当前版本的最小性能基线流程，目标是让每次优化都可量化回归。
 
 ## 1) 图引擎压测（本地）
 
 ```bash
-cargo run -p ark-core --bin graph-stress -- --events 100000 --resources 8 --pids 1024
+cargo run -p odin-core --bin graph-stress -- --events 100000 --resources 8 --pids 1024
 ```
 
 示例输出字段：

@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	fmt.Println("=== Testing Ark Agent Collectors (Simplified) ===")
+	fmt.Println("=== Testing Odin Agent Collectors (Simplified) ===")
 	fmt.Printf("Hostname: %s\n", getHostname())
 	fmt.Printf("Time: %s\n\n", time.Now().Format(time.RFC3339))
 

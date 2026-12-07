@@ -145,10 +145,10 @@ func (b *Builder) indexPod(idx *Index, pod *corev1.Pod) error {
 			// Store inferred parallelism in workload annotations so detectors can
 			// use it. Annotations trump labels in the priority chain.
 			idx.SetWorkloadAnnotations(workload, map[string]string{
-				"ark.inferred.dp": strconv.Itoa(parallelism.DP),
-				"ark.inferred.tp": strconv.Itoa(parallelism.TP),
-				"ark.inferred.pp": strconv.Itoa(parallelism.PP),
-				"ark.inferred.ep": strconv.Itoa(parallelism.EP),
+				"odin.inferred.dp": strconv.Itoa(parallelism.DP),
+				"odin.inferred.tp": strconv.Itoa(parallelism.TP),
+				"odin.inferred.pp": strconv.Itoa(parallelism.PP),
+				"odin.inferred.ep": strconv.Itoa(parallelism.EP),
 			})
 		}
 	}
@@ -226,7 +226,7 @@ func extractRank(pod *corev1.Pod) int {
 			return rank
 		}
 	}
-	if rank, ok := atoiLabel(pod.Annotations["ark.io/rank"]); ok {
+	if rank, ok := atoiLabel(pod.Annotations["odin.io/rank"]); ok {
 		return rank
 	}
 	return -1

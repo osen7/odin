@@ -10,10 +10,12 @@
 
 ## Quality Gates
 
-- `cargo fmt --all`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- `helm lint charts/ark-infra`
+- `make fmt`
+- `make vet`
+- `make test`
+
+或者一条 `make check`：编译不过就没必要看测试。
+- `helm lint charts/odin-infra`
 
 ## Rule/Policy Changes
 

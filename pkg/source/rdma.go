@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // RDMASource reads RDMA port health straight from sysfs.
@@ -23,7 +23,7 @@ import (
 // Why this reads sysfs by hand rather than calling procfs, which is already a
 // dependency: procfs aborts the entire walk if any one file fails to parse, so
 // a single unreadable rate or a missing fw_ver returns zero devices for the
-// whole node. Ark's job is to run on broken machines; a source that goes blank
+// whole node. Odin's job is to run on broken machines; a source that goes blank
 // exactly when the hardware misbehaves is worse than no source. This walk is
 // driven by what is in the tree, so a missing file costs one metric. procfs
 // also gates hw_counters/ on the device name starting with irdma or mlx5_,
@@ -139,7 +139,7 @@ func scaleOf(file string) float64 {
 // ibErrorCounters are fault and congestion counters, emitted only when
 // nonzero. Zero is not a finding; it is the whole cluster, most of the time.
 //
-// Both mlx5 and irdma names map onto the same Ark metric, so a detector never
+// Both mlx5 and irdma names map onto the same Odin metric, so a detector never
 // learns which driver it is looking at. Names come from the two drivers'
 // sysfs trees: mlx5 uses snake_case in hw_counters/, irdma uses camelCase.
 var ibErrorCounters = map[string]string{
@@ -483,7 +483,7 @@ func (s *RDMASource) pcieLink(ts uint64, entity, devDir string) []*event.Event {
 // pcieAER emits AER counters, only when nonzero. Each file holds several named
 // counters, so the per-cause totals are summed into one number per file and the
 // individual causes are emitted alongside — BadTLP and Timeout mean different
-// things to whoever reads `ark job why`.
+// things to whoever reads `odin job why`.
 func (s *RDMASource) pcieAER(ts uint64, entity, devDir string) []*event.Event {
 	var out []*event.Event
 

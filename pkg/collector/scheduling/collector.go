@@ -11,8 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/osen7/ark-infra/pkg/storage"
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/storage"
+	"github.com/osen7/odin/pkg/types"
 )
 
 // Collector watches Pods and Events, and persists scheduling-layer evidence.

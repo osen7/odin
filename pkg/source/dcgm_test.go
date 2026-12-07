@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // realLabels reproduces the label set observed on a live H200 cluster, including

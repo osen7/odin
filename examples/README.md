@@ -1,10 +1,13 @@
-# Ark 探针示例
+# Odin 探针示例
 
-本目录包含 Ark 的各种探针实现示例。
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
+
+本目录包含 Odin 的各种探针实现示例。
 
 ## 探针列表
 
-### 1. ark-probe-nvml.py（生产级）
+### 1. odin-probe-nvml.py（生产级）
 
 真实的 NVIDIA GPU 监控探针，使用 NVML API 抓取：
 - GPU 利用率
@@ -19,10 +22,10 @@
 **使用**:
 ```bash
 pip install pynvml
-cargo run -- run --probe examples/ark-probe-nvml.py
+cargo run -- run --probe examples/odin-probe-nvml.py
 ```
 
-### 2. ark-probe-network.py（网络监控）
+### 2. odin-probe-network.py（网络监控）
 
 基于 `/proc/net` 的网络探针，监控：
 - 网络接口带宽使用
@@ -34,7 +37,7 @@ cargo run -- run --probe examples/ark-probe-nvml.py
 
 **使用**:
 ```bash
-cargo run -- run --probe examples/ark-probe-network.py
+cargo run -- run --probe examples/odin-probe-network.py
 ```
 
 **环境变量**:
@@ -44,19 +47,15 @@ cargo run -- run --probe examples/ark-probe-network.py
 
 使用 Rust Aya 框架实现的 eBPF 网络探针，提供内核级网络监控。
 
-**位置**: `../ark-probe-ebpf/`（独立项目）
+**位置**: Go 版本没有独立的 eBPF 子项目，设计说明在 [eBPF 网络探针文档](../docs/EBPF_NETWORK_PROBE.md)。
 
-**文档**: 
-- [eBPF 网络探针文档](../docs/EBPF_NETWORK_PROBE.md)
-- [eBPF CO-RE 实现说明](../ark-probe-ebpf/CO-RE_IMPLEMENTATION.md)
-
-### 4. ark-probe-dummy.py（测试用）
+### 4. odin-probe-dummy.py（测试用）
 
 模拟探针，用于测试和演示，生成随机事件。
 
 **使用**:
 ```bash
-cargo run -- run --probe examples/ark-probe-dummy.py
+cargo run -- run --probe examples/odin-probe-dummy.py
 ```
 
 ### 5. mock/rdma（回归基线数据）
@@ -68,23 +67,23 @@ cargo run -- run --probe examples/ark-probe-dummy.py
 
 这些样例可被 mock probe 逐行输出，验证 agent/hub 端到端行为。
 
-### 6. ark-probe-rdma-mock.py（RDMA 回放探针）
+### 6. odin-probe-rdma-mock.py（RDMA 回放探针）
 
 把 `examples/mock/rdma/*.jsonl` 逐行回放到 stdout，用于本地联调和集成测试。
 
 **使用**:
 ```bash
-cargo run -- run --probe examples/ark-probe-rdma-mock.py
+cargo run -- run --probe examples/odin-probe-rdma-mock.py
 ```
 
 可选参数：
 - `--interval 0.5` 控制回放间隔（秒）
 - `--loop` 循环回放
 
-由于 `ark run --probe` 当前只接收脚本路径，如需切换文件/间隔请使用环境变量：
-- `ARK_RDMA_MOCK_FILE`（默认 `examples/mock/rdma/events-pfc-storm.jsonl`）
-- `ARK_RDMA_MOCK_INTERVAL`（默认 `0.5`）
-- `ARK_RDMA_MOCK_LOOP`（`1/true` 开启循环）
+由于 `odin run --probe` 当前只接收脚本路径，如需切换文件/间隔请使用环境变量：
+- `ODIN_RDMA_MOCK_FILE`（默认 `examples/mock/rdma/events-pfc-storm.jsonl`）
+- `ODIN_RDMA_MOCK_INTERVAL`（默认 `0.5`）
+- `ODIN_RDMA_MOCK_LOOP`（`1/true` 开启循环）
 
 ## 探针开发指南
 
@@ -126,14 +125,14 @@ cargo run -- run --probe examples/ark-probe-rdma-mock.py
 
 ### 探针最佳实践
 
-1. **错误处理**: 探针崩溃不会影响 Ark 主进程，但应该优雅处理错误
+1. **错误处理**: 探针崩溃不会影响 Odin 主进程，但应该优雅处理错误
 2. **心跳机制**: 即使数据不变，也要定期发送状态事件（防止节点被清理）
 3. **性能**: 避免阻塞操作，保持低延迟
 4. **日志**: 错误信息输出到 stderr，正常事件输出到 stdout
 
 ### 开发新探针
 
-参考 `ark-probe-nvml.py` 的实现：
+参考 `odin-probe-nvml.py` 的实现：
 
 ```python
 #!/usr/bin/env python3

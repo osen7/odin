@@ -1,4 +1,7 @@
-# Ark Compatibility Matrix
+# Odin Compatibility Matrix
+
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
 
 ## Hard Requirements（必须满足）
 
@@ -14,8 +17,8 @@
 | 组件 | 建议 | 说明 |
 | --- | --- | --- |
 | Linux Kernel（eBPF/CO-RE） | 5.10+ 且具备 BTF | eBPF 可移植性和稳定性更好 |
-| NVIDIA Driver / NVML | 驱动提供 NVML | `ark-probe-nvml.py` 必需 |
-| CUDA | 与驱动匹配 | Ark 不强依赖 CUDA，但训练栈通常依赖 |
+| NVIDIA Driver / NVML | 驱动提供 NVML | `odin-probe-nvml.py` 必需 |
+| CUDA | 与驱动匹配 | Odin 不强依赖 CUDA，但训练栈通常依赖 |
 | RDMA / OFED | 与内核/网卡驱动一致 | RDMA probe 与诊断场景建议 |
 
 ## Unsupported / Not Guaranteed（不保证）

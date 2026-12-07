@@ -1,8 +1,8 @@
-apiVersion: ark.io/v1alpha1
-kind: ArkRemediationRequest
+apiVersion: odin.io/v1alpha1
+kind: RemediationRequest
 metadata:
   name: sample-node-remediation
-  namespace: ark-system
+  namespace: odin-system
 spec:
   nodeId: node-a
   action: taint_evict

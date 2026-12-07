@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // writeFile creates one file, making its parents as needed.

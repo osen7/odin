@@ -1,4 +1,4 @@
-module github.com/osen7/ark-infra
+module github.com/osen7/odin
 
 go 1.24
 

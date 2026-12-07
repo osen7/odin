@@ -8,7 +8,7 @@ import "sync"
 //
 //   - First observation. node_vmstat_oom_kill is cumulative since boot, so a
 //     node that OOM-killed 6 processes last week would otherwise report 6 fresh
-//     kills the moment Ark starts.
+//     kills the moment Odin starts.
 //   - Decrease. A counter only goes backwards when it was reset (reboot, or the
 //     exporter/container restarting). The pre-reset total is unknowable, so the
 //     only honest answer is to re-baseline and report nothing.

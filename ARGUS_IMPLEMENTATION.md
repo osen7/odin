@@ -2,7 +2,7 @@
 
 ## 概述
 
-基于 ARGUS 论文（NSDI 2026），为 Ark 实现了三个核心功能，使其能够在 10,000+ GPU 集群中进行细粒度、低开销、实时的训练故障诊断。
+基于 ARGUS 论文（NSDI 2026），为 Odin 实现了三个核心功能，使其能够在 10,000+ GPU 集群中进行细粒度、低开销、实时的训练故障诊断。
 
 ## 实现的功能
 
@@ -42,7 +42,7 @@
 - `pkg/source/cupti_kernel.go` - Go 侧完整实现（250+ 行）
 - `pkg/source/cupti_kernel_test.go` - 单元测试
 - `pkg/event/event.go` - 新增 `KindGPUKernel`
-- `cmd/ark-agent/main.go` - 已集成到 agent
+- `cmd/odin-agent/main.go` - 已集成到 agent
 - `pkg/source/CUPTI_IMPLEMENTATION.md` - 实现文档
 
 **能力**：
@@ -128,7 +128,7 @@ void cupti_close(void);
 
 ```
 每个节点 (DaemonSet):
-  Ark Agent
+  Odin Agent
     ├─ TrainingLogSource (已有)
     ├─ ProcSource (已有)
     ├─ RDMASource (已有)
@@ -141,14 +141,14 @@ Hub (单个 Pod):
   ├─ 聚合所有 Agent 数据
   ├─ 并行组路由 (新增) ← Agent 1
   ├─ W1 距离异常检测 (新增) ← Agent 3
-  └─ 生成 ArkIncident CRD
+  └─ 生成 Incident CRD
 ```
 
 ---
 
 ## 对应 ARGUS 能力
 
-| ARGUS Level | 功能 | Ark 实现状态 |
+| ARGUS Level | 功能 | Odin 实现状态 |
 |-------------|------|--------------|
 | L1 | Iteration time 异常检测 | ✅ 已有 + 增强 |
 | L2 | 并行组感知的 Phase 级分析 | ✅ Agent 1 完成 |
@@ -229,7 +229,7 @@ fmt.Println("Anomalous ranks:", result.AnomalousRanks)
 - `pkg/topology/topology.go` - 新增 workload labels 存储
 - `pkg/detector/log_pattern.go` - 并行组感知检测逻辑
 - `pkg/event/event.go` - 新增 `KindGPUKernel`
-- `cmd/ark-agent/main.go` - 集成 CUPTIKernelSource
+- `cmd/odin-agent/main.go` - 集成 CUPTIKernelSource
 
 ---
 

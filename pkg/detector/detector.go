@@ -7,8 +7,8 @@ package detector
 import (
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // Scene is the output of a detector: a diagnosed failure mode.

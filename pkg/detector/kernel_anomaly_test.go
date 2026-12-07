@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/source"
 )
 
 // TestDetectKernelAnomalies_NormalRanks tests that all normal ranks are not flagged.

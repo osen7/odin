@@ -1,21 +1,21 @@
-# ArkIncident:Hub 的唯一输出。检测器判出一个场景,就写一个这个对象。
+# Incident:Hub 的唯一输出。检测器判出一个场景,就写一个这个对象。
 #
-# 这份 schema 对应 api/v1alpha1/arkincident_types.go,字段必须与结构体
+# 这份 schema 对应 api/v1alpha1/incident_types.go,字段必须与结构体
 # 的 json tag 一致——不一致的后果是 API server 静默裁掉它不认识的字段:
 # 没有报错,只是数据不见了。改结构体时这里要跟着改,`make manifests`
 # 可以从 Go 类型重新生成一份用于比对。
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: arkincidents.ark.io
+  name: incidents.odin.io
 spec:
-  group: ark.io
+  group: odin.io
   scope: Namespaced
   names:
-    plural: arkincidents
-    singular: arkincident
-    kind: ArkIncident
-    listKind: ArkIncidentList
+    plural: incidents
+    singular: incident
+    kind: Incident
+    listKind: IncidentList
     shortNames:
       - incident
   versions:
@@ -26,7 +26,7 @@ spec:
         # Status 是子资源:标记一个 incident 已解决,不会和检测器重写 spec
         # 相互覆盖。不声明的话写 .status 会被静默丢弃。
         status: {}
-      # 在 CLI 做出来之前,`kubectl get incidents` 是 Ark 唯一的人可读输出,
+      # 在 CLI 做出来之前,`kubectl get incidents` 是 Odin 唯一的人可读输出,
       # 所以默认列要能回答"哪台机器、为什么"。
       additionalPrinterColumns:
         - name: Scene

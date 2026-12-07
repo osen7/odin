@@ -29,7 +29,7 @@ func (s Sample) Label(k string) string { return s.Labels[k] }
 //	container_oom_events_total{pod="x"} 0 1792737906   labels + trailing timestamp
 //
 // The trailing millisecond timestamp is dropped: exporter clocks drift and the
-// scrape time is what the rest of Ark correlates on.
+// scrape time is what the rest of Odin correlates on.
 func ParsePromText(r io.Reader, want map[string]bool) []Sample {
 	scanner := bufio.NewScanner(r)
 	// cAdvisor cgroup ids and DCGM label sets both exceed the 64KB default.

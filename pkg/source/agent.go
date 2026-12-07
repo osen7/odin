@@ -6,13 +6,13 @@ import (
 	"io"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // AgentSource collects what only a node-local process can read.
 //
-// ark-agent runs as a DaemonSet and serves the output of RDMASource and
+// odin-agent runs as a DaemonSet and serves the output of RDMASource and
 // ProcSource on a host port; this scrapes it from every node, exactly as
 // NodeExporterSource scrapes node-exporter. The reason the data takes this
 // detour at all is that /sys and /proc describe only the machine reading them,
@@ -26,7 +26,7 @@ type AgentSource struct {
 	fetcher Fetcher
 }
 
-// NewAgentSource scrapes ark-agent on the given host port.
+// NewAgentSource scrapes odin-agent on the given host port.
 func NewAgentSource(c client.Client, port int) *AgentSource {
 	return &AgentSource{
 		client:  c,
@@ -48,8 +48,8 @@ func (s *AgentSource) Scrape(ctx context.Context) ([]*event.Event, error) {
 	return scrapeAll(ctx, s.fetcher, nodes, s.parseNode)
 }
 
-// agentPayload mirrors what ark-agent serves. It is duplicated rather than
-// shared with cmd/ark-agent because a wire format read by a different binary
+// agentPayload mirrors what odin-agent serves. It is duplicated rather than
+// shared with cmd/odin-agent because a wire format read by a different binary
 // is an interface: writing it out here states what the Hub actually depends
 // on, and a field the agent adds cannot silently change the Hub's behaviour.
 type agentPayload struct {

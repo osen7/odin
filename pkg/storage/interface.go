@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/types"
 )
 
-// Storage is the unified interface for persisting and querying ark-infra's
+// Storage is the unified interface for persisting and querying odin-infra's
 // observability data. It abstracts over the local PVC-backed implementation.
 type Storage interface {
 	// Event persistence (append-only, immediate fsync)

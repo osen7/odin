@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // LogPatternDetector identifies hanging and slow ranks by comparing training
@@ -49,7 +49,7 @@ import (
 // TrainingLogSource for that measurement and for the two further things that
 // block it independently.
 //
-// So if you are here because `ark job why` never says a rank is hung: the
+// So if you are here because `odin job why` never says a rank is hung: the
 // comparison below is not what is failing, and neither is the grouping. The
 // data never arrives. Nothing in this file can fix that, and no threshold here
 // is worth tuning until something feeds it.
@@ -182,7 +182,7 @@ func (d *LogPatternDetector) detectOne(
 	})
 
 	// The declared parallelism, read from annotations then labels. It is kept
-	// for the report only: a human reading `ark job why` is helped by seeing
+	// for the report only: a human reading `odin job why` is helped by seeing
 	// what the job claimed to be, and seeing it next to the measured grouping
 	// is how a mislabeled job gets caught.
 	//
@@ -212,12 +212,12 @@ func (d *LogPatternDetector) detectOne(
 		annotations, _ := topo.GetWorkloadAnnotations(wl)
 
 		// Try annotations first (they may contain inferred values from topology builder)
-		if dp := annotations["ark.inferred.dp"]; dp != "" {
+		if dp := annotations["odin.inferred.dp"]; dp != "" {
 			parallelism = topology.ParallelismTopology{
-				DP: mustParseInt(annotations["ark.inferred.dp"]),
-				TP: mustParseInt(annotations["ark.inferred.tp"]),
-				PP: mustParseInt(annotations["ark.inferred.pp"]),
-				EP: mustParseInt(annotations["ark.inferred.ep"]),
+				DP: mustParseInt(annotations["odin.inferred.dp"]),
+				TP: mustParseInt(annotations["odin.inferred.tp"]),
+				PP: mustParseInt(annotations["odin.inferred.pp"]),
+				EP: mustParseInt(annotations["odin.inferred.ep"]),
 			}
 			if parallelism.IsConfigured() {
 				break

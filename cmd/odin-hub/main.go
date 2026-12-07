@@ -1,9 +1,9 @@
-// ark-hub: the Ark fault attribution engine.
+// odin-hub: the Odin fault attribution engine.
 //
 // Phase 1 mode: observe only, no automatic remediation.
 // - Build topology from K8s API (pod/node/workload)
 // - Run detectors on recent events (TODO: query Prometheus)
-// - Write ArkIncident CRD for each scene
+// - Write Incident CRD for each scene
 package main
 
 import (
@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osen7/ark-infra/api/v1alpha1"
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/incident"
-	"github.com/osen7/ark-infra/pkg/source"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/api/v1alpha1"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/incident"
+	"github.com/osen7/odin/pkg/source"
+	"github.com/osen7/odin/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,25 +38,25 @@ var (
 	dcgmAppLabel       = flag.String("dcgm-app", "nvidia-dcgm-exporter", "app= label for dcgm-exporter pods")
 	dcgmPort           = flag.Int("dcgm-port", 9400, "dcgm-exporter metrics port")
 	nodeExporterPort   = flag.Int("node-exporter-port", 9100, "node-exporter metrics port")
-	agentPort          = flag.Int("agent-port", 9101, "ark-agent events port on each node")
+	agentPort          = flag.Int("agent-port", 9101, "odin-agent events port on each node")
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 )
 
-// arkFallbackNamespace holds incidents that belong to no workload yet.
+// odinFallbackNamespace holds incidents that belong to no workload yet.
 //
-// It is Ark's own namespace rather than default: a device fault with no
-// attribution is an operator's problem, and operators look where Ark runs. It
-// also keeps Ark from writing objects into a namespace it was never given a
+// It is Odin's own namespace rather than default: a device fault with no
+// attribution is an operator's problem, and operators look where Odin runs. It
+// also keeps Odin from writing objects into a namespace it was never given a
 // reason to touch.
-const arkFallbackNamespace = "ark-system"
+const odinFallbackNamespace = "odin-system"
 
 func main() {
 	flag.Parse()
 
 	ctx := context.Background()
 	if err := run(ctx); err != nil {
-		log.Fatalf("ark-hub: %v", err)
+		log.Fatalf("odin-hub: %v", err)
 	}
 }
 
@@ -72,7 +72,7 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("add client-go scheme: %w", err)
 	}
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return fmt.Errorf("add ark scheme: %w", err)
+		return fmt.Errorf("add odin scheme: %w", err)
 	}
 
 	k8s, err := client.New(config, client.Options{Scheme: scheme})
@@ -105,7 +105,7 @@ func run(ctx context.Context) error {
 			return dcgmSrc.Scrape(ctx, topo)
 		}},
 		{"node-exporter", ignoreTopo(source.NewNodeExporterSource(k8s, *nodeExporterPort).Scrape)},
-		// ark-agent carries what only a node-local process can read: RDMA port
+		// odin-agent carries what only a node-local process can read: RDMA port
 		// state from /sys and training-process state from /proc. Without this the
 		// agent has no reader and those two sources reach nothing.
 		{"agent", ignoreTopo(source.NewAgentSource(k8s, *agentPort).Scrape)},
@@ -292,7 +292,7 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 // time. Everything else is adopted, including Acknowledged, because a human
 // acknowledging a fault does not make it stop.
 func adoptExisting(ctx context.Context, k8s client.Client, tracker *incident.Tracker) error {
-	list := &v1alpha1.ArkIncidentList{}
+	list := &v1alpha1.IncidentList{}
 	if err := k8s.List(ctx, list); err != nil {
 		return fmt.Errorf("list incidents: %w", err)
 	}
@@ -315,7 +315,7 @@ func adoptExisting(ctx context.Context, k8s client.Client, tracker *incident.Tra
 		// opened beside it. Leaving it unadopted means it is duplicated once
 		// and then never touched again, which is the better of the two.
 		if key.Subject == "" {
-			log.Printf("incident %s/%s has no subject, not adopting (written by an older Ark)",
+			log.Printf("incident %s/%s has no subject, not adopting (written by an older Odin)",
 				obj.Namespace, obj.Name)
 			continue
 		}
@@ -384,7 +384,7 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 	}
 }
 
-// Incident phases. Acknowledged is set by humans, never by Ark.
+// Incident phases. Acknowledged is set by humans, never by Odin.
 const (
 	phaseNew      = "New"
 	phaseResolved = "Resolved"
@@ -409,7 +409,7 @@ func patchStatus(ctx context.Context, k8s client.Client, namespace, name string,
 		log.Printf("marshal status for %s/%s: %v", namespace, name, err)
 		return
 	}
-	obj := &v1alpha1.ArkIncident{
+	obj := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 	}
 	if err := k8s.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body)); err != nil {
@@ -422,7 +422,7 @@ func patchStatus(ctx context.Context, k8s client.Client, namespace, name string,
 // Scene IDs are written for humans reading logs and use underscores
 // (ecc_correctable_burst). Object names are RFC 1123 subdomains, which exclude
 // underscores, so the API server rejects the create with a 422 — verified
-// against a live cluster, where every one of Ark's three scene IDs failed. The
+// against a live cluster, where every one of Odin's three scene IDs failed. The
 // detector's spelling is the right one for its own purpose, so the conversion
 // belongs here, at the boundary, rather than in the scene ID.
 func dns1123Prefix(id string) string {
@@ -457,10 +457,10 @@ func dns1123Prefix(id string) string {
 // incidentNamespace puts the incident where the affected job lives.
 //
 // The person who needs to see it has access to the training job's namespace,
-// not necessarily to ark-system, and `kubectl get incidents` in their own
+// not necessarily to odin-system, and `kubectl get incidents` in their own
 // namespace should show the ones that concern them. A scene with no workload
 // attribution is a node- or device-level fault with no owner yet; those go to
-// arkFallbackNamespace, where Ark itself runs.
+// odinFallbackNamespace, where Odin itself runs.
 func incidentNamespace(scene *detector.Scene) string {
 	for _, wl := range scene.Workloads {
 		if wl.Namespace != "" {
@@ -472,16 +472,16 @@ func incidentNamespace(scene *detector.Scene) string {
 			return pod.Namespace
 		}
 	}
-	return arkFallbackNamespace
+	return odinFallbackNamespace
 }
 
-func sceneToIncident(scene *detector.Scene) *v1alpha1.ArkIncident {
-	incident := &v1alpha1.ArkIncident{
+func sceneToIncident(scene *detector.Scene) *v1alpha1.Incident {
+	incident := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: fmt.Sprintf("ark-%s-", dns1123Prefix(scene.ID)),
+			GenerateName: fmt.Sprintf("odin-%s-", dns1123Prefix(scene.ID)),
 			Namespace:    incidentNamespace(scene),
 		},
-		Spec: v1alpha1.ArkIncidentSpec{
+		Spec: v1alpha1.IncidentSpec{
 			Scene:         scene.ID,
 			Subject:       incident.KeyOf(scene).Subject,
 			Severity:      string(scene.Severity),

@@ -1,4 +1,4 @@
-# Ark Signals (MVP)
+# Odin Signals (MVP)
 
 Signal Layer 将原始事件聚合为稳定语义，支撑 `Event -> Signal -> Scene`。
 

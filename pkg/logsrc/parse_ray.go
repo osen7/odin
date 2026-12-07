@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/types"
 )
 
 // RayFailurePattern represents a parsed failure from Ray training logs.

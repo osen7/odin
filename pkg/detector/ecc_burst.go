@@ -3,8 +3,8 @@ package detector
 import (
 	"fmt"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // ECCBurstDetector finds devices correcting ECC errors fast enough to suggest

@@ -23,8 +23,8 @@ package incident
 import (
 	"sort"
 
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // Key identifies one condition across ticks.
@@ -306,7 +306,7 @@ func (t *Tracker) Reconcile(scenes []*detector.Scene) []Change {
 // So a new hub lists the unresolved incidents and adopts them. The condition
 // arrives already confirmed, because it was confirmed enough to be written
 // down once and making a human watch it be re-confirmed would be asking them
-// to watch Ark re-derive something it already published.
+// to watch Odin re-derive something it already published.
 //
 // firstTS and observations come from the object rather than restarting at
 // this tick, so a restart does not reset the age of a fault that has been

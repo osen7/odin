@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 func TestTrainingLogSource_ParsesPyTorchDDP(t *testing.T) {

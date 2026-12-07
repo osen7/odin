@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // PeerDeviationDetector finds the straggler in a training job by comparing each
@@ -49,7 +49,7 @@ type peerRule struct {
 	// 0.3% difference as a straggler. Expressed in the metric's own unit.
 	minDelta float64
 
-	// unit is what the numbers mean, for the human reading `ark job why`.
+	// unit is what the numbers mean, for the human reading `odin job why`.
 	unit string
 }
 
@@ -260,7 +260,7 @@ func (d *PeerDeviationDetector) collect(
 //
 // All outliers on one metric go into one Scene rather than one each. Three
 // nodes slow in the same job is one event in the fabric, and a human reading
-// `ark job why` needs to see that they came together — three separate scenes
+// `odin job why` needs to see that they came together — three separate scenes
 // would hide the only fact that matters, which is how many ranks are affected.
 func (d *PeerDeviationDetector) judge(
 	topo *topology.Index, key groupKey, metric string, samples []sample,

@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/types"
 )
 
 // Scheduler messages are free text, and the wording differs between the

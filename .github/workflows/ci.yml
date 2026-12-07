@@ -2,10 +2,42 @@ name: CI
 
 on:
   push:
-    branches: ["main", "master"]
+    branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          out="$(gofmt -l cmd pkg api)"
+          if [[ -n "${out}" ]]; then
+            echo "${out}"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
   rules-change-gate:
     runs-on: ubuntu-latest
     steps:
@@ -22,20 +54,60 @@ jobs:
         run: |
           bash scripts/check-rules-change.sh "${BASE_SHA}" "${HEAD_SHA}"
 
-  rules-package:
+  rules-validate:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Validate rules package
+      - name: Parse rule packages and fixtures
         run: |
-          cargo test -p ark-core --test rules_package_validation
-          cargo test -p ark-core --test rules_fixtures
-          cargo test -p ark-core --test catalog_lint
+          pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob, json, os, sys, yaml
+
+          bad = []
+
+          for path in glob.glob("rules/**/*.yaml", recursive=True) + glob.glob("rules/**/*.yml", recursive=True):
+              try:
+                  doc = yaml.safe_load(open(path))
+              except Exception as exc:
+                  bad.append(f"{path}: {exc}")
+                  continue
+              if path != "rules/manifest.yaml" and not isinstance(doc, dict):
+                  bad.append(f"{path}: not a mapping")
+
+          fixtures = sorted(d for d in glob.glob("rules/fixtures/*") if os.path.isdir(d))
+          for d in fixtures:
+              for name in ("input_events.jsonl", "expected.json"):
+                  if not os.path.exists(os.path.join(d, name)):
+                      bad.append(f"{d}: missing {name}")
+              p = os.path.join(d, "expected.json")
+              if os.path.exists(p):
+                  try:
+                      json.load(open(p))
+                  except Exception as exc:
+                      bad.append(f"{p}: {exc}")
+              p = os.path.join(d, "input_events.jsonl")
+              if os.path.exists(p):
+                  for i, line in enumerate(open(p), 1):
+                      if line.strip():
+                          try:
+                              json.loads(line)
+                          except Exception as exc:
+                              bad.append(f"{p}:{i}: {exc}")
+                              break
+
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          print(f"rules ok; {len(fixtures)} fixtures checked")
+          PY
 
   doc-links:
     runs-on: ubuntu-latest
@@ -48,42 +120,3 @@ jobs:
 
       - name: Check docs index coverage
         run: bash scripts/check-doc-index.sh
-
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust fmt
-        run: cargo fmt --all -- --check
-
-      - name: Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust test
-        run: cargo test --workspace
-
-      - name: CLI smoke
-        run: |
-          cargo run -p ark -- --help >/dev/null
-          cargo run -p ark -- doctor --json >/dev/null
-          WHY_JSON="$(cargo run -q -p ark -- why 999999 --json 2>/dev/null || true)"
-          echo "${WHY_JSON}" | grep -E '"schema_version"[[:space:]]*:[[:space:]]*1' >/dev/null
-          cargo run -q -p ark-hub -- --http-listen 127.0.0.1:18081 --ws-listen 127.0.0.1:18080 --rules-dir rules --wal-path /tmp/ark-ci-hub.wal.jsonl >/tmp/ark-ci-hub.log 2>&1 &
-          HUB_PID=$!
-          trap 'kill ${HUB_PID} 2>/dev/null || true' EXIT
-          for i in $(seq 1 30); do
-            if curl --noproxy '*' -fsS http://127.0.0.1:18081/api/v1/health >/tmp/ark-ci-hub-health.json; then
-              break
-            fi
-            sleep 1
-          done
-          grep -E '"status"[[:space:]]*:[[:space:]]*"ok"' /tmp/ark-ci-hub-health.json >/dev/null
-          grep -E '"wal"' /tmp/ark-ci-hub-health.json >/dev/null
-          grep -E '"active_exists"' /tmp/ark-ci-hub-health.json >/dev/null

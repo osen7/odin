@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 func makeHWEvent(ts uint64, node, entity string, hw event.HWError) *event.Event {

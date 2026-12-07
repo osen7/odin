@@ -1,6 +1,6 @@
-// ark-agent: the node-local half of Ark.
+// odin-agent: the node-local half of Odin.
 //
-// It exists because two of Ark's sources cannot run anywhere else. /sys and
+// It exists because two of Odin's sources cannot run anywhere else. /sys and
 // /proc describe only the machine reading them, so the Hub — one pod on one
 // node — would report its own node's RDMA ports and its own container's
 // processes as if they were the cluster's. Everything the Hub scrapes over the
@@ -35,8 +35,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/source"
 )
 
 var (
@@ -56,7 +56,7 @@ func main() {
 	flag.Parse()
 
 	if err := run(); err != nil {
-		log.Fatalf("ark-agent: %v", err)
+		log.Fatalf("odin-agent: %v", err)
 	}
 }
 
@@ -75,7 +75,7 @@ func run() error {
 		// events keyed on an empty string.
 		return errors.New("no node identity: set -node-name or the NODE_NAME env var")
 	}
-	log.Printf("ark-agent on node %s, reading every %s", node, *interval)
+	log.Printf("odin-agent on node %s, reading every %s", node, *interval)
 
 	c := newCollection(node, *sysRoot)
 

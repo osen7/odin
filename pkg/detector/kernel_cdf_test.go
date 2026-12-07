@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/source"
 )
 
 // TestKernelCDF_SingleCluster tests CDF reconstruction from a single cluster.

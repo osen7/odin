@@ -5,7 +5,7 @@
 CONTROLLER_GEN_VERSION ?= v0.16.5
 CONTROLLER_GEN ?= $(shell go env GOPATH)/bin/controller-gen
 
-IMAGE_REGISTRY ?= ark
+IMAGE_REGISTRY ?= odin
 IMAGE_TAG      ?= latest
 
 build:
@@ -29,7 +29,7 @@ $(CONTROLLER_GEN):
 
 # 重新生成 CRD schema 并与仓库里的版本对比。
 #
-# deploy/crd-ark-incident.yaml 目前是手写的,因为这个环境装不上
+# deploy/crd-incident.yaml 目前是手写的,因为这个环境装不上
 # controller-gen(拉依赖要十几分钟还没完)。手写的 schema 会和 Go 结构体
 # 静默漂移,漂移的表现是 API server 丢掉它不认识的字段——不报错,数据直接
 # 不见。所以在能装上工具的机器上跑这个目标,把 diff 看一遍。
@@ -37,10 +37,10 @@ $(CONTROLLER_GEN):
 # 手写那份已经在真集群上验过两层:CRD 自身通过服务端校验,Hub 的 typed
 # client 产出的实例也创建成功。但那证明的是"现在对得上",不是"以后不会漂"。
 manifests: $(CONTROLLER_GEN)
-	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=/tmp/ark-crds
-	@diff -u deploy/crd-ark-incident.yaml /tmp/ark-crds/ark.io_arkincidents.yaml \
+	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=/tmp/odin-crds
+	@diff -u deploy/crd-incident.yaml /tmp/odin-crds/odin.io_incidents.yaml \
 		&& echo "CRD 与 Go 类型一致" \
-		|| echo "CRD 已漂移,用生成结果替换 deploy/crd-ark-incident.yaml"
+		|| echo "CRD 已漂移,用生成结果替换 deploy/crd-incident.yaml"
 
 docker-agent:
 	docker build -t $(IMAGE_REGISTRY)-agent:$(IMAGE_TAG) -f deploy/Dockerfile.agent .
