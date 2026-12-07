@@ -62,14 +62,14 @@ eBPF 这部分依赖 `github.com/cilium/ebpf`（Apache-2.0），生成的 `sched
   结论：ES 是拿**失败行**（OOM、NCCL timeout、Ray task error）的正确位置，但它给不了迭代时间序列。L1 只能靠 uprobe 的集合通信时序，不能指望日志。
 - **RoCE 交换机侧**：待定。
 - **跨层因果**：多源同时异常时谁引起谁，现在没有因果边，只有并列证据。
-- **迭代时间（L1）的来源本身未定**。三条路都试过或评估过：
-  1. 日志——实测拿不到（上面两次测量）；
-  2. 集合通信间隔——**不成立**：DDP 每个梯度 bucket 发一次 allreduce（约 25 次/step），Megatron 每层发 allgather + reduce-scatter，梯度累积再乘一次，所以"两次 allreduce 的间隔"是 bucket/层的周期，不是 step 时间；而且这些序列高度规律，单靠间隔的任何统计检验都无法区分"1 次/step"和"25 次/step"，只能把错 25 倍的数字包装成高置信；
-  3. per-step 标记——**找到一个可用的**。在 libtorch 2.5.1+cpu 的 `.dynsym` 里，`c10d::Reducer` 的 `prepare_for_backward` / `finalize_backward` / `prepare_for_forward` 都是 `FUNC/GLOBAL`，`pkg/uprobe.ReadSymbols` 能解析出文件偏移（0x6102230 / 0x61028d0 / 0x60f27c0）。`prepare_for_backward` 在 DDP 里每次前向开始调用一次，是天然的 per-step 锚点。
+- **迭代时间（L1）：verl 负载上已解决，DDP 负载上是另一条路**。三条路的结果：
+  1. **日志——对 verl 成立**。生产主力是 verl（`fully_async_main` + Megatron core，Python 驱动），它的 trainer 每一步打印 `step:N - training/global_step:N - training/epoch:X - ...`，这些行已经进了 ES。`pkg/logsrc.ParseVerlStep` 解析它，相邻 `global_step` 的时间差就是步时长。**注意稀疏**：3000 条窗口里只有 2 条，必须按内容过滤，不能按频率采样。之前"日志拿不到"的结论来自混合采样、被 rollout 噪声淹没，是错的。
+  2. 集合通信间隔——**不成立**：DDP 每个梯度 bucket 一次 allreduce（约 25 次/step），Megatron 每层一次 allgather + reduce-scatter，梯度累积再乘一次；而且这些序列高度规律，单靠间隔的任何统计检验都无法区分"1 次/step"和"25 次/step"。
+  3. per-step 符号——**DDP 上验证过**（`c10d::Reducer::prepare_for_backward` 等三个符号在 libtorch 2.5.1 里是 FUNC/GLOBAL，偏移已解析），**但生产主力不是 DDP**：verl 走 Python + Megatron，这个锚点对当前集群的主负载不适用。
 
-     限制必须写清：只对 DDP 成立（FSDP / Megatron 是另一套 reducer，要单独验证）；开了梯度累积时它是 per-micro-batch，不是 per-optimizer-step；符号是否导出取决于构建，**必须在集群实际镜像的 libtorch 上重验**——不同 torch 版本和 CUDA 构建的可见性可能不同。验证方法是 `nm -D libtorch_cpu.so | grep -E 'prepare_for_backward|finalize_backward'`，本仓库的 `pkg/uprobe.ReadSymbols` 也能直接给出可用的 offset。
+  所以 L1 有两条并行的信号源，覆盖不同负载：verl → 日志，DDP → uprobe 锚点。两者都零侵入。
 
-  结论：`pkg/nccl` 只产出 `interval_p50`（"这个 rank 每 37ms 发一次集合通信"），这是真实陈述；**不产出 step 时间**，`TestAggregator_DoesNotClaimStepTime` 是防止以后有人偷偷加上的契约测试。L1 现在的准确状态是：**DDP 上有路，其他并行方式上还没路**——不再是"完全不知道怎么做"，但也还不是"能做了"。
+L1 现在的准确状态是：**verl 上有可用的日志信号（已实现解析器），DDP 上有验证过的符号锚点**；缺的是把两者接进同一个步时长事件流，以及 FSDP/Megatron 独立训练这类既无日志约定又无稳定符号的场景。
 
 ## 4. 待接：UFM（IB fabric）
 
