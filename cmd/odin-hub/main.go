@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -476,21 +477,26 @@ func incidentNamespace(scene *detector.Scene) string {
 }
 
 func sceneToIncident(scene *detector.Scene) *v1alpha1.Incident {
+	// One bounded slice feeds both fields, so Coverage.Used cannot describe
+	// evidence entries that were not written.
+	evidence := evidenceFromScene(scene.Events)
+
 	incident := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: fmt.Sprintf("odin-%s-", dns1123Prefix(scene.ID)),
 			Namespace:    incidentNamespace(scene),
 		},
 		Spec: v1alpha1.IncidentSpec{
-			Scene:         scene.ID,
-			Subject:       incident.KeyOf(scene).Subject,
-			Severity:      string(scene.Severity),
-			RootCause:     scene.RootCause,
-			Detail:        scene.Detail,
-			FirstTS:       scene.FirstTS,
-			LastTS:        scene.LastTS,
-			Nodes:         scene.Nodes,
-			EvidenceCount: len(scene.Events),
+			Scene:     scene.ID,
+			Subject:   incident.KeyOf(scene).Subject,
+			Severity:  string(scene.Severity),
+			RootCause: scene.RootCause,
+			Detail:    scene.Detail,
+			FirstTS:   scene.FirstTS,
+			LastTS:    scene.LastTS,
+			Nodes:     scene.Nodes,
+			Evidence:  evidence,
+			Coverage:  coverageOf(evidence),
 		},
 	}
 
@@ -513,16 +519,73 @@ func sceneToIncident(scene *detector.Scene) *v1alpha1.Incident {
 
 	incident.Spec.Ranks = scene.Ranks
 
-	// Extract unique event kinds for summary
-	kinds := make(map[string]struct{})
-	for _, e := range scene.Events {
-		kinds[string(e.Kind)] = struct{}{}
-	}
-	for k := range kinds {
-		incident.Spec.EvidenceKinds = append(incident.Spec.EvidenceKinds, k)
+	// The cap drops events, so the count it drops is stated. Detail is where
+	// that belongs: it is free-form context already in the schema, and "32 of
+	// 137" describes the evidence below rather than adding a second
+	// diagnosis. Copied instead of appended in place because scene.Detail is
+	// the detector's slice, and appending to it would write into a backing
+	// array its owner still holds.
+	if dropped := len(scene.Events) - len(evidence); dropped > 0 {
+		incident.Spec.Detail = append(append([]string(nil), incident.Spec.Detail...),
+			fmt.Sprintf("evidence truncated: kept %d of %d events in spec.evidence, %d dropped to keep the object small",
+				len(evidence), len(scene.Events), dropped))
 	}
 
 	return incident
+}
+
+// evidenceFromScene maps detector events onto the stored evidence chain.
+//
+// Every field is a straight copy from event.Event: this is the spine a reader
+// follows from the diagnosis back to what was measured, and a mapping that
+// "improves" a value would break exactly that. It stops at MaxEvidence because
+// the object is written on every new condition and must stay small; the head
+// is kept because a detector puts its primary evidence first (HWFaultDetector
+// sorts by time and builds the RootCause from faults[0]), while the tail is the
+// rest of the same scrape, whose extent spec.firstTS/lastTS still records.
+func evidenceFromScene(events []*event.Event) []v1alpha1.Evidence {
+	if len(events) == 0 {
+		return nil
+	}
+	if len(events) > v1alpha1.MaxEvidence {
+		events = events[:v1alpha1.MaxEvidence]
+	}
+	out := make([]v1alpha1.Evidence, 0, len(events))
+	for _, e := range events {
+		out = append(out, v1alpha1.Evidence{
+			Source: e.Source,
+			Kind:   string(e.Kind),
+			Entity: e.EntityID,
+			TS:     e.TS,
+			Metric: e.Metric,
+		})
+	}
+	return out
+}
+
+// coverageOf derives the coverage statement from the stored evidence.
+//
+// Used is deduplicated in first-appearance order. A map would have made the
+// field differ between two ticks that saw the same evidence -- the
+// EvidenceKinds this replaces did exactly that, because it was built by
+// ranging over a map -- and Coverage is part of the diagnosis, which is
+// written once and read back later.
+//
+// Missing and Blind are deliberately left nil: nothing in the pipeline can
+// produce them yet. See the Coverage type for why an empty list beats a guess.
+func coverageOf(evidence []v1alpha1.Evidence) v1alpha1.Coverage {
+	var cov v1alpha1.Coverage
+	for _, ev := range evidence {
+		// An empty source is an event that did not say where it came from.
+		// Listing "" would claim it came from somewhere.
+		if ev.Source == "" {
+			continue
+		}
+		if !slices.Contains(cov.Used, ev.Source) {
+			cov.Used = append(cov.Used, ev.Source)
+		}
+	}
+	return cov
 }
 
 // newK8sClientset creates a kubernetes.Interface for topology builder.

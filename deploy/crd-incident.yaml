@@ -59,7 +59,7 @@ spec:
           properties:
             spec:
               type: object
-              required: [scene, severity, rootCause, firstTS, lastTS, evidenceCount]
+              required: [scene, severity, rootCause, firstTS, lastTS]
               properties:
                 scene:
                   type: string
@@ -121,14 +121,54 @@ spec:
                   description: 受影响的 rank。空不代表没有 rank,可能是标签上取不到
                   items:
                     type: integer
-                evidenceCount:
-                  type: integer
-                  description: 支撑这个判断的事件条数
-                evidenceKinds:
+                # 证据链:一条对应一个 detector 事件,字段直接取自
+                # event.Event。maxItems 必须等于代码里的 v1alpha1.MaxEvidence
+                # ——列表超了 API server 会拒掉整个写入,比截断更糟。
+                evidence:
                   type: array
-                  description: 证据的事件类型,如 error.hw / link.net
+                  description: 支撑这个判断的证据链,按 detector 给出的顺序排列(主要证据在前)
+                  maxItems: 32
                   items:
-                    type: string
+                    type: object
+                    required: [source, kind, entity, ts]
+                    properties:
+                      source:
+                        type: string
+                        description: 事件来源,取自 event.source,如 dcgm / node-exporter / agent
+                      kind:
+                        type: string
+                        description: 事件类型,取自 event.event_type,如 error.hw / link.net
+                      entity:
+                        type: string
+                        description: 证据说的实体,取自 event.entity_id,如 gpu-3 / node-a
+                      ts:
+                        type: integer
+                        format: int64
+                        description: 事件时间戳(毫秒 UNIX),与 firstTS / lastTS 同单位
+                      metric:
+                        type: string
+                        description: Kind 不足以区分时的具体量,如 host.mem 的 MemAvailable;带分类负载的事件为空
+                # 覆盖度。used 由 evidence[].source 去重得到;missing / blind
+                # 的数据来源尚未实现,恒为空,原因写在 incident_types.go 的
+                # Coverage 注释里。
+                coverage:
+                  type: object
+                  properties:
+                    used:
+                      type: array
+                      description: 本结论实际用到的源,由 evidence[].source 去重得到
+                      items:
+                        type: string
+                    missing:
+                      type: array
+                      description: 该用但没拿到的源。数据来源尚未实现,现在恒为空
+                      items:
+                        type: string
+                    blind:
+                      type: array
+                      description: 结构上看不见的故障类(如 SDC、loss 发散)。数据来源尚未实现,现在恒为空
+                      items:
+                        type: string
             status:
               type: object
               properties:

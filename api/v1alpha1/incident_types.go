@@ -79,9 +79,80 @@ type IncidentSpec struct {
 	Pods      []PodRef      `json:"pods,omitempty"`
 	Ranks     []int         `json:"ranks,omitempty"`
 
-	// Evidence references (abridged, full events in annotation)
-	EvidenceCount int      `json:"evidenceCount"`
-	EvidenceKinds []string `json:"evidenceKinds,omitempty"`
+	// Evidence is the chain of events behind the diagnosis, not a summary of
+	// it: which source reported what, about which entity, and when. The full
+	// payloads still live in the annotation; this is the part that is
+	// queryable, and the part a reader can check the conclusion against.
+	//
+	// Bounded by MaxEvidence.
+	Evidence []Evidence `json:"evidence,omitempty"`
+
+	// Coverage states how much of the picture this conclusion rests on. A
+	// diagnosis without it reads as fully informed, and "GPU telemetry says
+	// ECC" is not the same claim as "GPU telemetry says ECC, and the switch
+	// layer was never consulted".
+	Coverage Coverage `json:"coverage,omitempty"`
+}
+
+// MaxEvidence bounds how many events one incident stores.
+//
+// The cap is about the object, not the fault: this is written to the API
+// server for every new condition and read back by `kubectl get`, so its size
+// must not scale with how long the condition lasts. Events do not accumulate
+// across ticks -- the hub hands each detector one scrape -- and a single
+// entity emits on the order of ten events per scrape (a port's state, rate,
+// layer and counters), so 32 leaves about 3x headroom over the largest
+// per-entity scene and far more over the single-event ones.
+//
+// When a scene does exceed it, the conversion keeps the head (the detector's
+// primary evidence sorts first) and states the totals in spec.detail. This
+// must match maxItems in deploy/crd-incident.yaml: the API server rejects a
+// longer list, which would turn an oversized scene into a failed write.
+const MaxEvidence = 32
+
+// Evidence is one event in the chain that led to the diagnosis.
+//
+// It replaces a count and a list of event kinds. Those could say how much
+// evidence existed but never which evidence, so nothing could check the
+// object against the events that produced it.
+type Evidence struct {
+	// Source is event.Event.Source: who reported it ("dcgm",
+	// "node-exporter", "agent").
+	Source string `json:"source"`
+	// Kind is event.Event.Kind: what was reported ("error.hw", "link.net",
+	// "host.mem").
+	Kind string `json:"kind"`
+	// Entity is event.Event.EntityID: what it is about ("gpu-3", "node-a").
+	Entity string `json:"entity"`
+	// TS is the event time in ms since epoch, the same unit as firstTS and
+	// lastTS.
+	TS uint64 `json:"ts"`
+	// Metric is event.Event.Metric: the exact quantity when the Kind alone is
+	// ambiguous (host.mem covers both MemAvailable and MemTotal). Empty when
+	// the Kind carries a classified payload instead.
+	Metric string `json:"metric,omitempty"`
+}
+
+// Coverage is how complete the evidence behind one conclusion is.
+type Coverage struct {
+	// Used is every source that contributed one of the stored evidence
+	// entries, deduplicated. Derived from evidence[] and never reported
+	// separately, so the two cannot disagree.
+	Used []string `json:"used,omitempty"`
+
+	// Missing is the sources this conclusion should have consulted and did
+	// not; Blind is the fault classes Odin structurally cannot see (SDC, loss
+	// divergence).
+	//
+	// Both are empty, and stay empty until something can produce them. The
+	// data source for them does not exist: a detector knows which events it
+	// read, not which sources it was supposed to read, and the blind spots
+	// are a property of the architecture rather than of one tick -- there is
+	// no table of them in the code to read from. Guessing would be worse than
+	// empty: a reader cannot tell a guess from a measurement, and would take
+	// claimed coverage for real coverage.
+	Missing []string `json:"missing,omitempty"`
+	Blind   []string `json:"blind,omitempty"`
 }
 
 // WorkloadRef identifies an affected workload.

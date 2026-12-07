@@ -97,11 +97,12 @@ func (in *IncidentSpec) DeepCopyInto(out *IncidentSpec) {
 		copy(l, in.Ranks)
 		out.Ranks = l
 	}
-	if in.EvidenceKinds != nil {
-		l := make([]string, len(in.EvidenceKinds))
-		copy(l, in.EvidenceKinds)
-		out.EvidenceKinds = l
+	if in.Evidence != nil {
+		l := make([]Evidence, len(in.Evidence))
+		copy(l, in.Evidence)
+		out.Evidence = l
 	}
+	in.Coverage.DeepCopyInto(&out.Coverage)
 }
 
 // DeepCopy creates a new IncidentSpec.
@@ -158,6 +159,51 @@ func (in *PodRef) DeepCopy() *PodRef {
 		return nil
 	}
 	out := new(PodRef)
+	in.DeepCopyInto(out)
+	return out
+}
+
+// DeepCopyInto copies the receiver into out.
+func (in *Coverage) DeepCopyInto(out *Coverage) {
+	*out = *in
+	if in.Used != nil {
+		l := make([]string, len(in.Used))
+		copy(l, in.Used)
+		out.Used = l
+	}
+	if in.Missing != nil {
+		l := make([]string, len(in.Missing))
+		copy(l, in.Missing)
+		out.Missing = l
+	}
+	if in.Blind != nil {
+		l := make([]string, len(in.Blind))
+		copy(l, in.Blind)
+		out.Blind = l
+	}
+}
+
+// DeepCopy creates a new Coverage.
+func (in *Coverage) DeepCopy() *Coverage {
+	if in == nil {
+		return nil
+	}
+	out := new(Coverage)
+	in.DeepCopyInto(out)
+	return out
+}
+
+// DeepCopyInto copies the receiver into out.
+func (in *Evidence) DeepCopyInto(out *Evidence) {
+	*out = *in
+}
+
+// DeepCopy creates a new Evidence.
+func (in *Evidence) DeepCopy() *Evidence {
+	if in == nil {
+		return nil
+	}
+	out := new(Evidence)
 	in.DeepCopyInto(out)
 	return out
 }
