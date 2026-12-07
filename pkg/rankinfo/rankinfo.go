@@ -1,0 +1,593 @@
+// Package rankinfo binds a training process to the rank it runs, the GPUs it
+// sees and the pod that owns it, using three files under /proc and nothing
+// else.
+//
+// The chain this builds is
+//
+//	pid -> environ -> rank, local rank, world size, CUDA_VISIBLE_DEVICES
+//	    -> cgroup  -> pod UID, and a pod name when the cgroup path carries one
+//	    -> comm    -> the executable name, for the caller's own filtering
+//
+// Why /proc and not the Kubernetes API: the pod spec on this cluster carries
+// WORLD_SIZE and nothing else. RANK, LOCAL_RANK and CUDA_VISIBLE_DEVICES are
+// added by the launcher and the container runtime at exec time, so they exist
+// only in the process environment. The API knows the pod; only /proc knows
+// which process inside it is rank 3.
+//
+// This is deliberately a read-only source. It opens no socket in the container,
+// sends no signal, attaches no tracer, and writes nothing. A process that
+// cannot be read is skipped; it is never coerced. That contract is what makes
+// it safe to run from a hostPID agent on a shared GPU node.
+package rankinfo
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// MaxScanPIDs is the ceiling on how many process directories one Scan
+	// reads. A node normally has a few hundred to a couple of thousand
+	// processes; the limit exists so a pathological /proc (a fork bomb, a
+	// container that leaked thousands of processes) cannot turn one scrape
+	// into an unbounded amount of work. The numeric PIDs are read in
+	// ascending order, and everything past the limit is counted, not silently
+	// dropped.
+	MaxScanPIDs = 4096
+
+	// maxExpandedGPUs caps how many entries one range in
+	// CUDA_VISIBLE_DEVICES may expand to. "0-7" is eight; "0-999999999" is a
+	// typo or an attack, and expanding it would allocate gigabytes while
+	// describing hardware that cannot exist. Such a token is kept verbatim in
+	// GPUStrings and contributes no numeric GPUs.
+	maxExpandedGPUs = 256
+)
+
+// Binding is one process's rank identity.
+//
+// Missing values are -1, an empty string or a nil slice. None of them is
+// guessed: a process whose environment does not carry RANK gets Rank -1, not
+// "probably 0". Zero is a valid rank, which is why the sentinel cannot be
+// zero.
+type Binding struct {
+	PID uint32
+
+	// Rank, LocalRank and WorldSize come from RANK, LOCAL_RANK and
+	// WORLD_SIZE in the process environment. They are -1 when the variable is
+	// absent, empty or not a base-10 integer.
+	Rank      int
+	LocalRank int
+	WorldSize int
+
+	// PodUID is the pod UID found in the cgroup path. A canonical UUID
+	// written with systemd's underscores is restored to its dashes; a static
+	// pod's 32-hex UID is returned as written. PodName is filled only when
+	// the cgroup path contains a segment that is unambiguously a pod name.
+	// The standard kubelet cgroup layouts carry only the UID, so PodName is
+	// usually empty; it is not derived from the UID or invented from the
+	// namespace.
+	PodUID  string
+	PodName string
+
+	// GPUs holds the numeric entries of CUDA_VISIBLE_DEVICES, in order, after
+	// range expansion. GPUStrings holds every device token in the same order,
+	// with each range expanded to one entry per device. UUID and MIG
+	// identifiers appear in GPUStrings but not in GPUs: a UUID is an
+	// identifier, not an ordinal, and turning one into an int would invent a
+	// GPU index.
+	//
+	// A numeric entry is a CUDA-visible ordinal, not necessarily a physical
+	// host GPU. The NVIDIA container runtime can remap host devices before
+	// CUDA numbers them; resolving that mapping needs information this
+	// package does not read.
+	GPUs       []int
+	GPUStrings []string
+
+	// Comm is /proc/<pid>/comm, with the kernel's trailing newline removed.
+	// It is supplied for the caller to filter on, not filtered on here: the
+	// kernel truncates it to 15 bytes, and a training launcher can name its
+	// workers anything.
+	Comm string
+}
+
+// ScanStats reports what one Scan did. It exists because Scan skips
+// unreadable processes rather than failing the whole walk, and a caller needs
+// to know whether "no rank 3" means "rank 3 is not running" or "half the
+// process table was unreadable".
+type ScanStats struct {
+	// PIDs is the number of numeric process directories found. It can exceed
+	// the number examined when Truncated is non-zero.
+	PIDs int
+	// Bindings is the number of processes read successfully.
+	Bindings int
+	// Skipped is the number of processes whose environ, cgroup or comm could
+	// not be read. Races with exiting processes and permission denials both
+	// land here.
+	Skipped int
+	// Truncated is the number of processes not attempted because of
+	// MaxScanPIDs.
+	Truncated int
+}
+
+// Read reads one process's environment, cgroup and comm. Those are the only
+// three files it opens, and it opens each exactly once.
+//
+// procRoot is the proc filesystem root: "/proc" in production, a fake tree in
+// tests. An empty procRoot means "/proc". A read failure is returned as an
+// error; callers walking many processes should use Scan, which treats the same
+// failure as a skip.
+//
+// On error the returned Binding is zero apart from PID and the -1 sentinels.
+func Read(procRoot string, pid uint32) (Binding, error) {
+	b := Binding{PID: pid, Rank: -1, LocalRank: -1, WorldSize: -1}
+	dir := filepath.Join(procRootOr(procRoot), strconv.FormatUint(uint64(pid), 10))
+
+	rawEnv, err := os.ReadFile(filepath.Join(dir, "environ"))
+	if err != nil {
+		return b, fmt.Errorf("rankinfo: pid %d: read environ: %w", pid, err)
+	}
+	rawCgroup, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+	if err != nil {
+		return b, fmt.Errorf("rankinfo: pid %d: read cgroup: %w", pid, err)
+	}
+	rawComm, err := os.ReadFile(filepath.Join(dir, "comm"))
+	if err != nil {
+		return b, fmt.Errorf("rankinfo: pid %d: read comm: %w", pid, err)
+	}
+
+	env := parseEnviron(rawEnv)
+	b.Rank = envInt(env, "RANK")
+	b.LocalRank = envInt(env, "LOCAL_RANK")
+	b.WorldSize = envInt(env, "WORLD_SIZE")
+	b.GPUs, b.GPUStrings = parseCUDAVisibleDevices(env["CUDA_VISIBLE_DEVICES"])
+
+	cg := parseCgroup(string(rawCgroup))
+	b.PodUID, b.PodName = cg.PodUID, cg.PodName
+
+	// /proc/<pid>/comm is one line terminated by '\n'. Trim only that
+	// terminator: the name itself may contain spaces and parentheses, and a
+	// general TrimSpace would silently alter it.
+	b.Comm = strings.TrimSuffix(string(rawComm), "\n")
+	return b, nil
+}
+
+// Scan reads every process on the machine, up to MaxScanPIDs.
+//
+// It does not filter on Comm. A caller looking for training processes should
+// filter the returned Bindings itself, usually on Comm and PodUID; the package
+// does not know which launcher names are in use. Processes that exit mid-walk
+// or deny access are skipped, and the count is available from ScanWithStats.
+func Scan(procRoot string) ([]Binding, error) {
+	bindings, _, err := ScanWithStats(procRoot)
+	return bindings, err
+}
+
+// ScanWithStats is Scan plus the accounting. The only error it returns is a
+// failure to read the proc directory itself; per-process failures are counted
+// in Skipped.
+func ScanWithStats(procRoot string) ([]Binding, ScanStats, error) {
+	root := procRootOr(procRoot)
+	pids, err := listPIDs(root)
+	if err != nil {
+		return nil, ScanStats{}, fmt.Errorf("rankinfo: read %s: %w", root, err)
+	}
+
+	stats := ScanStats{PIDs: len(pids)}
+	pids, stats.Truncated = truncatePIDs(pids, MaxScanPIDs)
+
+	bindings := make([]Binding, 0, len(pids))
+	for _, pid := range pids {
+		b, err := Read(root, pid)
+		if err != nil {
+			stats.Skipped++
+			continue
+		}
+		bindings = append(bindings, b)
+	}
+	stats.Bindings = len(bindings)
+	return bindings, stats, nil
+}
+
+// procRootOr maps the empty string to the live proc filesystem, so production
+// callers do not have to spell "/proc" and tests can pass a fake tree.
+func procRootOr(root string) string {
+	if root == "" {
+		return "/proc"
+	}
+	return root
+}
+
+// listPIDs returns the numeric process directories under procRoot in numeric
+// order. os.ReadDir already sorts lexically; that order is wrong for pids
+// ("10" before "2"), and a cap applied to it would be surprising, so parse and
+// sort numerically.
+func listPIDs(procRoot string) ([]uint32, error) {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil, err
+	}
+	pids := make([]uint32, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() || !isDecimal(e.Name()) {
+			continue
+		}
+		n, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil {
+			continue
+		}
+		pids = append(pids, uint32(n))
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	return pids, nil
+}
+
+// truncatePIDs applies the scan cap and reports how many entries were left
+// unread. The limit is a parameter rather than a direct reference to
+// MaxScanPIDs so the boundary is testable without creating 4097 directories.
+func truncatePIDs(pids []uint32, limit int) ([]uint32, int) {
+	if limit < 0 {
+		limit = 0
+	}
+	if len(pids) <= limit {
+		return pids, 0
+	}
+	return pids[:limit], len(pids) - limit
+}
+
+// isDecimal reports whether s is a non-empty run of ASCII digits.
+func isDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseEnviron splits the kernel's environment block. The format is a sequence
+// of NUL-terminated KEY=VALUE entries with no trailing newline; the separator
+// after the last entry is usually present, but the parser does not require it.
+//
+// Only the first '=' separates key from value. Everything after it belongs to
+// the value, '=' included: MASTER_ADDR=host:port and a token containing '='
+// are both ordinary environment values, and splitting on every '=' would
+// truncate them. Entries with no '=', or with an empty key, are not
+// environment variables and are ignored. If a key is repeated, the last entry
+// wins, matching how the environment is normally interpreted.
+func parseEnviron(raw []byte) map[string]string {
+	env := make(map[string]string)
+	for len(raw) > 0 {
+		var entry []byte
+		if i := bytes.IndexByte(raw, 0); i >= 0 {
+			entry, raw = raw[:i], raw[i+1:]
+		} else {
+			entry, raw = raw, nil
+		}
+		if len(entry) == 0 {
+			continue
+		}
+		eq := bytes.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		env[string(entry[:eq])] = string(entry[eq+1:])
+	}
+	return env
+}
+
+// envInt returns the base-10 value of key, or -1 when the key is absent or its
+// value is not an integer. No whitespace trimming: the kernel hands the
+// process exactly the bytes it was exec'd with, and " 3" is not a rank.
+func envInt(env map[string]string, key string) int {
+	v, ok := env[key]
+	if !ok {
+		return -1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// parseCUDAVisibleDevices parses the two spellings CUDA accepts: a comma
+// separated list of ordinals or UUIDs, and inclusive ranges such as "0-7".
+// Mixed lists are valid too: "0,GPU-abc,2-3".
+//
+// Numeric entries become both an int in gpus and a decimal string in devices.
+// Everything else, including GPU- and MIG- UUIDs, becomes a string only. A
+// malformed range ("7-3") and a range too large to expand are kept verbatim in
+// devices and contribute no ints, so no input is silently dropped.
+func parseCUDAVisibleDevices(raw string) (gpus []int, devices []string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	for _, field := range strings.Split(raw, ",") {
+		tok := strings.TrimSpace(field)
+		if tok == "" {
+			continue
+		}
+		if lo, hi, ok := gpuRange(tok); ok {
+			for i := lo; i <= hi; i++ {
+				gpus = append(gpus, i)
+				devices = append(devices, strconv.Itoa(i))
+			}
+			continue
+		}
+		if n, ok := gpuIndex(tok); ok {
+			gpus = append(gpus, n)
+			devices = append(devices, tok)
+			continue
+		}
+		devices = append(devices, tok)
+	}
+	return gpus, devices
+}
+
+// gpuRange parses "lo-hi". It rejects a descending range, a string with more
+// than one dash, and any expansion beyond maxExpandedGPUs; those fall through
+// to the opaque-string path.
+func gpuRange(tok string) (lo, hi int, ok bool) {
+	loStr, hiStr, found := strings.Cut(tok, "-")
+	if !found || strings.ContainsRune(hiStr, '-') {
+		return 0, 0, false
+	}
+	lo, ok = gpuIndex(loStr)
+	if !ok {
+		return 0, 0, false
+	}
+	hi, ok = gpuIndex(hiStr)
+	if !ok || hi < lo || hi-lo+1 > maxExpandedGPUs {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+// gpuIndex parses a non-negative ASCII integer. A leading '+' or '-' is not
+// an index; "-1" in CUDA_VISIBLE_DEVICES means no devices, and is not a GPU
+// numbered minus one.
+func gpuIndex(tok string) (int, bool) {
+	if !isDecimal(tok) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(tok)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// cgroupInfo is the pod identity recoverable from one /proc/<pid>/cgroup.
+type cgroupInfo struct {
+	PodUID  string
+	PodName string
+}
+
+// cgroupPodPrefixes are the pod segment spellings the kubelet's two cgroup
+// drivers produce. systemd writes a slice such as
+// "kubepods-burstable-pod<uid>.slice"; cgroupfs writes a directory such as
+// "pod<uid>". Longest first so "kubepods-pod..." cannot swallow a QoS prefix.
+var cgroupPodPrefixes = []string{
+	"kubepods-besteffort-pod",
+	"kubepods-burstable-pod",
+	"kubepods-guaranteed-pod",
+	"kubepods-pod",
+	"pod",
+}
+
+// parseCgroup pulls the pod identity out of a cgroup file.
+//
+// cgroup v2 has one line, "0::/kubepods.slice/...". cgroup v1 has one line per
+// controller, "11:devices:/kubepods/...". Splitting on the first two colons
+// leaves the path intact in both forms. A path that never mentions kubepods is
+// a host process, not a pod process, and yields an empty result rather than a
+// guess.
+//
+// PodName is taken only from a segment immediately after the pod UID segment,
+// and only when that segment is not a container scope, a container ID or a
+// UUID. The standard layouts put the container scope there
+// ("cri-containerd-<id>.scope") and no pod name anywhere, so a name is found
+// only on a runtime that actually writes one. That is the "do not guess" rule
+// in practice.
+func parseCgroup(raw string) cgroupInfo {
+	var out cgroupInfo
+	for _, line := range strings.Split(raw, "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		path := parts[2]
+		if !strings.Contains(path, "kubepods") {
+			continue
+		}
+
+		segments := strings.FieldsFunc(path, func(r rune) bool {
+			return r == '/' || r == ':'
+		})
+		for i, seg := range segments {
+			uid, ok := podUIDFromSegment(seg)
+			if !ok {
+				continue
+			}
+			if out.PodUID == "" {
+				out.PodUID = uid
+			}
+			if out.PodName == "" {
+				out.PodName = podNameAfter(segments, i)
+			}
+			break
+		}
+		if out.PodUID != "" && out.PodName != "" {
+			break
+		}
+	}
+	return out
+}
+
+// podUIDFromSegment extracts the UID from one cgroup path segment, accepting
+// both the ".slice" and ".scope" suffixes.
+//
+// The two cgroup drivers spell the UID differently. cgroupfs writes the
+// canonical UUID with dashes; systemd rewrites the dashes to underscores, so
+// the same pod appears as "podad4348c2_ac53_4c09_a9dc_c207a6c68dec". A
+// canonical UUID is converted back to dashes here because that is the only
+// form the Kubernetes API accepts; an undashed 32-hex static-pod UID and any
+// non-UUID spelling are returned as written.
+func podUIDFromSegment(seg string) (string, bool) {
+	seg = strings.TrimSuffix(seg, ".slice")
+	seg = strings.TrimSuffix(seg, ".scope")
+	for _, prefix := range cgroupPodPrefixes {
+		rest, ok := strings.CutPrefix(seg, prefix)
+		if ok && rest != "" {
+			return normalizePodUID(rest), true
+		}
+	}
+	return "", false
+}
+
+// normalizePodUID restores the canonical 8-4-4-4-12 UUID spelling when the
+// input has that shape with underscores in the separator positions. Anything
+// else is returned unchanged: a static pod's UID is 32 bare hex digits and has
+// no canonical dashes to restore, and a short or malformed segment must not be
+// rewritten into something that looks more authoritative than it is.
+func normalizePodUID(uid string) string {
+	if len(uid) != 36 {
+		return uid
+	}
+	for i := 0; i < len(uid); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if uid[i] != '-' && uid[i] != '_' {
+				return uid
+			}
+			continue
+		}
+		if !isHexByte(uid[i]) {
+			return uid
+		}
+	}
+	return strings.ReplaceAll(uid, "_", "-")
+}
+
+// podNameAfter returns the segment following a pod UID segment when it can be
+// read as a pod name. Anything that looks like a container scope, a container
+// ID or a UUID is rejected; a runtime that lays out pod<uid>/<name>/<scope>
+// gets a name, and the standard pod<uid>/<scope> gets an empty string.
+func podNameAfter(segments []string, podIndex int) string {
+	if podIndex+1 >= len(segments) {
+		return ""
+	}
+	name := strings.TrimSuffix(segments[podIndex+1], ".scope")
+	name = strings.TrimSuffix(name, ".slice")
+	if isContainerScope(name) || isHexID(name) || isUUID(name) || !isDNS1123Subdomain(name) {
+		return ""
+	}
+	return name
+}
+
+// containerCgroupPrefixes are the runtime-specific scope names CRI and Docker
+// use. A segment with one of these prefixes is a container, never a pod name.
+// The bare names matter for the legacy cgroup v1 spelling that separates a
+// systemd scope from its container with ':' rather than '/':
+// "...pod<uid>.slice:cri-containerd:<id>".
+var containerCgroupPrefixes = []string{
+	"cri-containerd-",
+	"cri-o-",
+	"crio-",
+	"cri-dockerd-",
+	"docker-",
+	"containerd-",
+	"libpod-",
+	"kata-",
+	"lxc-",
+	"pause-",
+}
+
+func isContainerScope(seg string) bool {
+	switch seg {
+	case "cri", "cri-containerd", "cri-o", "crio", "cri-dockerd",
+		"docker", "containerd", "libpod", "kata", "lxc", "pause", "sandbox":
+		return true
+	}
+	for _, prefix := range containerCgroupPrefixes {
+		if strings.HasPrefix(seg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHexID reports a container ID: at least 32 hex characters. Shorter hex
+// strings are left alone, because a pod name may legitimately be hex-like.
+func isHexID(s string) bool {
+	if len(s) < 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isUUID reports the canonical 8-4-4-4-12 UUID shape. A runtime that puts a
+// container UUID after the pod UID must not have it mistaken for a pod name.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if s[i] != '-' {
+				return false
+			}
+			continue
+		}
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// isDNS1123Subdomain validates a Kubernetes object name. Pod names are DNS
+// subdomains: lowercase alphanumerics, '-' and '.', each label starting and
+// ending alphanumeric. This is what keeps "cri-containerd-..." and arbitrary
+// cgroup punctuation out of PodName.
+func isDNS1123Subdomain(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if !isLowerAlnum(label[0]) || !isLowerAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := 1; i < len(label)-1; i++ {
+			if !isLowerAlnum(label[i]) && label[i] != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLowerAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
