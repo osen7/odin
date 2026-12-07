@@ -83,6 +83,10 @@ const (
 	// opposed to a metric scraped from DCGM or a probe.
 	SourceName = "verl-log"
 
+	// metricStepSpan is how many steps one step-duration point covers when the
+	// trainer logs every Nth step rather than every step.
+	metricStepSpan = "step_span"
+
 	// DefaultMaxDocs bounds one Run after the server-side filter has removed
 	// rollout output. The filter leaves only metric-bearing lines, so the
 	// default is hours of data, not minutes: the measured RL job prints one
@@ -246,11 +250,20 @@ func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time
 					// SID + process, not process alone: see the package comment.
 					Process: hit.SID + "/" + m.Process,
 				})
-				// Skipped > 0 means the gap covers more than one step (a dropped
-				// log line, or a step number the framework skipped), so it is not
-				// one step's duration. Non-positive durations are malformed
-				// samples; emitting them would only make the detector drop them.
-				if done && step.Skipped == 0 && step.Duration > 0 {
+				// A gap can span several steps: the trainer may log every Nth
+				// step, or a line may have been lost. Emitting the raw gap as one
+				// step's time overstates it; dropping the sample leaves a job that
+				// logs every second step with no L1 signal at all -- measured on
+				// the verge job in docs/CALIBRATION.md, which reports steps 54,
+				// 56, 58 and had every duration discarded.
+				//
+				// So the duration is normalised over the span and the span itself
+				// is emitted alongside it: the trend survives, and a consumer that
+				// needs per-step resolution can see that this point covers two.
+				// Non-positive durations are malformed samples and are still
+				// dropped.
+				if done && step.Duration > 0 {
+					span := float64(step.Skipped + 1)
 					events = append(events, &event.Event{
 						TS:       ts,
 						Kind:     event.KindComputeUtil,
@@ -258,8 +271,19 @@ func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time
 						EntityID: hit.SID,
 						JobID:    job,
 						Metric:   stepmark.MetricStepDuration,
-						Value:    event.Value{Kind: event.ValueNumeric, Numeric: step.Duration},
+						Value:    event.Value{Kind: event.ValueNumeric, Numeric: step.Duration / span},
 					})
+					if step.Skipped > 0 {
+						events = append(events, &event.Event{
+							TS:       ts,
+							Kind:     event.KindComputeUtil,
+							Source:   SourceName,
+							EntityID: hit.SID,
+							JobID:    job,
+							Metric:   metricStepSpan,
+							Value:    event.Value{Kind: event.ValueNumeric, Numeric: span},
+						})
+					}
 				}
 			}
 		}

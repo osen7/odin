@@ -141,9 +141,9 @@ func TestRunEmitsStepAndMetricEvents(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// 4 lines x 11 whitelisted metrics + 1 step (1101 only) = 45.
-	if len(events) != 45 {
-		t.Fatalf("events = %d, want 45", len(events))
+	// 4 lines x 11 whitelisted metrics + 2 steps (1101, 1104) + 1 span = 47.
+	if len(events) != 47 {
+		t.Fatalf("events = %d, want 47", len(events))
 	}
 
 	known := make(map[string]bool)
@@ -152,6 +152,7 @@ func TestRunEmitsStepAndMetricEvents(t *testing.T) {
 	}
 	metricCount := make(map[string]int)
 	var stepEvents []*event.Event
+	var spanEvents []*event.Event
 	for _, e := range events {
 		if e.Kind != event.KindComputeUtil {
 			t.Errorf("Kind = %q, want %q", e.Kind, event.KindComputeUtil)
@@ -172,6 +173,10 @@ func TestRunEmitsStepAndMetricEvents(t *testing.T) {
 			stepEvents = append(stepEvents, e)
 			continue
 		}
+		if e.Metric == metricStepSpan {
+			spanEvents = append(spanEvents, e)
+			continue
+		}
 		if !known[e.Metric] {
 			t.Errorf("Metric = %q is not a canonical whitelist name", e.Metric)
 		}
@@ -181,27 +186,34 @@ func TestRunEmitsStepAndMetricEvents(t *testing.T) {
 		metricCount[e.Metric]++
 	}
 
-	if len(stepEvents) != 1 {
-		t.Fatalf("step events = %d, want 1 (1101 only; 1104 skipped, sid-b no anchor)", len(stepEvents))
+	if len(stepEvents) != 2 {
+		t.Fatalf("step events = %d, want 2 (1101 completes, 1104 spans three steps)", len(stepEvents))
 	}
-	step := stepEvents[0]
-	wantTS := uint64(base.Add(1 * time.Second).UnixMilli())
-	if step.TS != wantTS {
-		t.Errorf("step TS = %d, want %d (the completing line's time)", step.TS, wantTS)
+	first := stepEvents[0]
+	if first.TS != uint64(base.Add(1*time.Second).UnixMilli()) {
+		t.Errorf("step TS = %d, want the completing line's time", first.TS)
 	}
-	if step.EntityID != "sid-a" {
-		t.Errorf("step EntityID = %q, want sid-a", step.EntityID)
-	}
-	if step.Value.Numeric != 1000 {
-		t.Errorf("step duration = %v, want 1000ms", step.Value.Numeric)
+	if first.EntityID != "sid-a" || first.Value.Numeric != 1000 {
+		t.Errorf("first step = entity %q duration %v, want sid-a/1000ms", first.EntityID, first.Value.Numeric)
 	}
 
-	// The 1104 line emitted metrics but no step event: skipped gaps are not a
-	// single step's time. Its timestamp must not appear on a step event.
-	for _, e := range stepEvents {
-		if e.TS == uint64(base.Add(3*time.Second).UnixMilli()) {
-			t.Error("a step with Skipped > 0 produced an event")
-		}
+	// 1104 skips 1102 and 1103: two seconds over three steps. Reporting the raw
+	// gap would claim one step took 2s; dropping it would leave a job that logs
+	// every second step with no L1 data at all. It is normalised instead, and the
+	// span is stated separately so a consumer knows the resolution.
+	second := stepEvents[1]
+	wantPerStep := 2000.0 / 3.0
+	if second.TS != uint64(base.Add(3*time.Second).UnixMilli()) {
+		t.Errorf("second step TS = %d, want the 1104 line's time", second.TS)
+	}
+	if diff := second.Value.Numeric - wantPerStep; diff > 0.001 || diff < -0.001 {
+		t.Errorf("normalised duration = %v, want %v", second.Value.Numeric, wantPerStep)
+	}
+	if len(spanEvents) != 1 {
+		t.Fatalf("span events = %d, want 1", len(spanEvents))
+	}
+	if spanEvents[0].Value.Numeric != 3 || spanEvents[0].TS != second.TS {
+		t.Errorf("span = %v at %d, want 3 at %d", spanEvents[0].Value.Numeric, spanEvents[0].TS, second.TS)
 	}
 
 	wantNames := map[string]int{
