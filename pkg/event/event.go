@@ -68,6 +68,26 @@ const (
 	// counterpart to training_step logs — when a step is slow, these events say
 	// which kernel took the time. Corresponds to ARGUS GPU layer (§4.3).
 	KindGPUKernel Kind = "gpu.kernel"
+
+	// Collective-communication facts from a uprobe on libnccl's exported
+	// symbols. One event carries one quantity about one communicator on one
+	// rank; Metric says which quantity:
+	//
+	//   - "duration_p50" / "duration_p99" — the window's median / 99th
+	//     percentile of ncclXxx() entry-to-return time, in milliseconds. These
+	//     are the call's wall time inside NCCL, not the link's bandwidth:
+	//     a 200ms allreduce on a 100MB buffer is 4Gbps, and Odin cannot see the
+	//     buffer size without reading the callee's arguments.
+	//   - "call_count" — how many calls the window contained. A percentile over
+	//     four samples is not a percentile, and a detector that cannot see this
+	//     will read noise as a distribution.
+	//   - "interval_p50" — median gap between consecutive calls of the same
+	//     (op, communicator) on this rank, in milliseconds. This is the
+	//     collective cadence, which is NOT the training step time: one step
+	//     contains an unknown number of collectives (DDP fires one allreduce per
+	//     gradient bucket, Megatron one allgather and one reduce-scatter per
+	//     layer). See pkg/nccl/doc.go for why no step-boundary event is produced.
+	KindCollective Kind = "collective.op"
 )
 
 func (k Kind) String() string { return string(k) }
