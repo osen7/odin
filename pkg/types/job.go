@@ -22,17 +22,17 @@ type Job struct {
 	Framework Framework `json:"framework"` // Inferred from CRD kind
 
 	// CRD reference (which created this job)
-	CRDKind      string `json:"crd_kind"`      // "RayJob", "PyTorchJob"
+	CRDKind      string `json:"crd_kind"` // "RayJob", "PyTorchJob"
 	CRDName      string `json:"crd_name"`
 	CRDNamespace string `json:"crd_namespace"`
 	CRDUID       string `json:"crd_uid"`
 
 	// Lifecycle
-	SubmitTime time.Time         `json:"submit_time"`
-	StartTime  *time.Time        `json:"start_time,omitempty"`  // First pod Running
-	EndTime    *time.Time        `json:"end_time,omitempty"`
-	Phase      ApplicationPhase  `json:"phase"`
-	Message    string            `json:"message"` // Current status summary
+	SubmitTime time.Time        `json:"submit_time"`
+	StartTime  *time.Time       `json:"start_time,omitempty"` // First pod Running
+	EndTime    *time.Time       `json:"end_time,omitempty"`
+	Phase      ApplicationPhase `json:"phase"`
+	Message    string           `json:"message"` // Current status summary
 
 	// Resource allocation
 	DesiredGPUs   int `json:"desired_gpus"`   // Requested in spec
@@ -51,8 +51,8 @@ type Job struct {
 	ApplicationErrors int `json:"application_errors"` // Count of application-layer events
 
 	// Storage reference
-	TimelineFile string `json:"timeline_file,omitempty"` // Path to .parquet timeline
-	LogFiles     []string `json:"log_files,omitempty"`   // Parsed from entrypoint
+	TimelineFile string   `json:"timeline_file,omitempty"` // Path to .parquet timeline
+	LogFiles     []string `json:"log_files,omitempty"`     // Parsed from entrypoint
 }
 
 // Pod represents a training pod (unified across frameworks).
@@ -89,15 +89,15 @@ type JobSummary struct {
 	Job // Embed full job state
 
 	// Post-analysis
-	RootCauseLayer  *Layer  `json:"root_cause_layer,omitempty"`  // Which layer caused failure
-	RootCauseReason string  `json:"root_cause_reason,omitempty"` // Human-readable
-	Recommendation  string  `json:"recommendation,omitempty"`
+	RootCauseLayer  *Layer `json:"root_cause_layer,omitempty"`  // Which layer caused failure
+	RootCauseReason string `json:"root_cause_reason,omitempty"` // Human-readable
+	Recommendation  string `json:"recommendation,omitempty"`
 
 	// Statistics
-	TotalDuration     time.Duration `json:"total_duration"`      // Submit to end
+	TotalDuration     time.Duration  `json:"total_duration"`                // Submit to end
 	ActualRunDuration *time.Duration `json:"actual_run_duration,omitempty"` // First pod Running to end
-	WastedGPUHours    float64       `json:"wasted_gpu_hours"`    // GPU-hours spent if failed
-	EventCount        int           `json:"event_count"`         // Total events recorded
+	WastedGPUHours    float64        `json:"wasted_gpu_hours"`              // GPU-hours spent if failed
+	EventCount        int            `json:"event_count"`                   // Total events recorded
 }
 
 // TimelineSnapshot is one sample point in a job's timeline.
@@ -133,7 +133,7 @@ type Incident struct {
 	Username  string    `json:"username"`
 
 	// Classification
-	Layer    Layer    `json:"layer"`    // Which layer is the root cause
+	Layer    Layer    `json:"layer"` // Which layer is the root cause
 	Severity Severity `json:"severity"`
 	Title    string   `json:"title"` // "Gang scheduling failed for 46m"
 

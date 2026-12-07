@@ -20,9 +20,9 @@ func TestExtractParallelismFromEnv(t *testing.T) {
 		{
 			name: "Megatron verbose names",
 			env: map[string]string{
-				"WORLD_SIZE":                     "16",
-				"TENSOR_MODEL_PARALLEL_SIZE":     "4",
-				"PIPELINE_MODEL_PARALLEL_SIZE":   "2",
+				"WORLD_SIZE":                   "16",
+				"TENSOR_MODEL_PARALLEL_SIZE":   "4",
+				"PIPELINE_MODEL_PARALLEL_SIZE": "2",
 			},
 			expected: ParallelismTopology{DP: 2, TP: 4, PP: 2},
 		},
@@ -95,10 +95,10 @@ func TestExtractParallelismFromEnv_RealWorldCases(t *testing.T) {
 		{
 			name: "10.118.10.1 cluster PyTorchJob",
 			env: map[string]string{
-				"WORLD_SIZE":       "4",
-				"RANK":             "1",
-				"NGPU_PER_WORKER":  "8",
-				"NWORKER":          "3",
+				"WORLD_SIZE":      "4",
+				"RANK":            "1",
+				"NGPU_PER_WORKER": "8",
+				"NWORKER":         "3",
 			},
 			expected: ParallelismTopology{DP: 4},
 			desc:     "Pure DDP with 4 ranks, 8 GPUs per rank",

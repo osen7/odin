@@ -130,11 +130,11 @@ var xidTable = map[int]xidFact{
 	74: {HWClassInterconnect, SeverityCritical, ScopeLink, false}, // NVLink error
 
 	// Device or driver gone
-	79:  {HWClassDeviceLost, SeverityFatal, ScopeNode, false},        // GPU fallen off bus
-	119: {HWClassDeviceLost, SeverityCritical, ScopeDevice, false},   // GSP RPC timeout
-	120: {HWClassDeviceLost, SeverityCritical, ScopeDevice, false},   // GSP RPC timeout
-	122: {HWClassDeviceLost, SeverityWarning, ScopeDevice, false},    // SPI timeout
-	123: {HWClassDeviceLost, SeverityWarning, ScopeDevice, false},    // SPI timeout
+	79:  {HWClassDeviceLost, SeverityFatal, ScopeNode, false},      // GPU fallen off bus
+	119: {HWClassDeviceLost, SeverityCritical, ScopeDevice, false}, // GSP RPC timeout
+	120: {HWClassDeviceLost, SeverityCritical, ScopeDevice, false}, // GSP RPC timeout
+	122: {HWClassDeviceLost, SeverityWarning, ScopeDevice, false},  // SPI timeout
+	123: {HWClassDeviceLost, SeverityWarning, ScopeDevice, false},  // SPI timeout
 
 	// Thermal / power
 	62: {HWClassThermal, SeverityCritical, ScopeDevice, false},

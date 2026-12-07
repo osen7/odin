@@ -11,13 +11,13 @@ import (
 // RayFailurePattern represents a parsed failure from Ray training logs.
 // Based on L4 methodology: extract key failure-indicating lines, then classify.
 type RayFailurePattern struct {
-	Type       string // "oom_host", "oom_gpu", "timeout", "nccl_hang", "task_error", "actor_error"
-	Severity   types.Severity
-	NodeIP     string
-	Rank       int // -1 if not applicable
-	WorkerID   string
-	Message    string
-	Details    map[string]interface{}
+	Type     string // "oom_host", "oom_gpu", "timeout", "nccl_hang", "task_error", "actor_error"
+	Severity types.Severity
+	NodeIP   string
+	Rank     int // -1 if not applicable
+	WorkerID string
+	Message  string
+	Details  map[string]interface{}
 }
 
 var (
@@ -96,7 +96,7 @@ func ParseRayLog(line string) *RayFailurePattern {
 				"workers_killed": workers,
 				"used_gb":        usedGB,
 				"total_gb":       totalGB,
-				"utilization":   ratio,
+				"utilization":    ratio,
 			},
 		}
 	}

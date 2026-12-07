@@ -74,7 +74,7 @@ func (k Kind) String() string { return string(k) }
 
 // Event is the atomic fact a probe reports.
 type Event struct {
-	TS       uint64 `json:"ts"`        // millisecond UNIX timestamp
+	TS       uint64 `json:"ts"`         // millisecond UNIX timestamp
 	Kind     Kind   `json:"event_type"` // wire name "event_type" for compat
 	Source   string `json:"source"`     // "dcgm" / "npu-exporter" / "npd"
 	EntityID string `json:"entity_id"`  // "gpu-3" / "npu-1" / "node-a"

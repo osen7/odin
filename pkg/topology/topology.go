@@ -279,11 +279,11 @@ func (idx *Index) GetDevicesByPod(pod PodKey) []string {
 
 // Attribution bundles full context for a device fault.
 type Attribution struct {
-	DeviceID  string
-	NodeID    string
-	Pod       PodKey
-	Workload  WorkloadInfo
-	Rank      int // -1 if not available
+	DeviceID string
+	NodeID   string
+	Pod      PodKey
+	Workload WorkloadInfo
+	Rank     int // -1 if not available
 }
 
 // Attribute builds full context for a device fault.
