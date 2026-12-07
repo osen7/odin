@@ -75,31 +75,27 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
 
 `Incident` 是 Odin 唯一的输出，也是它相对论文的增量：论文都停在"定位"，没有"一个故障一个对象"。
 
-现状（`api/v1alpha1/incident_types.go`）：
-
-```go
-EvidenceCount int      // 证据条数
-EvidenceKinds []string // 证据的事件类型
-```
-
-只有计数和类型，完整事件塞在 annotation 里（有 256KB 上限、不可查询）。这不足以支撑"最终诊断"，要改成结构化证据链：
+现状（`api/v1alpha1/incident_types.go`，已实现）：
 
 ```go
 type Evidence struct {
-    Source string  // dcgm / agent.rdma / ufm / nccl.uprobe …
-    Kind   string  // error.hw / link.net …
-    Entity string  // gpu-3 / ibswitch:abc:12
-    TS     uint64
-    Value  string  // 归一化后的值
-    Weight string  // 这条证据对结论的支持度
+    Source string // event.source：谁报的（dcgm / node-exporter / agent）
+    Kind   string // event.event_type：报了什么（error.hw / link.net）
+    Entity string // event.entity_id：关于谁（gpu-3 / node-a）
+    TS     uint64 // 毫秒
+    Metric string // Kind 不足以区分时的具体量
 }
 
 type Coverage struct {
-    Used    []string // 本结论实际用到的源
-    Missing []string // 该用但没拿到的源
-    Blind   []string // 结构上看不见的（sdc / loss）
+    Used    []string // 由 evidence[].source 去重得到，不会与 evidence 冲突
+    Missing []string // 该用但没拿到的源——尚未实现，恒为空
+    Blind   []string // 结构上看不见的（SDC、loss）——尚未实现，恒为空
 }
 ```
+
+`Used` 是派生的，不单独维护；`Missing`/`Blind` 没有生产者，**留空而不是猜值**——一个猜出来的覆盖度比没有更坏，因为读的人分不清哪部分是测出来的。补上它们的唯一前提是先有一张"每个检测器应该看哪些源"的表。
+
+存储上限 `MaxEvidence = 32`，与 `deploy/crd-incident.yaml` 的 `maxItems: 32` 必须一致；超限时保留头部（检测器把主要证据排在前面），并在 `spec.detail` 里写明"kept N of M"。这两条已在真集群验证过：字段不会被 API server 静默裁掉，33 条会被拒（`Too many: 33: must have at most 32 items`）。
 
 有了 `Coverage`，结论才能诚实地说：「判它是 ECC，依据 GPU 遥测 + 主机 RDMA；交换机层没接，所以不排除同时存在链路退化。」没有它，全栈数据源只是把不确定性藏起来。
 
