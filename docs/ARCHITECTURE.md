@@ -39,6 +39,7 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
 | `cadvisor.go` | 容器级资源，把"节点 98% 内存"归到具体 pod | 合规 | 低 | RBAC `nodes/proxy` | 已实现 |
 | `agent.go` + `rdma.go` + `proc.go` | RDMA 端口状态与计数（`/sys`）、训练进程状态（`/proc`） | 合规 | 极低 | hostPID | 已实现 |
 | `training_log.go` | 容器 stdout 里的 rank/step/loss | 合规 | 中 | 作业有 stdout | **实测零产出**，见 §3 |
+| `elasticsearch.go` | 训练日志（按 sid/pod + 时间窗查 ES） | 合规 | 低（有窗口和条数上限） | ES 只读账号 | 客户端已实现，尚未接线 |
 | `cupti_kernel*.go` | GPU kernel 级执行时间 | **不合规**（cgo 库必须被加载进训练进程） | 高（全开 5–30%） | CUDA/CUPTI | 未接线，按约束应降级或删除 |
 | eBPF（拟抄华佗） | 内核态：调度延迟、块 IO、TCP/IB 收发、缺页 | 合规 | <1% | CO-RE 内核 | 未接 |
 | NCCL uprobe（拟） | 集合通信起止与耗时，推出迭代与阶段语义 | 合规 | 低 | 符号未被 strip | 未接 |
@@ -52,7 +53,11 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
 写在这里，是为了它们不被误当成"已覆盖"。
 
 - **SDC（静默数据损坏）**：零侵入、零改动下无法检测，只能靠应用侧复算或 ABFT。**按计划停放**，等有思路再说。
-- **数值发散（loss/NaN）**：进程外只能从日志拿。而 `training_log.go` 的头注释记录了一次实测（2026-11-02，114 个 GPU pod）：108 个有 stdout，但**没有一行匹配训练进度**——Ray 把 actor/driver 的输出重定向到容器内文件，stdout 只有 `ray start --block` 的 banner。所以这一层当前是零产出，不是"信号弱"。
+- **数值发散（loss/NaN）**：进程外只能从日志拿，而日志里也没有。两次实测：
+  1. `training_log.go` 头注释（2026-11-02，114 个 GPU pod）：108 个有 stdout，**没有一行匹配训练进度**——Ray 把 actor/driver 输出重定向到容器内文件，stdout 只有 `ray start --block` 的 banner；
+  2. 平台 ES（2026-12-08，最近 6 小时、22 个作业、5000 条日志）：`loss` 命中 3 条、`step` 5 条、`iteration` 0 条。日志语料被 RL 的 rollout/trajectory 输出占据，训练曲线不在里面。
+
+  结论：ES 是拿**失败行**（OOM、NCCL timeout、Ray task error）的正确位置，但它给不了迭代时间序列。L1 只能靠 uprobe 的集合通信时序，不能指望日志。
 - **RoCE 交换机侧**：待定。
 - **跨层因果**：多源同时异常时谁引起谁，现在没有因果边，只有并列证据。
 
