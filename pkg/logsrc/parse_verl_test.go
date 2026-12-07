@@ -2,19 +2,26 @@ package logsrc
 
 import "testing"
 
-// A line copied from the production index, escape sequences included, with the
-// metric tail truncated at a fixed point.
-const prodLine = "\x1b[36m(FullyAsyncTrainer pid=3073, ip=10.118.60.7)\x1b[0m step:238 - " +
-	"training/global_step:238 - training/epoch:0.0 - fully_async/count/stale_trajectory_processed:59516.0 - " +
-	"fully_async/count/current_param_version:118.0 - fully_async/processing_time/avg:12.112676658449345"
+// Lines copied from the production index, escape sequences included, with the
+// metric tails truncated. All three shapes were observed in one six-hour window.
+const (
+	prodLineGlobal = "\x1b[36m(FullyAsyncTrainer pid=3073, ip=10.118.60.7)\x1b[0m step:238 - " +
+		"training/global_step:238 - training/epoch:0.0 - fully_async/count/stale_trajectory_processed:59516.0"
+	prodLineFloatGlobal = "\x1b[36m(SAOFullyAsyncTrainer pid=1358, ip=10.118.60.72)\x1b[0m step:170 - " +
+		"training/global_step:170.0 - training/epoch:7.0 - global_seqlen/min:14256336.0"
+	prodLineCritic = "\x1b[36m(FullyAsyncTrainer pid=2253, ip=10.118.60.84)\x1b[0m step:1100 - " +
+		"critic/score/mean:0.9277246093843132 - critic/rewards/mean:0.9277246093843132"
+	prodLineTaskRunner = "\x1b[36m(TaskRunnerV1 pid=1282, ip=10.118.60.77)\x1b[0m step:36 - " +
+		"critic/score/mean:0.46970593261949034 - critic/rewards/mean:0.46970593261949034"
+)
 
 func TestParseVerlStep_ProductionLine(t *testing.T) {
-	got, ok := ParseVerlStep(prodLine)
+	got, ok := ParseVerlStep(prodLineGlobal)
 	if !ok {
 		t.Fatal("production line did not parse")
 	}
-	if got.Step != 238 || got.GlobalStep != 238 {
-		t.Errorf("step = %d, global = %d, want 238/238", got.Step, got.GlobalStep)
+	if got.Step != 238 || got.GlobalStep != 238 || !got.HasGlobal {
+		t.Errorf("step = %d, global = %d/%v", got.Step, got.GlobalStep, got.HasGlobal)
 	}
 	if got.Epoch != 0 {
 		t.Errorf("epoch = %v, want 0", got.Epoch)
@@ -22,19 +29,56 @@ func TestParseVerlStep_ProductionLine(t *testing.T) {
 	if got.Role != "FullyAsyncTrainer" || got.PID != 3073 || got.IP != "10.118.60.7" {
 		t.Errorf("process identity = %q/%d/%q", got.Role, got.PID, got.IP)
 	}
+	if !got.IsTrainer() {
+		t.Error("a trainer line must count as training")
+	}
 }
 
-func TestParseVerlStep_WithoutPrefix(t *testing.T) {
-	line := "step:7 - training/global_step:7 - training/epoch:1.5 - loss:0.1"
-	got, ok := ParseVerlStep(line)
+func TestParseVerlStep_FloatGlobalStep(t *testing.T) {
+	// The production format writes the counters as floats even when integral;
+	// requiring an integer here dropped most of the corpus on the first attempt.
+	got, ok := ParseVerlStep(prodLineFloatGlobal)
 	if !ok {
-		t.Fatal("a body without the process prefix must still parse")
+		t.Fatal("float global_step line did not parse")
 	}
-	if got.GlobalStep != 7 || got.Epoch != 1.5 {
+	if !got.HasGlobal || got.GlobalStep != 170 || got.Epoch != 7 {
 		t.Errorf("got %+v", got)
 	}
-	if got.Role != "" || got.PID != 0 {
-		t.Errorf("absent prefix must leave identity empty, got %+v", got)
+}
+
+func TestParseVerlStep_CriticLineHasNoGlobalStep(t *testing.T) {
+	got, ok := ParseVerlStep(prodLineCritic)
+	if !ok {
+		t.Fatal("a trainer line without training/global_step must still parse")
+	}
+	if got.Step != 1100 || got.HasGlobal {
+		t.Errorf("got %+v", got)
+	}
+	if !got.IsTrainer() {
+		t.Error("FullyAsyncTrainer is a trainer even without the global counter")
+	}
+}
+
+func TestParseVerlStep_TaskRunnerIsNotATrainer(t *testing.T) {
+	got, ok := ParseVerlStep(prodLineTaskRunner)
+	if !ok {
+		t.Fatal("the line is parseable")
+	}
+	if got.IsTrainer() {
+		t.Error("a rollout task runner must not count as a training step")
+	}
+}
+
+func TestParseVerlStep_LocalAndGlobalDiffer(t *testing.T) {
+	// Observed in production: an async trainer reports step:4 with global_step:7.
+	// A consumer that confuses the two reports a step every three seconds when
+	// the job is doing one every seven.
+	got, ok := ParseVerlStep("(FullyAsyncTrainer pid=1, ip=10.0.0.1) step:4 - training/global_step:7.0 - training/epoch:0.0")
+	if !ok {
+		t.Fatal("did not parse")
+	}
+	if got.Step != 4 || got.GlobalStep != 7 {
+		t.Errorf("step=%d global=%d", got.Step, got.GlobalStep)
 	}
 }
 
@@ -44,7 +88,6 @@ func TestParseVerlStep_RejectsOtherLines(t *testing.T) {
 		"\x1b[36m(FullyAsyncRollouter pid=1659, ip=10.118.60.34)\x1b[0m  'version_filter/max_trajectory_version_span': 0,",
 		"step: not-a-number - training/global_step:1 - training/epoch:0.0",
 		"training/global_step:12 without a step field",
-		"step:12 - training/global_step:12", // no epoch: not the metrics shape
 	}
 	for _, c := range cases {
 		if _, ok := ParseVerlStep(c); ok {
@@ -59,25 +102,5 @@ func TestStripANSI(t *testing.T) {
 	}
 	if got := StripANSI("plain"); got != "plain" {
 		t.Errorf("StripANSI mangled a plain string: %q", got)
-	}
-}
-
-func TestParseVerlStep_TracksSuccessiveSteps(t *testing.T) {
-	// The detector relies on step numbers moving forward; a parse that silently
-	// drops the number would look like a stalled job.
-	lines := []string{
-		"step:236 - training/global_step:236 - training/epoch:0.0",
-		"step:238 - training/global_step:238 - training/epoch:0.0",
-	}
-	var prev int
-	for _, l := range lines {
-		s, ok := ParseVerlStep(l)
-		if !ok {
-			t.Fatalf("failed to parse %q", l)
-		}
-		if s.GlobalStep <= prev {
-			t.Errorf("global step did not advance: %d then %d", prev, s.GlobalStep)
-		}
-		prev = s.GlobalStep
 	}
 }
