@@ -1,0 +1,205 @@
+// Package logpipe turns a window of verl training logs from Elasticsearch into
+// Odin events.
+//
+// # Two event classes from one line
+//
+// A verl trainer line reports both that a step finished and what its metrics
+// were, and the two facts are consumed differently:
+//
+//   - step_duration_ms is derived, not read. It is the gap between this step's
+//     log timestamp and the previous step's timestamp for the same process, and
+//     it feeds pkg/detector's step-time detector.
+//   - every whitelisted metric is read from the line and keeps the line's
+//     timestamp. It feeds the metric detectors.
+//
+// Both are emitted from one pass over the same documents. The alternative --
+// parsing the log twice, once for step boundaries and once for metrics -- would
+// double the reads of a shared Elasticsearch index for no new information.
+//
+// A line that carries no step still contributes its metrics: verl prints
+// several metric sets and only some of them carry training/global_step.
+//
+// # Why the step Builder is keyed by SID
+//
+// A step duration is a property of one sequence. The provider names the
+// printing process as role/IP/pid, which is enough inside one job run, but a
+// job can span several Ray sessions (the sids this package is given), and a
+// restarted process can reuse a pid. Keying on the SID as well as the process
+// keeps those sequences apart; merging them would report one enormous step
+// covering a restart.
+//
+// # Bounds
+//
+// ESLogClient already bounds a search by window and page count. Run adds the
+// document bound it promises: at most MaxDocs documents per call (default 5000).
+// Because Elasticsearch returns the window in ascending time order, the
+// documents that do not fit are the later ones, and Run records that the cap was
+// reached instead of silently returning a short window.
+package logpipe
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/metrics"
+	"github.com/osen7/odin/pkg/source"
+	"github.com/osen7/odin/pkg/steplog"
+	"github.com/osen7/odin/pkg/stepmark"
+)
+
+const (
+	// SourceName is Event.Source for every event this package produces. It says
+	// which collector read the fact, not which framework wrote it: "verl-log"
+	// means the value came from parsing verl's own line in Elasticsearch, as
+	// opposed to a metric scraped from DCGM or a probe.
+	SourceName = "verl-log"
+
+	// DefaultMaxDocs bounds one Run. A six-hour window of one job at one step
+	// per second is ~21,600 lines, so the default covers roughly 80 minutes of
+	// a fast job; a caller watching a longer window must paginate or narrow it.
+	DefaultMaxDocs = 5000
+)
+
+// Pipe reads one job's log window and converts it to events.
+//
+// It holds no per-run state: Run allocates its own steplog.Builder, so the same
+// Pipe can serve concurrent callers, each with its own window.
+type Pipe struct {
+	es       *source.ESLogClient
+	provider steplog.Provider
+
+	// MaxDocs bounds how many log documents one Run processes. Zero means
+	// DefaultMaxDocs. A stricter MaxDocs on the ESLogClient is honoured; a
+	// looser one is ignored, because this field is the call's contract.
+	MaxDocs int
+}
+
+// New returns a Pipe that reads through es and recognises step markers with
+// provider.
+//
+// A nil provider is replaced by steplog.Verl, the production format. A nil
+// provider is far more likely a forgotten wire than a request to suppress every
+// step event, and silent loss of steps is exactly the failure this package
+// exists to make visible. Callers that truly want metrics only can pass a
+// provider whose Line always returns false.
+func New(es *source.ESLogClient, provider steplog.Provider) *Pipe {
+	if provider == nil {
+		provider = steplog.Verl{}
+	}
+	return &Pipe{es: es, provider: provider, MaxDocs: DefaultMaxDocs}
+}
+
+// Run reads job's logs for the given sids in [from, to] and returns the events
+// they carry.
+//
+// EntityID is the document's sid, so every event names the sequence it belongs
+// to. The window is passed to ES unchanged; the client enforces its own maximum
+// window and returns an error for an empty or inverted one.
+//
+// A search failure is returned as an error and no partial event slice: a caller
+// that received half a window could mistake a truncated query for a quiet job.
+// Malformed documents (no sid, no timestamp) are skipped and counted in the log,
+// not turned into events with an empty entity or a 1970 timestamp.
+//
+// A step duration is start-to-start, so the first marker in a window has no
+// predecessor and produces no event: inventing a start would fabricate a
+// duration. A caller walking one job in successive windows should overlap them
+// by at least one line if every step matters.
+func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time.Time) ([]*event.Event, error) {
+	if p == nil || p.es == nil {
+		return nil, fmt.Errorf("logpipe: nil Elasticsearch client")
+	}
+	if len(sids) == 0 {
+		return nil, fmt.Errorf("logpipe: job %q: no sids to select", job)
+	}
+
+	limit := p.MaxDocs
+	if limit <= 0 {
+		limit = DefaultMaxDocs
+	}
+
+	// Copy the client instead of mutating it: Run may be called concurrently,
+	// and the caller's configured cap must survive this call. The copy is
+	// shallow on purpose; HTTP and the credentials are read-only here.
+	client := *p.es
+	if client.MaxDocs <= 0 || client.MaxDocs > limit {
+		client.MaxDocs = limit
+	}
+	documentCap := client.MaxDocs
+
+	hits, err := client.Search(ctx, source.ESLogQuery{SIDs: sids, From: from, To: to})
+	if err != nil {
+		return nil, fmt.Errorf("logpipe: job %q: %w", job, err)
+	}
+	if len(hits) >= documentCap {
+		// Search keeps the prefix of the ascending window, so the missing
+		// documents are the later ones. "Reached" is not "truncated": a window
+		// with exactly documentCap documents also lands here, and there is no
+		// cheap way to tell without asking ES for one more page.
+		log.Printf("logpipe: job %s: document cap %d reached for %s..%s; later documents were dropped",
+			job, documentCap, from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+	}
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+
+	builder := steplog.NewBuilder()
+	events := make([]*event.Event, 0, len(hits)*4)
+	skipped := 0
+
+	for _, hit := range hits {
+		ms := hit.TS.UnixMilli()
+		if hit.SID == "" || ms <= 0 {
+			skipped++
+			continue
+		}
+		ts := uint64(ms)
+
+		// Step first: a line that reports both facts reads naturally in that
+		// order, and a consumer that stops at the step event still sees it.
+		if p.provider != nil {
+			if m, ok := p.provider.Line(hit.Message); ok {
+				step, done := builder.Add(float64(ms), steplog.Marker{
+					Step: m.Step,
+					// SID + process, not process alone: see the package comment.
+					Process: hit.SID + "/" + m.Process,
+				})
+				// Skipped > 0 means the gap covers more than one step (a dropped
+				// log line, or a step number the framework skipped), so it is not
+				// one step's duration. Non-positive durations are malformed
+				// samples; emitting them would only make the detector drop them.
+				if done && step.Skipped == 0 && step.Duration > 0 {
+					events = append(events, &event.Event{
+						TS:       ts,
+						Kind:     event.KindComputeUtil,
+						Source:   SourceName,
+						EntityID: hit.SID,
+						JobID:    job,
+						Metric:   stepmark.MetricStepDuration,
+						Value:    event.Value{Kind: event.ValueNumeric, Numeric: step.Duration},
+					})
+				}
+			}
+		}
+
+		for _, s := range metrics.Parse(hit.Message) {
+			events = append(events, &event.Event{
+				TS:       ts,
+				Kind:     event.KindComputeUtil,
+				Source:   SourceName,
+				EntityID: hit.SID,
+				JobID:    job,
+				Metric:   s.Name,
+				Value:    event.Value{Kind: event.ValueNumeric, Numeric: s.Value},
+			})
+		}
+	}
+
+	if skipped > 0 {
+		log.Printf("logpipe: job %s: skipped %d documents with no sid or no usable timestamp", job, skipped)
+	}
+	return events, nil
+}
