@@ -10,7 +10,7 @@ spec:
     singular: remediationrequest
     kind: RemediationRequest
     shortNames:
-      - arkr
+      - remreq
   versions:
     - name: v1alpha1
       served: true
