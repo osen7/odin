@@ -19,7 +19,7 @@
 
 ```
 L0 采集    进程外 + 内核态 + 已有日志（见 §2 矩阵）
-L1 发现    时间序列：抖动 vs 阶跃回归                      ← 未实现
+L1 发现    时间序列：抖动 vs 阶跃回归                      ← 未实现，且来源未定（见 §3）
 L2 归因    并行组路由 + peer 比较；CDF + W1 距离             ← 已实现
 L3 验证    候选集内主动测试/重放，把"可疑"变成"确认"          ← 未实现
 L4 事故    Scene{ID,Subject} → Key → 跨时间收敛成一个对象     ← 已实现
@@ -42,7 +42,7 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
 | `elasticsearch.go` | 训练日志（按 sid/pod + 时间窗查 ES） | 合规 | 低（有窗口和条数上限） | ES 只读账号 | 客户端已实现，尚未接线 |
 | `cupti_kernel*.go` | GPU kernel 级执行时间 | **不合规**（cgo 库必须被加载进训练进程） | 高（全开 5–30%） | CUDA/CUPTI | 未接线，按约束应降级或删除 |
 | eBPF（拟抄华佗） | 内核态：调度延迟、块 IO、TCP/IB 收发、缺页 | 合规 | <1% | CO-RE 内核 | 未接 |
-| NCCL uprobe（拟） | 集合通信起止与耗时，推出迭代与阶段语义 | 合规 | 低 | 符号未被 strip | 未接 |
+| `pkg/uprobe` + `pkg/nccl` | 集合通信：符号定位、entry/exit 配对、10s 窗口的 p50/p99/call_count/interval_p50 | 合规 | 低（每窗口 128 key × 2 直方图 ≈ 225KB） | 符号未被 strip | 机制层已实现（54 个测试）；加载器在 ebpf 分支，尚未接进 agent |
 | UFM（IB 交换机） | 交换机侧端口错误、链路事件、fabric 拓扑 | 合规 | 低 | UFM REST 权限 | 待接（§4） |
 | RoCE 交换机 | 同上，以太网侧 | — | — | 待定 | 待定 |
 
@@ -60,6 +60,12 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
   结论：ES 是拿**失败行**（OOM、NCCL timeout、Ray task error）的正确位置，但它给不了迭代时间序列。L1 只能靠 uprobe 的集合通信时序，不能指望日志。
 - **RoCE 交换机侧**：待定。
 - **跨层因果**：多源同时异常时谁引起谁，现在没有因果边，只有并列证据。
+- **迭代时间（L1）的来源本身未定**。三条路都试过或评估过：
+  1. 日志——实测拿不到（上面两次测量）；
+  2. 集合通信间隔——**不成立**：DDP 每个梯度 bucket 发一次 allreduce（约 25 次/step），Megatron 每层发 allgather + reduce-scatter，梯度累积再乘一次，所以"两次 allreduce 的间隔"是 bucket/层的周期，不是 step 时间；而且这些序列高度规律，单靠间隔的任何统计检验都无法区分"1 次/step"和"25 次/step"，只能把错 25 倍的数字包装成高置信；
+  3. per-step 标记——需要框架侧的某个稳定符号（optimizer step、步计数）或用户探针，前者待验证、后者违反零改动。
+
+  结论：`pkg/nccl` 只产出 `interval_p50`（"这个 rank 每 37ms 发一次集合通信"），这是真实陈述；**不产出 step 时间**，`TestAggregator_DoesNotClaimStepTime` 是防止以后有人偷偷加上的契约测试。L1 是当前最大的未解问题。
 
 ## 4. 待接：UFM（IB fabric）
 
