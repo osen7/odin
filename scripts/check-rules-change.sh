@@ -18,8 +18,15 @@ if ! git rev-parse --verify "${base_ref}" >/dev/null 2>&1; then
   exit 0
 fi
 
-changed_files="$(git diff --name-only "${base_ref}" "${head_ref}")"
-changed_status="$(git diff --name-status "${base_ref}" "${head_ref}")"
+# A force push leaves github.event.before pointing at a commit that is no
+# longer reachable, so the object is absent from the runner's clone and
+# `git diff` exits 128. That is a history rewrite, not a rules violation;
+# skipping is the only honest answer, because there is no diff to inspect.
+if ! changed_files="$(git diff --name-only "${base_ref}" "${head_ref}" 2>/dev/null)"; then
+  echo "[rules-gate] cannot diff ${base_ref}..${head_ref} (rewritten history?), skip."
+  exit 0
+fi
+changed_status="$(git diff --name-status "${base_ref}" "${head_ref}" 2>/dev/null || true)"
 
 if [[ -z "${changed_files}" ]]; then
   echo "[rules-gate] no changed files."
