@@ -249,3 +249,124 @@ func TestSearchKeepsRowsWithMalformedTimestamps(t *testing.T) {
 		t.Errorf("TS = %v, want zero", hits[0].TS)
 	}
 }
+
+// TestSearchWithoutPhraseFiltersKeepsTheLegacyBody pins the request body of a
+// query that sets no filter. The phrase fields must be invisible when unused:
+// every existing caller sends this exact body, and an extra "must" or
+// "should" clause would change which documents Elasticsearch returns.
+func TestSearchWithoutPhraseFiltersKeepsTheLegacyBody(t *testing.T) {
+	srv := &esServer{reply: func(int) string { return page() }}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
+	defer ts.Close()
+
+	if _, err := newTestClient(ts.URL, 10, 100).Search(context.Background(), window()); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	raw, _ := json.Marshal(srv.requests[0])
+	want := `{"_source":["@timestamp","sid","pod","hostname","stream","message"],"query":{"bool":{"filter":[{"range":{"@timestamp":{"format":"strict_date_optional_time","gte":"2026-12-08T10:00:00Z","lte":"2026-12-08T10:15:00Z"}}},{"terms":{"sid":["sid-1"]}}]}},"size":10,"sort":[{"@timestamp":{"order":"asc"}},{"_doc":{"order":"asc"}}],"track_total_hits":false}`
+	if string(raw) != want {
+		t.Errorf("unfiltered request body changed:\n got %s\nwant %s", raw, want)
+	}
+}
+
+// TestSearchAppliesPhraseFilters checks both halves of the filter: every
+// MustMatchPhrases entry is AND-ed, and ShouldMatchPhrases are OR-ed with an
+// explicit minimum_should_match, which Elasticsearch otherwise defaults to 0
+// in the presence of filter clauses.
+func TestSearchAppliesPhraseFilters(t *testing.T) {
+	srv := &esServer{reply: func(int) string { return page() }}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
+	defer ts.Close()
+
+	q := window()
+	q.MustMatchPhrases = []string{"training/global_step", "   "}
+	q.ShouldMatchPhrases = []string{"training/global_step", "global_seqlen"}
+
+	if _, err := newTestClient(ts.URL, 10, 100).Search(context.Background(), q); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	raw, _ := json.Marshal(srv.requests[0])
+	for _, want := range []string{
+		`"must":[{"match_phrase":{"message":"training/global_step"}}]`,
+		`"should":[{"match_phrase":{"message":"training/global_step"}},{"match_phrase":{"message":"global_seqlen"}}]`,
+		`"minimum_should_match":1`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("query body missing %s: %s", want, raw)
+		}
+	}
+}
+
+// TestSearchQueryMaxDocsNarrowsTheCap checks that the per-query bound drives
+// paging: three documents, two per page, means two requests. Without the query
+// cap the same search would page on toward the client ceiling.
+func TestSearchQueryMaxDocsNarrowsTheCap(t *testing.T) {
+	srv := &esServer{reply: func(int) string {
+		return page(
+			hit("2026-12-08T10:00:01Z", "sid-1", "p", "a", []any{"t1", 1}),
+			hit("2026-12-08T10:00:02Z", "sid-1", "p", "b", []any{"t2", 2}),
+		)
+	}}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
+	defer ts.Close()
+
+	q := window()
+	q.MaxDocs = 3
+	hits, err := newTestClient(ts.URL, 2, 100).Search(context.Background(), q)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("hits = %d, want 3", len(hits))
+	}
+	if len(srv.requests) != 2 {
+		t.Errorf("requests = %d, want 2: the query cap must stop paging", len(srv.requests))
+	}
+}
+
+// TestSearchQueryCannotRaiseTheClientCap keeps the client cap a ceiling: a
+// query asking for more than the client allows gets the client bound.
+func TestSearchQueryCannotRaiseTheClientCap(t *testing.T) {
+	srv := &esServer{reply: func(int) string {
+		return page(
+			hit("2026-12-08T10:00:01Z", "sid-1", "p", "a", []any{"t1", 1}),
+			hit("2026-12-08T10:00:02Z", "sid-1", "p", "b", []any{"t2", 2}),
+		)
+	}}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
+	defer ts.Close()
+
+	q := window()
+	q.MaxDocs = 500
+	hits, err := newTestClient(ts.URL, 2, 2).Search(context.Background(), q)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("hits = %d, want 2 (the client cap)", len(hits))
+	}
+	if len(srv.requests) != 1 {
+		t.Errorf("requests = %d, want 1", len(srv.requests))
+	}
+}
+
+// TestSearchReadsPagesLargerThanTheOldEightMiBCap guards the read bound. A
+// filtered search returns metric lines, not rollout output: a production line
+// is 17-45 KiB, so a full page is over 8 MiB, and the old cap cut the JSON
+// mid-object with nothing but "unexpected end of JSON input" as a symptom.
+func TestSearchReadsPagesLargerThanTheOldEightMiBCap(t *testing.T) {
+	big := strings.Repeat("x", 9<<20)
+	srv := &esServer{reply: func(int) string {
+		return page(hit("2026-12-08T10:00:01Z", "sid-1", "p", big, []any{"t1", 1}))
+	}}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
+	defer ts.Close()
+
+	hits, err := newTestClient(ts.URL, 10, 100).Search(context.Background(), window())
+	if err != nil {
+		t.Fatalf("Search of a 9 MiB page: %v", err)
+	}
+	if len(hits) != 1 || len(hits[0].Message) != 9<<20 {
+		t.Fatalf("payload was truncated: %d hits, message %d bytes", len(hits), len(hits[0].Message))
+	}
+}
