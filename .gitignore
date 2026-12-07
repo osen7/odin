@@ -44,3 +44,6 @@ __pycache__/
 .Python
 venv/
 env/
+
+# 第三方论文 PDF：仅本地参考，不入库（版权）
+docs/papers/*.pdf

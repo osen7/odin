@@ -29,3 +29,4 @@
 - [贡献指南](../CONTRIBUTING.md)
 - [安全策略](../SECURITY.md)
 - [发布指南](../RELEASE.md)
+- [论文索引](papers/README.md) - 设计取舍的来源（ARGUS / FALCON / ByteRobust…）
