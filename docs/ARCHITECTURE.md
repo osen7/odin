@@ -65,9 +65,11 @@ eBPF 这部分依赖 `github.com/cilium/ebpf`（Apache-2.0），生成的 `sched
 - **迭代时间（L1）的来源本身未定**。三条路都试过或评估过：
   1. 日志——实测拿不到（上面两次测量）；
   2. 集合通信间隔——**不成立**：DDP 每个梯度 bucket 发一次 allreduce（约 25 次/step），Megatron 每层发 allgather + reduce-scatter，梯度累积再乘一次，所以"两次 allreduce 的间隔"是 bucket/层的周期，不是 step 时间；而且这些序列高度规律，单靠间隔的任何统计检验都无法区分"1 次/step"和"25 次/step"，只能把错 25 倍的数字包装成高置信；
-  3. per-step 标记——需要框架侧的某个稳定符号（optimizer step、步计数）或用户探针，前者待验证、后者违反零改动。
+  3. per-step 标记——**找到一个可用的**。在 libtorch 2.5.1+cpu 的 `.dynsym` 里，`c10d::Reducer` 的 `prepare_for_backward` / `finalize_backward` / `prepare_for_forward` 都是 `FUNC/GLOBAL`，`pkg/uprobe.ReadSymbols` 能解析出文件偏移（0x6102230 / 0x61028d0 / 0x60f27c0）。`prepare_for_backward` 在 DDP 里每次前向开始调用一次，是天然的 per-step 锚点。
 
-  结论：`pkg/nccl` 只产出 `interval_p50`（"这个 rank 每 37ms 发一次集合通信"），这是真实陈述；**不产出 step 时间**，`TestAggregator_DoesNotClaimStepTime` 是防止以后有人偷偷加上的契约测试。L1 是当前最大的未解问题。
+     限制必须写清：只对 DDP 成立（FSDP / Megatron 是另一套 reducer，要单独验证）；开了梯度累积时它是 per-micro-batch，不是 per-optimizer-step；符号是否导出取决于构建，**必须在集群实际镜像的 libtorch 上重验**——不同 torch 版本和 CUDA 构建的可见性可能不同。验证方法是 `nm -D libtorch_cpu.so | grep -E 'prepare_for_backward|finalize_backward'`，本仓库的 `pkg/uprobe.ReadSymbols` 也能直接给出可用的 offset。
+
+  结论：`pkg/nccl` 只产出 `interval_p50`（"这个 rank 每 37ms 发一次集合通信"），这是真实陈述；**不产出 step 时间**，`TestAggregator_DoesNotClaimStepTime` 是防止以后有人偷偷加上的契约测试。L1 现在的准确状态是：**DDP 上有路，其他并行方式上还没路**——不再是"完全不知道怎么做"，但也还不是"能做了"。
 
 ## 4. 待接：UFM（IB fabric）
 
