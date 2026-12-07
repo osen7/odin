@@ -41,10 +41,12 @@ L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.m
 | `training_log.go` | 容器 stdout 里的 rank/step/loss | 合规 | 中 | 作业有 stdout | **实测零产出**，见 §3 |
 | `elasticsearch.go` | 训练日志（按 sid/pod + 时间窗查 ES） | 合规 | 低（有窗口和条数上限） | ES 只读账号 | 客户端已实现，尚未接线 |
 | `cupti_kernel*.go` | GPU kernel 级执行时间 | **不合规**（cgo 库必须被加载进训练进程） | 高（全开 5–30%） | CUDA/CUPTI | 未接线，按约束应降级或删除 |
-| eBPF（拟抄华佗） | 内核态：调度延迟、块 IO、TCP/IB 收发、缺页 | 合规 | <1% | CO-RE 内核 | 未接 |
+| `pkg/source/ebpf*.go`（`-tags ebpf`） | 内核态调度延迟（`sched_wakeup`→`sched_switch`），按 pid 聚合出 p50/p99/max | 合规 | 内核侧 1/16 采样，用户态固定直方图 | `CAP_BPF`+`CAP_PERFMON`、tracefs | sched 探针已实现并在真机验证（单窗口 390–575 个样本）；默认构建是 stub；块 IO 只有聚合层，无 C 探针；未接进 agent |
 | `pkg/uprobe` + `pkg/nccl` | 集合通信：符号定位、entry/exit 配对、10s 窗口的 p50/p99/call_count/interval_p50 | 合规 | 低（每窗口 128 key × 2 直方图 ≈ 225KB） | 符号未被 strip | 机制层已实现（54 个测试）；加载器在 ebpf 分支，尚未接进 agent |
 | UFM（IB 交换机） | 交换机侧端口错误、链路事件、fabric 拓扑 | 合规 | 低 | UFM REST 权限 | 待接（§4） |
 | RoCE 交换机 | 同上，以太网侧 | — | — | 待定 | 待定 |
+
+eBPF 这部分依赖 `github.com/cilium/ebpf`（Apache-2.0），生成的 `sched_bpfel.o` 与 bindings 一并入库，所以 `go build` 不需要 clang；只有 `go generate` 重新生成时才需要。默认构建（不带 `-tags ebpf`）编译进 stub，`Scrape` 返回空且不报错，`Status()` 给出明确原因——这是为了不让一个可选的采集器把整个 agent 拖崩。
 
 **为什么集合通信必须走 uprobe 而不是 `LD_PRELOAD`**：FALCON 用 preload 挂 NCCL，ARGUS 在框架里打点，两者都违反「零改动」。uprobe 附着在 `ncclAllReduce` 这类导出符号上，不重启、不改代码、不要环境变量；PyTorch/TF/JAX 只要走 NCCL 都能看见。这是零侵入条件下拿到「迭代时间 + 阶段语义」的唯一路径。
 
