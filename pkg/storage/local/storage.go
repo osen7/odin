@@ -18,19 +18,20 @@ import (
 
 // LocalStorage implements storage.Storage using local PVC filesystem.
 // Layout:
-//   /var/lib/odin-hub/
-//     events/2026-09-21.jsonl      - append-only daily files
-//     jobs/bt-chgao3-xxx.json      - one file per job
-//     timelines/2026-09-21/        - daily subdirs
-//       bt-chgao3-xxx.parquet
-//     incidents/20260921-114523-bt-yuzhu21.json
-//     index.db                     - SQLite index
+//
+//	/var/lib/odin-hub/
+//	  events/2026-09-21.jsonl      - append-only daily files
+//	  jobs/bt-chgao3-xxx.json      - one file per job
+//	  timelines/2026-09-21/        - daily subdirs
+//	    bt-chgao3-xxx.parquet
+//	  incidents/20260921-114523-bt-yuzhu21.json
+//	  index.db                     - SQLite index
 type LocalStorage struct {
 	rootDir string
 	db      *sql.DB
 
 	// Event writer state
-	eventMu         sync.Mutex
+	eventMu          sync.Mutex
 	currentEventFile *os.File
 	currentEventDate string
 

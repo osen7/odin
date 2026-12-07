@@ -5,22 +5,22 @@
 // All data lives under a single root directory (typically /var/lib/odin-hub
 // mounted from a PVC):
 //
-//   events/
-//     2026-09-21.jsonl    - K8s Events, DCGM errors, log excerpts (append-only)
-//     2026-09-20.jsonl    - One file per day, auto-rotated after 14 days
+//	events/
+//	  2026-09-21.jsonl    - K8s Events, DCGM errors, log excerpts (append-only)
+//	  2026-09-20.jsonl    - One file per day, auto-rotated after 14 days
 //
-//   jobs/
-//     bt-chgao3-xxx.json  - Job summaries, one file per sid (permanent)
-//     bt-yuzhu21-yyy.json
+//	jobs/
+//	  bt-chgao3-xxx.json  - Job summaries, one file per sid (permanent)
+//	  bt-yuzhu21-yyy.json
 //
-//   timelines/
-//     2026-09-21/
-//       bt-chgao3-xxx.parquet  - DCGM metrics over time (14 day retention)
+//	timelines/
+//	  2026-09-21/
+//	    bt-chgao3-xxx.parquet  - DCGM metrics over time (14 day retention)
 //
-//   incidents/
-//     20260921-114523-bt-yuzhu21.json  - Diagnostic reports (permanent)
+//	incidents/
+//	  20260921-114523-bt-yuzhu21.json  - Diagnostic reports (permanent)
 //
-//   index.db              - SQLite index for fast queries (can be rebuilt)
+//	index.db              - SQLite index for fast queries (can be rebuilt)
 //
 // # Design Rationale
 //

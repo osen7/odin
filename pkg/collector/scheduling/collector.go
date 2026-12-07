@@ -159,11 +159,11 @@ func (c *Collector) processPod(ctx context.Context, pod *corev1.Pod) {
 				SID:       sid,
 				Type:      "pod_pending",
 				Details: map[string]interface{}{
-					"pod_name":         pod.Name,
-					"namespace":        pod.Namespace,
-					"pending_minutes":  pendingMinutes,
-					"node_name":        pod.Spec.NodeName,
-					"scheduled":        pod.Spec.NodeName != "",
+					"pod_name":        pod.Name,
+					"namespace":       pod.Namespace,
+					"pending_minutes": pendingMinutes,
+					"node_name":       pod.Spec.NodeName,
+					"scheduled":       pod.Spec.NodeName != "",
 				},
 			}
 			c.storage.AppendEvent(ctx, ev)

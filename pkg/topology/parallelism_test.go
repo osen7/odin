@@ -133,9 +133,9 @@ func TestExtractParallelismFromPod(t *testing.T) {
 		{
 			name: "Megatron-LM convention",
 			labels: map[string]string{
-				"DATA_PARALLEL_SIZE":            "8",
-				"TENSOR_MODEL_PARALLEL_SIZE":    "4",
-				"PIPELINE_MODEL_PARALLEL_SIZE":  "2",
+				"DATA_PARALLEL_SIZE":           "8",
+				"TENSOR_MODEL_PARALLEL_SIZE":   "4",
+				"PIPELINE_MODEL_PARALLEL_SIZE": "2",
 			},
 			want: ParallelismTopology{DP: 8, TP: 4, PP: 2},
 		},

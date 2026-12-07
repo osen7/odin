@@ -23,10 +23,10 @@ const (
 type Role string
 
 const (
-	RoleMaster  Role = "master"  // PyTorchJob Master
-	RoleWorker  Role = "worker"  // PyTorchJob Worker, RayCluster worker
-	RoleHead    Role = "head"    // RayCluster head
-	RoleSubmit  Role = "submit"  // RayJob submitter
+	RoleMaster  Role = "master" // PyTorchJob Master
+	RoleWorker  Role = "worker" // PyTorchJob Worker, RayCluster worker
+	RoleHead    Role = "head"   // RayCluster head
+	RoleSubmit  Role = "submit" // RayJob submitter
 	RoleUnknown Role = "unknown"
 )
 

@@ -34,32 +34,32 @@ type Storage interface {
 
 // EventQueryOpts filters event queries.
 type EventQueryOpts struct {
-	SIDs      []string      // Filter by job
-	Usernames []string      // Filter by user
-	Layers    []types.Layer // Filter by layer
+	SIDs       []string      // Filter by job
+	Usernames  []string      // Filter by user
+	Layers     []types.Layer // Filter by layer
 	Severities []types.Severity
-	StartTime time.Time
-	EndTime   time.Time
-	Limit     int // Max results (0 = no limit)
+	StartTime  time.Time
+	EndTime    time.Time
+	Limit      int // Max results (0 = no limit)
 }
 
 // JobListOpts filters job listing.
 type JobListOpts struct {
-	Usernames  []string              // Filter by user
-	Frameworks []types.Framework     // Filter by framework
+	Usernames  []string                 // Filter by user
+	Frameworks []types.Framework        // Filter by framework
 	Phases     []types.ApplicationPhase // Filter by current phase
-	StartTime  time.Time             // Submitted after
-	EndTime    time.Time             // Submitted before
+	StartTime  time.Time                // Submitted after
+	EndTime    time.Time                // Submitted before
 	Limit      int
 }
 
 // IncidentQueryOpts filters incident queries.
 type IncidentQueryOpts struct {
-	SIDs      []string
-	Layers    []types.Layer
+	SIDs       []string
+	Layers     []types.Layer
 	Severities []types.Severity
-	Owners    []string // "sre", "platform", "user"
-	StartTime time.Time
-	EndTime   time.Time
-	Limit     int
+	Owners     []string // "sre", "platform", "user"
+	StartTime  time.Time
+	EndTime    time.Time
+	Limit      int
 }

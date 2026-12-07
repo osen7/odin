@@ -363,4 +363,3 @@ func text(t *testing.T, events []*event.Event, entity, metric string) string {
 	}
 	return ev.Value.Text
 }
-

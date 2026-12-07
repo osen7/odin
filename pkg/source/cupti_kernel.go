@@ -10,41 +10,41 @@ import (
 // CUPTIKernelSource reads GPU kernel execution traces via CUPTI Activity API.
 //
 // Design rationale (Linus-style):
-// - This is the GPU-layer counterpart to training logs. Logs say "step 94 took
-//   5s", but not which kernel ate the time. CUPTI Activity API reports every
-//   kernel launch: name, duration, stream, device. That's the signal a detector
-//   needs to say "allreduce is slow" vs "matmul is slow".
+//   - This is the GPU-layer counterpart to training logs. Logs say "step 94 took
+//     5s", but not which kernel ate the time. CUPTI Activity API reports every
+//     kernel launch: name, duration, stream, device. That's the signal a detector
+//     needs to say "allreduce is slow" vs "matmul is slow".
 //
 // Why CUPTI Activity, not Profiler API:
-// - Activity API is always-on tracing with low overhead (<5%). Profiler API is
-//   high-overhead sampling meant for short runs, not 72-hour training jobs.
-// - Activity records are delivered asynchronously via callbacks, so the training
-//   process never blocks on profiling I/O. Profiler API stalls the workload.
+//   - Activity API is always-on tracing with low overhead (<5%). Profiler API is
+//     high-overhead sampling meant for short runs, not 72-hour training jobs.
+//   - Activity records are delivered asynchronously via callbacks, so the training
+//     process never blocks on profiling I/O. Profiler API stalls the workload.
 //
 // Why this exists when dcgm-exporter already runs:
-// - DCGM reports GPU utilization (%), not per-kernel traces. "GPU at 98%" tells
-//   you nothing when the question is "which kernel is the straggler". DCGM is
-//   coarse-grained monitoring; CUPTI is fine-grained diagnosis.
+//   - DCGM reports GPU utilization (%), not per-kernel traces. "GPU at 98%" tells
+//     you nothing when the question is "which kernel is the straggler". DCGM is
+//     coarse-grained monitoring; CUPTI is fine-grained diagnosis.
 //
 // Three engineering optimizations (from ARGUS Appendix A):
-// 1. Selective injection: only trace training processes (filter by cgroup/cmdline),
-//    not every CUDA app on the node. A node runs 50 containers; only 8 are training.
-// 2. Pre-allocated buffers: CUPTI calls back on every kernel. Dynamic allocation
-//    in the hot path fragments memory and OOMs under load. Pre-allocate a ring
-//    buffer and reuse it.
-// 3. Backpressure control: when the buffer is full, drop new records rather than
-//    block or allocate. A stalled profiler that stops the workload is worse than
-//    missing 10% of traces. The detector gets a sampled view; that's enough.
+//  1. Selective injection: only trace training processes (filter by cgroup/cmdline),
+//     not every CUDA app on the node. A node runs 50 containers; only 8 are training.
+//  2. Pre-allocated buffers: CUPTI calls back on every kernel. Dynamic allocation
+//     in the hot path fragments memory and OOMs under load. Pre-allocate a ring
+//     buffer and reuse it.
+//  3. Backpressure control: when the buffer is full, drop new records rather than
+//     block or allocate. A stalled profiler that stops the workload is worse than
+//     missing 10% of traces. The detector gets a sampled view; that's enough.
 //
 // Boundaries:
-// - Read-only by construction. CUPTI Activity API subscribes to kernel events;
-//   it does not inject code, set breakpoints, or alter GPU state. The training
-//   job runs as if this were not here, which is the whole point.
-// - Node-local: CUPTI traces only this node's GPUs. It belongs in the agent,
-//   not the hub, same reason /sys and /proc do.
-// - No storage: events flow to the hub and die. CUPTI generates 10K events/sec
-//   on a busy GPU; storing them is a time-series database's job, not ours. Odin
-//   reports "now", not "last week".
+//   - Read-only by construction. CUPTI Activity API subscribes to kernel events;
+//     it does not inject code, set breakpoints, or alter GPU state. The training
+//     job runs as if this were not here, which is the whole point.
+//   - Node-local: CUPTI traces only this node's GPUs. It belongs in the agent,
+//     not the hub, same reason /sys and /proc do.
+//   - No storage: events flow to the hub and die. CUPTI generates 10K events/sec
+//     on a busy GPU; storing them is a time-series database's job, not ours. Odin
+//     reports "now", not "last week".
 type CUPTIKernelSource struct {
 	nodeName string
 	backend  CUPTIBackend
@@ -88,8 +88,8 @@ type KernelTrace struct {
 
 	// Timing: all in nanoseconds since driver initialization. The absolute value
 	// is meaningless (it's not wall time); only deltas between start/end matter.
-	Start    uint64
-	End      uint64
+	Start uint64
+	End   uint64
 
 	// Correlation: ties kernel to the host-side launch. If a training process
 	// hangs and we want to know which rank launched the stuck kernel, this is
@@ -231,4 +231,3 @@ func (f *FakeCUPTIBackend) Collect() ([]KernelTrace, error) {
 func (f *FakeCUPTIBackend) Close() error {
 	return nil
 }
-
