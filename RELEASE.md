@@ -7,17 +7,18 @@
 
 ## Pre-release Checklist
 
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. `helm lint charts/ark-infra`
-5. `helm template ark charts/ark-infra --namespace ark-system`
+1. `gofmt -l cmd pkg api`（应无输出）
+2. `go vet ./...`
+3. `go test ./...`
+4. `bash scripts/check-doc-links.sh && bash scripts/check-doc-index.sh`
+4. `helm lint charts/odin-infra`
+5. `helm template odin charts/odin-infra --namespace odin-system`
 
 ## Release Artifacts
 
-- `ark` binary
-- `ark-hub` binary
-- Helm chart package: `charts/ark-infra`
+- `odin` binary
+- `odin-hub` binary
+- Helm chart package: `charts/odin-infra`
 - Rules bundle: `rules/*.yaml`
 
 ## Tagging

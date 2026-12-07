@@ -4,7 +4,7 @@ package detector
 import (
 	"math"
 
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/source"
 )
 
 // KernelCDF reconstructs the cumulative distribution function from compressed clusters.

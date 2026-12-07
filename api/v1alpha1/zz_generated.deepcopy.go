@@ -11,7 +11,7 @@ import (
 )
 
 // DeepCopyInto copies the receiver into out.
-func (in *ArkIncident) DeepCopyInto(out *ArkIncident) {
+func (in *Incident) DeepCopyInto(out *Incident) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
@@ -19,18 +19,18 @@ func (in *ArkIncident) DeepCopyInto(out *ArkIncident) {
 	in.Status.DeepCopyInto(&out.Status)
 }
 
-// DeepCopy creates a new ArkIncident.
-func (in *ArkIncident) DeepCopy() *ArkIncident {
+// DeepCopy creates a new Incident.
+func (in *Incident) DeepCopy() *Incident {
 	if in == nil {
 		return nil
 	}
-	out := new(ArkIncident)
+	out := new(Incident)
 	in.DeepCopyInto(out)
 	return out
 }
 
 // DeepCopyObject returns a generically typed copy of an object.
-func (in *ArkIncident) DeepCopyObject() runtime.Object {
+func (in *Incident) DeepCopyObject() runtime.Object {
 	if c := in.DeepCopy(); c != nil {
 		return c
 	}
@@ -38,12 +38,12 @@ func (in *ArkIncident) DeepCopyObject() runtime.Object {
 }
 
 // DeepCopyInto copies the receiver into out.
-func (in *ArkIncidentList) DeepCopyInto(out *ArkIncidentList) {
+func (in *IncidentList) DeepCopyInto(out *IncidentList) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ListMeta.DeepCopyInto(&out.ListMeta)
 	if in.Items != nil {
-		l := make([]ArkIncident, len(in.Items))
+		l := make([]Incident, len(in.Items))
 		for i := range in.Items {
 			in.Items[i].DeepCopyInto(&l[i])
 		}
@@ -51,18 +51,18 @@ func (in *ArkIncidentList) DeepCopyInto(out *ArkIncidentList) {
 	}
 }
 
-// DeepCopy creates a new ArkIncidentList.
-func (in *ArkIncidentList) DeepCopy() *ArkIncidentList {
+// DeepCopy creates a new IncidentList.
+func (in *IncidentList) DeepCopy() *IncidentList {
 	if in == nil {
 		return nil
 	}
-	out := new(ArkIncidentList)
+	out := new(IncidentList)
 	in.DeepCopyInto(out)
 	return out
 }
 
 // DeepCopyObject returns a generically typed copy of an object.
-func (in *ArkIncidentList) DeepCopyObject() runtime.Object {
+func (in *IncidentList) DeepCopyObject() runtime.Object {
 	if c := in.DeepCopy(); c != nil {
 		return c
 	}
@@ -70,7 +70,7 @@ func (in *ArkIncidentList) DeepCopyObject() runtime.Object {
 }
 
 // DeepCopyInto copies the receiver into out.
-func (in *ArkIncidentSpec) DeepCopyInto(out *ArkIncidentSpec) {
+func (in *IncidentSpec) DeepCopyInto(out *IncidentSpec) {
 	*out = *in
 	if in.Detail != nil {
 		l := make([]string, len(in.Detail))
@@ -104,30 +104,30 @@ func (in *ArkIncidentSpec) DeepCopyInto(out *ArkIncidentSpec) {
 	}
 }
 
-// DeepCopy creates a new ArkIncidentSpec.
-func (in *ArkIncidentSpec) DeepCopy() *ArkIncidentSpec {
+// DeepCopy creates a new IncidentSpec.
+func (in *IncidentSpec) DeepCopy() *IncidentSpec {
 	if in == nil {
 		return nil
 	}
-	out := new(ArkIncidentSpec)
+	out := new(IncidentSpec)
 	in.DeepCopyInto(out)
 	return out
 }
 
 // DeepCopyInto copies the receiver into out.
-func (in *ArkIncidentStatus) DeepCopyInto(out *ArkIncidentStatus) {
+func (in *IncidentStatus) DeepCopyInto(out *IncidentStatus) {
 	*out = *in
 	if in.ResolvedAt != nil {
 		out.ResolvedAt = in.ResolvedAt.DeepCopy()
 	}
 }
 
-// DeepCopy creates a new ArkIncidentStatus.
-func (in *ArkIncidentStatus) DeepCopy() *ArkIncidentStatus {
+// DeepCopy creates a new IncidentStatus.
+func (in *IncidentStatus) DeepCopy() *IncidentStatus {
 	if in == nil {
 		return nil
 	}
-	out := new(ArkIncidentStatus)
+	out := new(IncidentStatus)
 	in.DeepCopyInto(out)
 	return out
 }

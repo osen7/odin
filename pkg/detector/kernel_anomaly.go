@@ -5,7 +5,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/source"
 )
 
 // RankDistribution holds the compressed clusters for a single rank.

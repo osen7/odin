@@ -1,4 +1,4 @@
-# ark-agent 镜像。
+# odin-agent 镜像。
 #
 # 运行阶段用 scratch 而不是 distroless 或 debian:slim:agent 读的全部是
 # 内核生成的文件,一个 shell、一个包管理器、一套 CA 证书对它都没有用处,
@@ -19,11 +19,11 @@ COPY cmd cmd
 # -s -w 去掉符号表和 DWARF:节点上没有调试器,保留它们只是把镜像做大。
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath -ldflags="-s -w" \
-    -o /ark-agent ./cmd/ark-agent
+    -o /odin-agent ./cmd/odin-agent
 
 FROM scratch
 
-COPY --from=builder /ark-agent /ark-agent
+COPY --from=builder /odin-agent /odin-agent
 
 # 65534 与 DaemonSet 的 runAsUser 一致。镜像里没有 /etc/passwd,所以
 # 这里只能是数字 uid——这也正是 runAsNonRoot 需要的形式。
@@ -31,4 +31,4 @@ USER 65534:65534
 
 EXPOSE 9101
 
-ENTRYPOINT ["/ark-agent"]
+ENTRYPOINT ["/odin-agent"]

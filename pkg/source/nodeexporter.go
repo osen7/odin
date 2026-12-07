@@ -5,7 +5,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -18,7 +18,7 @@ import (
 // (detectors before baselines) is already in this repo once.
 //
 // There is no Prometheus in the target cluster: node-exporter runs on all 121
-// nodes but nothing scrapes or stores it. Ark is the consumer.
+// nodes but nothing scrapes or stores it. Odin is the consumer.
 type NodeExporterSource struct {
 	client   client.Client
 	fetcher  Fetcher
@@ -163,7 +163,7 @@ func (s *NodeExporterSource) parseNode(node NodeRef, r io.Reader) []*event.Event
 
 // emit turns collected facts into events. Raw values are kept alongside derived
 // ratios: the ratio is what a detector compares, the raw bytes are what a human
-// reads in `ark job why`, and recomputing one from the other later is not
+// reads in `odin job why`, and recomputing one from the other later is not
 // possible once the raw value is dropped.
 func (s *NodeExporterSource) emit(node NodeRef, h *hostFacts, now time.Time) []*event.Event {
 	g := gauge{ts: uint64(now.UnixMilli()), source: "node-exporter", node: node.Name}

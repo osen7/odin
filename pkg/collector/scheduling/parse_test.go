@@ -3,7 +3,7 @@ package scheduling
 import (
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/types"
 )
 
 // Real messages captured from your cluster.

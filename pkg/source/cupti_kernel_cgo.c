@@ -5,7 +5,7 @@
  * CUPTI Kernel Tracing Implementation
  *
  * This file implements the C/Go bridge for CUPTI Activity API.
- * It provides low-overhead, always-on GPU kernel tracing for Ark.
+ * It provides low-overhead, always-on GPU kernel tracing for Odin.
  *
  * Design principles (from ARGUS Appendix A):
  * 1. Selective injection: only trace training processes

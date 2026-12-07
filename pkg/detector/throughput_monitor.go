@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // ThroughputMonitor detects RDMA ports whose throughput is significantly lower
@@ -15,7 +15,7 @@ import (
 //
 // Inspired by BCCL's real-time bandwidth monitoring: while BCCL instruments
 // NCCL to report per-communicator bandwidth with full semantic context (DP/TP/PP
-// groups), Ark observes from the outside via sysfs counters. We cannot say which
+// groups), Odin observes from the outside via sysfs counters. We cannot say which
 // NCCL collective is slow, but we can say "port mlx5_0/1 on node X is pushing
 // 50 GB/s when 130 peers are at 200 GB/s" — that node is the problem.
 //

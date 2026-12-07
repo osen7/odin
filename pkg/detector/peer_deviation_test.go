@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // jobTopo builds an index where every named node holds one pod of one
@@ -72,7 +72,7 @@ func TestPeerDeviation_OneNodeHigh(t *testing.T) {
 	if len(s.Nodes) != 1 || s.Nodes[0] != "node-d" {
 		t.Errorf("Nodes = %v, want [node-d]", s.Nodes)
 	}
-	// Attribution has to reach the pod and the rank, or `ark job why` can only
+	// Attribution has to reach the pod and the rank, or `odin job why` can only
 	// say a node is slow without saying which rank stalls.
 	if len(s.Pods) != 1 || s.Pods[0].Name != "llama-worker-3" {
 		t.Errorf("Pods = %v, want [train/llama-worker-3]", s.Pods)

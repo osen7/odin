@@ -14,4 +14,4 @@
 2. 启动 agent 并指定该 probe。
 3. 通过 hub API 验证规则命中与诊断输出。
 
-示例事件字段遵循 `ark_core::event::Event` 契约，可直接用于回归测试。
+示例事件字段遵循 `odin_core::event::Event` 契约，可直接用于回归测试。

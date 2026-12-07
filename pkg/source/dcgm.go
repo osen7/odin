@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -321,7 +321,7 @@ func (s *DCGMSource) parseMetrics(r io.Reader, nodeID string, ts time.Time) []*e
 }
 
 // dcgmGauge describes one DCGM metric that is a measurement rather than a
-// fault: what Ark calls it, which Kind routes it, and how to get it into the
+// fault: what Odin calls it, which Kind routes it, and how to get it into the
 // unit its name claims.
 type dcgmGauge struct {
 	kind   event.Kind
@@ -334,8 +334,8 @@ type dcgmGauge struct {
 // dcgmGauges are the measurements worth collecting.
 //
 // All verified present on this cluster 2026-11-01 by scraping an exporter
-// directly: 40 metrics are exported and Ark parsed 5. These are the ones that
-// answer a question Ark is supposed to answer, and no more — DEC_UTIL,
+// directly: 40 metrics are exported and Odin parsed 5. These are the ones that
+// answer a question Odin is supposed to answer, and no more — DEC_UTIL,
 // ENC_UTIL and VGPU_LICENSE_STATUS are exported too and mean nothing to a
 // training job.
 //
@@ -347,7 +347,7 @@ var dcgmGauges = map[string]dcgmGauge{
 	// Utilisation. GR_ENGINE_ACTIVE is the one to trust: measured 0.000 idle
 	// against 0.995 under load on an H200 here. GPU_UTIL is coarser — it counts
 	// any kernel resident, so it reads 100 for a GPU spinning in a stuck
-	// all-reduce, which is exactly the case Ark needs to catch.
+	// all-reduce, which is exactly the case Odin needs to catch.
 	"DCGM_FI_PROF_GR_ENGINE_ACTIVE": {event.KindComputeUtil, "gr_engine_active", 1},
 	"DCGM_FI_PROF_SM_ACTIVE":        {event.KindComputeUtil, "sm_active", 1},
 	"DCGM_FI_PROF_SM_OCCUPANCY":     {event.KindComputeUtil, "sm_occupancy", 1},

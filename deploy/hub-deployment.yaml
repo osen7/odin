@@ -1,28 +1,28 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ark-hub
-  namespace: ark-system
+  name: odin-hub
+  namespace: odin-system
   labels:
-    app: ark-hub
+    app: odin-hub
     component: control-plane
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: ark-hub
+      app: odin-hub
   template:
     metadata:
       labels:
-        app: ark-hub
+        app: odin-hub
         component: control-plane
     spec:
-      serviceAccountName: ark-hub-sa
+      serviceAccountName: odin-hub-sa
       containers:
-      - name: ark-hub
-        image: ark-hub:latest  # 替换为实际的镜像地址，如 registry.example.com/ark-hub:v1.0.0
+      - name: odin-hub
+        image: odin-hub:latest  # 替换为实际的镜像地址，如 registry.example.com/odin-hub:v1.0.0
         imagePullPolicy: IfNotPresent
-        # 参数以 `ark-hub -h` 为准。之前这里写的 --ws-listen / --enable-operator
+        # 参数以 `odin-hub -h` 为准。之前这里写的 --ws-listen / --enable-operator
         # 等等在二进制里一个都不存在，Go 的 flag 包遇到未定义参数直接退出，
         # 也就是说这份清单原样部署的结果是 CrashLoopBackOff。
         args:
@@ -33,7 +33,7 @@ spec:
           - "-detect-interval=30s"
           - "-topo-interval=5m"
         # 没有 ports：Hub 目前不监听任何端口。它抓取各个 exporter 和 agent，
-        # 把结论写成 ArkIncident CRD，输出路径是 kube-apiserver 而不是 HTTP。
+        # 把结论写成 Incident CRD，输出路径是 kube-apiserver 而不是 HTTP。
         # 等 CLI/Web 需要查询接口时再加端口和 Service。
         resources:
           requests:

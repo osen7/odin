@@ -9,30 +9,30 @@ import time
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Ark RDMA mock probe")
+    parser = argparse.ArgumentParser(description="Odin RDMA mock probe")
     parser.add_argument(
         "--file",
         default=os.environ.get(
-            "ARK_RDMA_MOCK_FILE", "examples/mock/rdma/events-pfc-storm.jsonl"
+            "ODIN_RDMA_MOCK_FILE", "examples/mock/rdma/events-pfc-storm.jsonl"
         ),
         help="Path to JSONL fixture file",
     )
     parser.add_argument(
         "--interval",
         type=float,
-        default=float(os.environ.get("ARK_RDMA_MOCK_INTERVAL", "0.5")),
+        default=float(os.environ.get("ODIN_RDMA_MOCK_INTERVAL", "0.5")),
         help="Seconds between emitted lines",
     )
     parser.add_argument(
         "--loop",
         action="store_true",
-        default=os.environ.get("ARK_RDMA_MOCK_LOOP", "0") in ("1", "true", "TRUE"),
+        default=os.environ.get("ODIN_RDMA_MOCK_LOOP", "0") in ("1", "true", "TRUE"),
         help="Replay the fixture file in a loop",
     )
     parser.add_argument(
         "--refresh-ts",
         action="store_true",
-        default=os.environ.get("ARK_RDMA_MOCK_REFRESH_TS", "1") in ("1", "true", "TRUE"),
+        default=os.environ.get("ODIN_RDMA_MOCK_REFRESH_TS", "1") in ("1", "true", "TRUE"),
         help="Rewrite ts to current time when emitting events",
     )
     return parser.parse_args()

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,9 +72,9 @@ func (f *HostPortFetcher) Fetch(ctx context.Context, node NodeRef) (io.ReadClose
 }
 
 // APIProxyFetcher reads a kubelet endpoint through the API server's node proxy.
-// This is how cAdvisor is reached without granting Ark direct kubelet access or
+// This is how cAdvisor is reached without granting Odin direct kubelet access or
 // pinning the kubelet's serving certificate: the API server already holds that
-// trust, and Ark reuses its own credentials. Requires RBAC get on
+// trust, and Odin reuses its own credentials. Requires RBAC get on
 // nodes/proxy.
 type APIProxyFetcher struct {
 	rest rest.Interface

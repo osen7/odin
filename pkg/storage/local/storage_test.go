@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/storage"
-	"github.com/osen7/ark-infra/pkg/types"
+	"github.com/osen7/odin/pkg/storage"
+	"github.com/osen7/odin/pkg/types"
 )
 
 func TestLocalStorage_AppendEvent(t *testing.T) {

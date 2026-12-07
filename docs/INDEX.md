@@ -1,4 +1,4 @@
-# Ark 文档索引（当前版本）
+# Odin 文档索引（当前版本）
 
 只保留可直接用于当前版本部署、运行、排障的文档。
 
@@ -25,7 +25,7 @@
 ## 生态与维护
 
 - [探针示例](../examples/README.md) - 示例探针与 mock 数据
-- [eBPF 子项目](../ark-probe-ebpf/README.md) - 独立 eBPF 子项目文档
+- [eBPF 网络探针](EBPF_NETWORK_PROBE.md) - 内核级网络观测
 - [贡献指南](../CONTRIBUTING.md)
 - [安全策略](../SECURITY.md)
 - [发布指南](../RELEASE.md)

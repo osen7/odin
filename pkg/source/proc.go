@@ -5,12 +5,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // ProcSource reads per-process condition from /proc.
 //
-// This exists for the one failure mode nothing else in Ark can see: a rank that
+// This exists for the one failure mode nothing else in Odin can see: a rank that
 // stopped making progress without crashing. DCGM reports a healthy GPU, every
 // error counter reads zero, the pod is Running, and the job has not moved in
 // twenty minutes. A hung collective is invisible from outside the process.
@@ -32,7 +32,7 @@ import (
 //
 // Node-local, like RDMASource: /proc only describes the machine it is read on,
 // so this belongs in a DaemonSet agent. That agent does not exist yet — cmd/
-// holds only ark-hub — so this source is deliberately not wired into the Hub,
+// holds only odin-hub — so this source is deliberately not wired into the Hub,
 // where it would report the Hub pod's own processes as if they were the
 // cluster's.
 type ProcSource struct {
@@ -55,7 +55,7 @@ func NewProcSourceAt(root, nodeName string) *ProcSource {
 	}
 }
 
-// procStates maps the single-letter state in /proc/<pid>/stat onto Ark's
+// procStates maps the single-letter state in /proc/<pid>/stat onto Odin's
 // coarse ProcState.
 //
 // A table and not a switch so the set of letters the kernel can produce is
@@ -258,8 +258,8 @@ func isTrainingComm(comm string) bool {
 // reason it exists. A comm prefix of "python" matches far more than ranks: on
 // a shared machine it matches other users' interactive sessions and their
 // service processes. Reporting those would put other people's processes in
-// Ark's event stream, which is both useless — they belong to no workload, so
-// no detector can attribute them — and not Ark's business. A process outside
+// Odin's event stream, which is both useless — they belong to no workload, so
+// no detector can attribute them — and not Odin's business. A process outside
 // kubepods is not a rank.
 //
 // cgroup v2 gives one line, "0::/kubepods.slice/...", and this cluster is v2.

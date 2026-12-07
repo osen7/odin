@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // A real stat line, copied from this cluster. The field positions are the whole
@@ -226,7 +226,7 @@ func TestPodUIDFromCgroup(t *testing.T) {
 
 // A python process outside any container belongs to someone else. Reporting it
 // is both useless — no workload owns it, so nothing can attribute it — and not
-// Ark's business.
+// Odin's business.
 func TestProcSource_IgnoresProcessesOutsideAPod(t *testing.T) {
 	root := t.TempDir()
 	writeProc(t, root, "100", "python3", "R", 500, 20, 17, 4000, 90)

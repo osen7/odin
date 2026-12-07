@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/osen7/ark-infra/pkg/logsrc"
+	"github.com/osen7/odin/pkg/logsrc"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"

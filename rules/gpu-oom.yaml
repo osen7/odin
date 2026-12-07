@@ -30,7 +30,7 @@ solution_steps:
   
   - step: 2
     action: "终止占用显存最大的进程"
-    command: "ark zap <pid>"
+    command: "odin zap <pid>"
     manual: false
   
   - step: 3

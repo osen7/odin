@@ -1,12 +1,15 @@
-# Ark Workspace 架构
+# Odin Workspace 架构
+
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
 
 ## 📦 项目结构
 
 ```
-ark-infra/
+odin-infra/
 ├── Cargo.toml              # Workspace 根配置
 │
-├── core/                   # 共享底座（ark-core）
+├── core/                   # 共享底座（odin-core）
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs          # 重新导出常用类型
@@ -14,7 +17,7 @@ ark-infra/
 │       ├── graph.rs        # 状态图引擎（StateGraph, Edge, Node）
 │       └── rules/          # 规则引擎（RuleEngine, Rule, Matcher）
 │
-├── agent/                  # 单机节点程序（ark）
+├── agent/                  # 单机节点程序（odin）
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs         # CLI 入口（run, ps, why, zap, diag, fix）
@@ -24,7 +27,7 @@ ark-infra/
 │       ├── diag.rs         # AI 诊断
 │       └── scene/          # 场景分析器
 │
-└── hub/                    # 全局中控（ark-hub）
+└── hub/                    # 全局中控（odin-hub）
     ├── Cargo.toml
     └── src/
         └── main.rs         # Hub 服务器（WebSocket，全局图）
@@ -85,7 +88,7 @@ agent ─┘
 ## 🧭 Workspace 边界与交付范围
 
 - 根 `Cargo.toml` 的 workspace `members` 当前仅包含：`core`、`agent`、`hub`。
-- `ark-probe-ebpf/` 是独立 eBPF 子项目，不在根 workspace 默认构建/测试范围内。
+- `odin-probe-ebpf/` 是独立 eBPF 子项目，不在根 workspace 默认构建/测试范围内。
 - `examples/`（含 `examples/mock/`）用于探针示例与回归数据，不是生产二进制交付件。
 - `cargo build --workspace` 和默认 CI 的 Rust job 仅覆盖根 workspace；eBPF 子项目需进入其目录单独构建。
 
@@ -131,5 +134,5 @@ agent ─┘
    - 实现 WebSocket 客户端
 
 3. **集群级命令**
-   - `ark cluster why <job-id>`
-   - `ark cluster fix <job-id>`
+   - `odin cluster why <job-id>`
+   - `odin cluster fix <job-id>`

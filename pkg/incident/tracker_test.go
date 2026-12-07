@@ -3,9 +3,9 @@ package incident
 import (
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // warn builds the scene a statistical detector emits: real, but worth
@@ -38,7 +38,7 @@ func settle(t *testing.T, tr *Tracker, s *detector.Scene) Change {
 	for i := 0; i < 10; i++ {
 		for _, c := range tr.Reconcile([]*detector.Scene{s}) {
 			if c.Action == Create {
-				tr.Created(c.Key, "train", "ark-"+s.ID+"-abcde")
+				tr.Created(c.Key, "train", "odin-"+s.ID+"-abcde")
 				return c
 			}
 		}
@@ -61,10 +61,10 @@ func TestPersistentConditionIsCreatedOnceNotEveryTick(t *testing.T) {
 			switch c.Action {
 			case Create:
 				creates++
-				tr.Created(c.Key, "train", "ark-peer-deviation-abcde")
+				tr.Created(c.Key, "train", "odin-peer-deviation-abcde")
 			case Update:
 				updates++
-				if c.Name != "ark-peer-deviation-abcde" {
+				if c.Name != "odin-peer-deviation-abcde" {
 					t.Fatalf("update names %q, want the created object", c.Name)
 				}
 			case Resolve:
@@ -311,7 +311,7 @@ func TestAdoptedConditionIsUpdatedNotRecreated(t *testing.T) {
 	k := KeyOf(s)
 
 	tr := NewTracker() // a fresh process
-	tr.Adopt(k, "train", "ark-ecc-correctable-burst-xyz12", 1000, 42)
+	tr.Adopt(k, "train", "odin-ecc-correctable-burst-xyz12", 1000, 42)
 
 	got := tr.Reconcile([]*detector.Scene{s})
 	if len(got) != 1 {
@@ -320,7 +320,7 @@ func TestAdoptedConditionIsUpdatedNotRecreated(t *testing.T) {
 	if got[0].Action != Update {
 		t.Errorf("Action = %v, want Update: the object already exists", got[0].Action)
 	}
-	if got[0].Name != "ark-ecc-correctable-burst-xyz12" {
+	if got[0].Name != "odin-ecc-correctable-burst-xyz12" {
 		t.Errorf("Name = %q, want the adopted object", got[0].Name)
 	}
 	// A fault that has been there for three days is still three days old.
@@ -337,12 +337,12 @@ func TestAdoptedConditionIsUpdatedNotRecreated(t *testing.T) {
 func TestAdoptedConditionThatIsGoneResolves(t *testing.T) {
 	tr := NewTracker()
 	k := Key{Scene: "peer_deviation", Workload: "PyTorchJob/train/job-1", Subject: "power_watts/behavior-0"}
-	tr.Adopt(k, "train", "ark-peer-deviation-old99", 1000, 500)
+	tr.Adopt(k, "train", "odin-peer-deviation-old99", 1000, 500)
 
 	var resolved bool
 	for i := 0; i < 6; i++ {
 		for _, c := range tr.Reconcile(nil) {
-			if c.Action == Resolve && c.Name == "ark-peer-deviation-old99" {
+			if c.Action == Resolve && c.Name == "odin-peer-deviation-old99" {
 				resolved = true
 			}
 		}

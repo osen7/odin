@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // The agent's own idea of its name and the API server's can disagree: the agent

@@ -6,7 +6,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,7 +30,7 @@ type CAdvisorSource struct {
 const DefaultCAdvisorPath = "metrics/cadvisor"
 
 // NewCAdvisorSource reads cAdvisor through the API server's node proxy, reusing
-// Ark's own credentials. Needs RBAC get on nodes/proxy.
+// Odin's own credentials. Needs RBAC get on nodes/proxy.
 func NewCAdvisorSource(c client.Client, cfg *rest.Config) (*CAdvisorSource, error) {
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

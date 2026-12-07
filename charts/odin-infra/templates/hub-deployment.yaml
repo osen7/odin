@@ -1,24 +1,24 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "ark-infra.fullname" . }}-hub
+  name: {{ include "odin-infra.fullname" . }}-hub
   labels:
-    app.kubernetes.io/name: {{ include "ark-infra.name" . }}
+    app.kubernetes.io/name: {{ include "odin-infra.name" . }}
     app.kubernetes.io/component: hub
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "ark-infra.name" . }}
+      app.kubernetes.io/name: {{ include "odin-infra.name" . }}
       app.kubernetes.io/component: hub
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ include "ark-infra.name" . }}
+        app.kubernetes.io/name: {{ include "odin-infra.name" . }}
         app.kubernetes.io/component: hub
     spec:
       {{- if .Values.rbac.create }}
-      serviceAccountName: {{ include "ark-infra.fullname" . }}-hub-sa
+      serviceAccountName: {{ include "odin-infra.fullname" . }}-hub-sa
       {{- end }}
       containers:
         - name: hub

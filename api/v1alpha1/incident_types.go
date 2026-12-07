@@ -1,13 +1,13 @@
-// Package v1alpha1 defines the ArkIncident CRD for persisting fault analysis results.
+// Package v1alpha1 defines the Incident CRD for persisting fault analysis results.
 // +kubebuilder:object:generate=true
-// +groupName=ark.io
+// +groupName=odin.io
 package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// ArkIncident records a diagnosed failure mode.
+// Incident records a diagnosed failure mode.
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Namespaced,shortName=incident
 // Status is a subresource, so marking an incident resolved cannot race with a
@@ -18,7 +18,7 @@ import (
 // +kubebuilder:printcolumn:name="Scene",type=string,JSONPath=`.spec.scene`
 // +kubebuilder:printcolumn:name="Severity",type=string,JSONPath=`.spec.severity`
 // Nodes and RootCause are in the default columns because `kubectl get
-// incidents` is the only human-readable output Ark has until the CLI exists,
+// incidents` is the only human-readable output Odin has until the CLI exists,
 // and "which machine, and why" is what someone runs it to find out.
 // +kubebuilder:printcolumn:name="Nodes",type=string,JSONPath=`.spec.nodes`
 // +kubebuilder:printcolumn:name="RootCause",type=string,JSONPath=`.spec.rootCause`,priority=1
@@ -30,16 +30,16 @@ import (
 // +kubebuilder:printcolumn:name="Seen",type=integer,JSONPath=`.status.observations`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-type ArkIncident struct {
+type Incident struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ArkIncidentSpec   `json:"spec,omitempty"`
-	Status ArkIncidentStatus `json:"status,omitempty"`
+	Spec   IncidentSpec   `json:"spec,omitempty"`
+	Status IncidentStatus `json:"status,omitempty"`
 }
 
-// ArkIncidentSpec holds the diagnostic output.
-type ArkIncidentSpec struct {
+// IncidentSpec holds the diagnostic output.
+type IncidentSpec struct {
 	// Scene identifies the fault pattern matched
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
@@ -49,7 +49,7 @@ type ArkIncidentSpec struct {
 	// judges at: a device, a port, a metric, a rank.
 	//
 	// Persisted because (scene, workload, subject) is the incident's identity,
-	// and Ark has to recover that identity from the API server after a
+	// and Odin has to recover that identity from the API server after a
 	// restart. Without it a restarted hub cannot tell that a condition it has
 	// just detected is the one this object already describes, and opens a
 	// second object for it -- once per restart, which for a crashlooping pod
@@ -97,16 +97,16 @@ type PodRef struct {
 	Namespace string `json:"namespace"`
 }
 
-// ArkIncidentStatus tracks resolution state and how long the condition has
+// IncidentStatus tracks resolution state and how long the condition has
 // been going.
 //
-// The liveness fields are status and not spec because they describe what Ark
+// The liveness fields are status and not spec because they describe what Odin
 // has observed since it wrote the object, which is the definition of status.
 // Keeping them here is also what makes one object per condition possible: a
 // detector's per-tick findings land in .status through the status subresource
 // without ever rewriting the diagnosis in .spec, so a human reading the spec
 // sees the same words they saw when the incident opened.
-type ArkIncidentStatus struct {
+type IncidentStatus struct {
 	// Phase: New / Acknowledged / Resolved
 	Phase string `json:"phase,omitempty"`
 
@@ -120,19 +120,19 @@ type ArkIncidentStatus struct {
 	Observations int64 `json:"observations,omitempty"`
 
 	// LastObservedTS is the newest evidence timestamp, in ms since epoch, so a
-	// reader can tell a live condition from one Ark stopped updating because it
+	// reader can tell a live condition from one Odin stopped updating because it
 	// crashed. Same unit as spec.firstTS and spec.lastTS.
 	LastObservedTS uint64 `json:"lastObservedTS,omitempty"`
 }
 
-// ArkIncidentList contains a list of ArkIncident.
+// IncidentList contains a list of Incident.
 // +kubebuilder:object:root=true
-type ArkIncidentList struct {
+type IncidentList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []ArkIncident `json:"items"`
+	Items           []Incident `json:"items"`
 }
 
 func init() {
-	SchemeBuilder.Register(&ArkIncident{}, &ArkIncidentList{})
+	SchemeBuilder.Register(&Incident{}, &IncidentList{})
 }

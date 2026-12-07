@@ -1,10 +1,12 @@
-# Ark 快速开始（兼容入口）
+# 快速开始
 
-本文件已简化，当前版本请使用：
+最短路径只有三行：
 
-- [docs/quickstart.md](docs/quickstart.md)：单机 / 集群 / eBPF 三条最短路径
-- [docs/INDEX.md](docs/INDEX.md)：完整文档导航
+```bash
+go build -o odin-agent ./cmd/odin-agent
+go build -o odin-hub   ./cmd/odin-hub
+kubectl apply -k deploy/
+```
 
-说明：
-- Ark 当前为 Linux-only。
-- IPC 默认使用 Unix Socket（`/var/run/ark.sock` 或 `~/.ark/ark.sock`）。
+完整的三条路径（agent 单跑 / 本地 hub 对着集群 / 部署到集群）以及排障表，见
+[docs/quickstart.md](docs/quickstart.md)。

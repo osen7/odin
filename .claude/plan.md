@@ -1,8 +1,8 @@
-# Ark 重构方案（基于实际环境确认）
+# Odin 重构方案（基于实际环境确认）
 
 ## 定位（最终确认版）
 
-**Ark = 训练作业的故障归因引擎**，专注解决 K8s 看不到的两类问题：
+**Odin = 训练作业的故障归因引擎**，专注解决 K8s 看不到的两类问题：
 
 1. **训练 hang**：NCCL/HCCL allreduce 卡死，进程活着但永远不返回，几百卡空转
 2. **硬件故障 ↔ 作业症状的关联**：XID 48 在 node-a 的 gpu-3 → 这是 job-x 的 rank 47 → rank 47 正在 allreduce 里等待
@@ -12,7 +12,7 @@
 - Kubeflow training-operator：只知道"作业 hang 了"，不知道是硬件还是代码
 - Prometheus Alertmanager：不能表达"同一节点 + 时序因果"
 
-Ark 的价值：跨层关联 + 时序推理，输出"作业 X 的 rank Y 因为节点 Z 的硬件故障 W 而 hang"。
+Odin 的价值：跨层关联 + 时序推理，输出"作业 X 的 rank Y 因为节点 Z 的硬件故障 W 而 hang"。
 
 **Phase 1（当前目标）**：只出结论，不自动处理。用真实数据验证归因准不准。
 
@@ -44,7 +44,7 @@ Ark 的价值：跨层关联 + 时序推理，输出"作业 X 的 rank Y 因为�
 │ K8s API             pod/node/device 拓扑           │
 └─────────────────────────┬───────────────────────────┘
                           ↓
-┌─ Ark（Phase 1 实现范围）────────────────────────────┐
+┌─ Odin（Phase 1 实现范围）────────────────────────────┐
 │ ① 语义归一化                                        │
 │    XID / 昇腾故障码 → HWFault{class, severity...}  │
 │                                                     │
@@ -57,7 +57,7 @@ Ark 的价值：跨层关联 + 时序推理，输出"作业 X 的 rank Y 因为�
 │    专用检测器，不要通用求解器                       │
 │                                                     │
 │ ④ 结论输出                                          │
-│    CRD: ArkIncident{scene, evidence, rootCause}    │
+│    CRD: Incident{scene, evidence, rootCause}    │
 │    Alertmanager annotation                         │
 └─────────────────────────────────────────────────────┘
 ```
@@ -309,22 +309,22 @@ pkg/
     detector_test.go
   
   incident/        # 输出模型（~100 行）
-    incident.go      ArkIncident CRD 类型
+    incident.go      Incident CRD 类型
     alertmanager.go  转换到 Alertmanager annotation
 
 cmd/
-  ark-hub/         # 单体二进制
+  odin-hub/         # 单体二进制
     main.go          启动 topology watch + 定时跑 detector
                      Phase 1 不需要 agent
 
 api/               # K8s API 类型
   v1alpha1/
-    arkincident_types.go   CRD 定义（kubebuilder 生成）
+    incident_types.go   CRD 定义（kubebuilder 生成）
 
 deploy/
-  crd.yaml         ArkIncident CRD
+  crd.yaml         Incident CRD
   rbac.yaml        ClusterRole: get/list/watch pod/node/pytorchjob
-  deployment.yaml  ark-hub
+  deployment.yaml  odin-hub
 ```
 
 **关键简化**：
@@ -339,13 +339,13 @@ deploy/
 ```
 1. Prometheus 里的指标（dcgm / npu-exporter / npd）
    ↓ PromQL 查询
-2. ark-hub 定时（10s）拉取最近 10 分钟的异常
+2. odin-hub 定时（10s）拉取最近 10 分钟的异常
    ↓ classify
 3. Event{HWError{class, severity, scope, correctable}, ...}
    ↓ + Topology
 4. 5 个 detector 各自检测
    ↓ 命中
-5. ArkIncident CRD
+5. Incident CRD
    {
      scene: "hardware_fault_impact",
      rootCause: "node-a gpu-3 XID 48",
@@ -393,22 +393,22 @@ deploy/
 
 - [ ] `pkg/detector/hw_fault.go`：遍历窗口内 error.hw，查拓扑找受影响作业
 - [ ] 手工构造测试数据：node-a gpu-3 有 XID 48 + PyTorchJob train-1 的 rank 5 在 gpu-3 上
-- [ ] 输出：`ArkIncident{scene: hardware_fault_impact, rootCause: "...", affectedJobs: [train-1], affectedRanks: [5]}`
+- [ ] 输出：`Incident{scene: hardware_fault_impact, rootCause: "...", affectedJobs: [train-1], affectedRanks: [5]}`
 
 **验收**：单测通过 + 手工验证输出的 JSON 可读。
 
-### Step 4: CRD + ark-hub 骨架（2 小时）
+### Step 4: CRD + odin-hub 骨架（2 小时）
 
-- [ ] `api/v1alpha1/arkincident_types.go`：kubebuilder 生成 CRD
-- [ ] `cmd/ark-hub/main.go`：启动 topology watch + 定时跑 detector + 写 CRD
-- [ ] 测试：`kubectl apply -f deploy/crd.yaml && go run cmd/ark-hub/main.go`，能在本地跑起来不报错
+- [ ] `api/v1alpha1/incident_types.go`：kubebuilder 生成 CRD
+- [ ] `cmd/odin-hub/main.go`：启动 topology watch + 定时跑 detector + 写 CRD
+- [ ] 测试：`kubectl apply -f deploy/crd.yaml && go run cmd/odin-hub/main.go`，能在本地跑起来不报错
 
-**验收**：hub 能启动，能 watch PyTorchJob，能查 Prometheus（mock 数据），能写出 ArkIncident CRD 到 K8s。
+**验收**：hub 能启动，能 watch PyTorchJob，能查 Prometheus（mock 数据），能写出 Incident CRD 到 K8s。
 
 ### Step 5: 上真实集群验证（半天）
 
 - [ ] 部署到你的 10.118.10.1 集群
-- [ ] 观察 1 天，看 ArkIncident 里出现的 scene 是不是真实故障
+- [ ] 观察 1 天，看 Incident 里出现的 scene 是不是真实故障
 - [ ] **关键验收**：有没有误报？有没有漏报？rootCause 对不对？
 
 这一步是 Phase 1 的全部目标 —— 用真实数据验证归因引擎准不准。如果准确率 < 80%，回 Step 3 调检测器；如果 >= 90%，Phase 1 成功，可以谈 Phase 2（自动处理）。
@@ -429,7 +429,7 @@ deploy/
 
 ### P2（Step 5 之前需要）
 
-5. **Prometheus 地址和认证方式**（ark-hub 要查它）
+5. **Prometheus 地址和认证方式**（odin-hub 要查它）
 6. **有没有已部署的 Alertmanager**？如果有，地址和认证方式（要往里写 annotation）
 
 ---

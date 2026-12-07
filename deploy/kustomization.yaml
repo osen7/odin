@@ -1,26 +1,26 @@
-# Kustomization 配置：一键部署 Ark 到 Kubernetes 集群
+# Kustomization 配置：一键部署 Odin 到 Kubernetes 集群
 # 使用方法：kubectl apply -k deploy/
 
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-namespace: ark-system
+namespace: odin-system
 
 resources:
   - namespace.yaml
-  # ArkIncident 是 Hub 的输出类型。之前它不在这里,也没有清单文件——
+  # Incident 是 Hub 的输出类型。之前它不在这里,也没有清单文件——
   # 也就是说 Hub 部上去之后每写一个 incident 都会失败。
-  - crd-ark-incident.yaml
-  - crd-ark-remediation-request.yaml
+  - crd-incident.yaml
+  - crd-remediation-request.yaml
   - rbac.yaml
   - hub-deployment.yaml
   - agent-daemonset.yaml
 
 # 可选：镜像替换（用于不同环境）
 # images:
-#   - name: ark-hub
-#     newName: registry.example.com/ark-hub
+#   - name: odin-hub
+#     newName: registry.example.com/odin-hub
 #     newTag: v0.1.0
-#   - name: ark-agent
-#     newName: registry.example.com/ark-agent
+#   - name: odin-agent
+#     newName: registry.example.com/odin-agent
 #     newTag: v0.1.0

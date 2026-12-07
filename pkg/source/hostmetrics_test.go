@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // find returns the event carrying the named metric for an entity.
@@ -101,7 +101,7 @@ func TestCounterCache(t *testing.T) {
 	c := newCounterCache()
 
 	// First sight yields no delta: node_vmstat_oom_kill is cumulative since
-	// boot, so reporting it would blame Ark's startup for last week's kills.
+	// boot, so reporting it would blame Odin's startup for last week's kills.
 	if _, ok := c.Delta("k", 6); ok {
 		t.Error("first observation produced a delta")
 	}

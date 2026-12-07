@@ -5,7 +5,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 func main() {

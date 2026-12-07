@@ -1,4 +1,4 @@
-// Package event defines the typed facts Ark ingests from probes/exporters.
+// Package event defines the typed facts Odin ingests from probes/exporters.
 //
 // Core design: classification happens once at ingest. Downstream code reads
 // typed fields (class, severity, scope, correctable), never re-parses strings.

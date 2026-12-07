@@ -1,4 +1,4 @@
-# ark-agent:每个节点一个,只读 /sys 和 /proc,在主机端口上提供事件给 Hub 抓取。
+# odin-agent:每个节点一个,只读 /sys 和 /proc,在主机端口上提供事件给 Hub 抓取。
 #
 # 权限是按实测收紧的,不是按"数据面大概需要什么"猜的。agent 读的文件
 # (/sys/class/infiniband/*/ports/*/{state,hw_counters/*}、/proc/<pid>/{stat,status,cgroup})
@@ -13,15 +13,15 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: ark-agent
-  namespace: ark-system
+  name: odin-agent
+  namespace: odin-system
   labels:
-    app: ark-agent
+    app: odin-agent
     component: data-plane
 spec:
   selector:
     matchLabels:
-      app: ark-agent
+      app: odin-agent
   # 节点出问题时正是最需要 agent 的时候,所以滚动更新一次只动一个节点,
   # 避免一次升级把整个集群的可观测性同时拿掉。
   updateStrategy:
@@ -31,7 +31,7 @@ spec:
   template:
     metadata:
       labels:
-        app: ark-agent
+        app: odin-agent
         component: data-plane
     spec:
       hostPID: true
@@ -48,10 +48,10 @@ spec:
         runAsUser: 65534
         runAsGroup: 65534
       containers:
-      - name: ark-agent
-        # 与 hub 分开的镜像名(hub 是 ark-hub:latest):两个二进制、两个
+      - name: odin-agent
+        # 与 hub 分开的镜像名(hub 是 odin-hub:latest):两个二进制、两个
         # Dockerfile,共用一个 tag 只会让其中一个被另一个的构建覆盖。
-        image: ark-agent:latest  # 替换为实际镜像,如 registry.example.com/ark-agent:v0.1.0
+        image: odin-agent:latest  # 替换为实际镜像,如 registry.example.com/odin-agent:v0.1.0
         imagePullPolicy: IfNotPresent
         # 入口由镜像的 ENTRYPOINT 定义,这里只给参数:在两处都写一遍
         # 二进制路径,就等于留了一个可以互相矛盾的地方。

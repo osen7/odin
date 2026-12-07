@@ -3,7 +3,7 @@ fullnameOverride: ""
 
 hub:
   image:
-    repository: ark-hub
+    repository: odin-hub
     tag: latest
     pullPolicy: IfNotPresent
   wsPort: 8080
@@ -21,15 +21,15 @@ hub:
 
 agent:
   image:
-    repository: ark
+    repository: odin
     tag: latest
     pullPolicy: IfNotPresent
   hostNetwork: true
   hostPID: true
   hostIPC: true
   privileged: true
-  hubUrl: "ws://ark-hub:8080"
-  probePath: "/opt/ark/probes/ark-probe-rdma-mock.py"
+  hubUrl: "ws://odin-hub:8080"
+  probePath: "/opt/odin/probes/odin-probe-rdma-mock.py"
   resources:
     requests:
       cpu: 50m

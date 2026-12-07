@@ -1,8 +1,8 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: ark-system
+  name: odin-system
   labels:
-    name: ark-system
-    app.kubernetes.io/name: ark
+    name: odin-system
+    app.kubernetes.io/name: odin
     app.kubernetes.io/component: system

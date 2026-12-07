@@ -2,7 +2,7 @@
 
 ## 概述
 
-为 Ark 实现了 CUPTI Activity API 集成，用于采集 GPU kernel 执行信息。当前实现包含完整的 Go 侧接口和数据结构，C++/cgo 部分标记为 TODO，需要后续实现。
+为 Odin 实现了 CUPTI Activity API 集成，用于采集 GPU kernel 执行信息。当前实现包含完整的 Go 侧接口和数据结构，C++/cgo 部分标记为 TODO，需要后续实现。
 
 ## 实现的内容
 
@@ -75,7 +75,7 @@ type KernelTrace struct {
    - 宁可丢失部分 trace，也不阻塞训练
    - 采样视图已足够诊断
 
-### 3. Agent 集成（cmd/ark-agent/main.go）
+### 3. Agent 集成（cmd/odin-agent/main.go）
 
 在 `collection` 结构中添加了 `cuptiKernel` source：
 
@@ -309,5 +309,5 @@ pkg/source/cupti_kernel.go            # CUPTI source 实现（Go 部分）
 pkg/source/cupti_kernel_test.go       # 单元测试
 pkg/source/cupti_kernel_cgo.c         # TODO: C++ 实现
 pkg/source/cupti_kernel_cgo.h         # TODO: C++ 头文件
-cmd/ark-agent/main.go                 # 集成到 agent
+cmd/odin-agent/main.go                 # 集成到 agent
 ```

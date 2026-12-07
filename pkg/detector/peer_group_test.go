@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osen7/ark-infra/pkg/event"
-	"github.com/osen7/ark-infra/pkg/topology"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // gib is the unit fb_used_bytes arrives in, for readable test numbers.
@@ -684,7 +684,7 @@ type liveGPU struct {
 // 32 H200 across 4 nodes, namespace xjdlp3-agent-cogllm-h200-reserved, taken
 // while the job had been running 30h. Values are verbatim.
 //
-// The job declares no parallelism anywhere ARK can see it, which is the whole
+// The job declares no parallelism anywhere Odin can see it, which is the whole
 // reason this file exists. What the numbers say is that two nodes were holding
 // ~107 GiB and computing nothing, while two were holding ~75 GiB at 84% graphics
 // engine. That is the train half parked on weights plus optimizer state waiting

@@ -1,6 +1,6 @@
-# Ark Kubernetes 部署指南
+# Odin Kubernetes 部署指南
 
-本目录包含将 `Ark` 部署到 Kubernetes 集群的完整配置。
+本目录包含将 `Odin` 部署到 Kubernetes 集群的完整配置。
 
 ## 🚀 快速部署
 
@@ -8,7 +8,7 @@
 
 1. Kubernetes 集群（版本 >= 1.20）
 2. `kubectl` 已配置并可以访问集群
-3. `ark-hub` 和 `ark` 的 Docker 镜像已构建并推送到镜像仓库
+3. `odin-hub` 和 `odin` 的 Docker 镜像已构建并推送到镜像仓库
 
 ### 一键部署
 
@@ -26,18 +26,18 @@ kubectl apply -f deploy/agent-daemonset.yaml
 
 ```bash
 # 检查 Hub 状态
-kubectl get deployment -n ark-system ark-hub
-kubectl get svc -n ark-system ark-hub
+kubectl get deployment -n odin-system odin-hub
+kubectl get svc -n odin-system odin-hub
 
 # 检查 Agent 状态（应该在每个节点上运行）
-kubectl get daemonset -n ark-system ark-agent
-kubectl get pods -n ark-system -l app=ark-agent
+kubectl get daemonset -n odin-system odin-agent
+kubectl get pods -n odin-system -l app=odin-agent
 
 # 查看 Hub 日志
-kubectl logs -n ark-system -l app=ark-hub --tail=50
+kubectl logs -n odin-system -l app=odin-hub --tail=50
 
 # 查看 Agent 日志（选择任意一个节点）
-kubectl logs -n ark-system -l app=ark-agent --tail=50
+kubectl logs -n odin-system -l app=odin-agent --tail=50
 ```
 
 ## 📋 组件说明
@@ -46,8 +46,8 @@ kubectl logs -n ark-system -l app=ark-agent --tail=50
 
 **重要**: Hub 需要 Kubernetes API 权限才能执行节点隔离和 Pod 驱逐操作。
 
-- **ServiceAccount**: `ark-hub-sa`（在 `ark-system` 命名空间）
-- **ClusterRole**: `ark-hub-controller`
+- **ServiceAccount**: `odin-hub-sa`（在 `odin-system` 命名空间）
+- **ClusterRole**: `odin-hub-controller`
   - 必需（只读+节点操作）：`nodes` 的 `get/list/patch`（查询状态、打污点）
   - 必需（故障定位）：`pods` 的 `get/list`（查询受影响 Pod）
   - 仅在启用自动隔离/驱逐时需要：`pods/eviction` 的 `create`、`pods` 的 `delete`
@@ -58,7 +58,7 @@ kubectl logs -n ark-system -l app=ark-agent --tail=50
 ### Hub Deployment
 
 - **服务类型**: ClusterIP（集群内部访问）
-- **ServiceAccount**: `ark-hub-sa`（用于 K8s API 调用）
+- **ServiceAccount**: `odin-hub-sa`（用于 K8s API 调用）
 - **端口**:
   - `8080`: WebSocket（Agent 连接）
   - `8081`: HTTP API（CLI 查询）
@@ -66,13 +66,13 @@ kubectl logs -n ark-system -l app=ark-agent --tail=50
 - **健康检查**: HTTP GET `/api/v1/ps`
 - **K8s 控制器**: 默认启用（通过 `--enable-k8s-controller` 参数）
 - **动作执行门禁**: 默认强制 dry-run。仅当显式增加 `--allow-execute` 参数时，`/api/v1/diagnose?execute=true` 才会真正下发动作
-- **Operator 模式**: 支持 CRD `ArkRemediationRequest` 声明式处置（`--enable-operator`）
+- **Operator 模式**: 支持 CRD `RemediationRequest` 声明式处置（`--enable-operator`）
 
 ### Operator（CRD 驱动）
 
 已内置 CRD：
 
-- `arkremediationrequests.ark.io/v1alpha1`
+- `remediationrequests.odin.io/v1alpha1`
 
 用途：平台或 SRE 可通过提交 CR 的方式触发节点处置（taint/evict），由 Hub 控制器循环自动 reconcile。
 
@@ -80,14 +80,14 @@ kubectl logs -n ark-system -l app=ark-agent --tail=50
 
 ```bash
 # 部署 CRD（kustomize 已包含）
-kubectl apply -f deploy/crd-ark-remediation-request.yaml
+kubectl apply -f deploy/crd-remediation-request.yaml
 
 # 提交一个 dry-run 示例请求
 kubectl apply -f deploy/operator-remediation-sample.yaml
 
 # 观察状态流转（Pending -> Running -> Succeeded/Failed）
-kubectl get arkremediationrequests -n ark-system
-kubectl get arkremediationrequests sample-node-remediation -n ark-system -o yaml
+kubectl get remediationrequests -n odin-system
+kubectl get remediationrequests sample-node-remediation -n odin-system -o yaml
 ```
 
 ### Agent DaemonSet
@@ -137,11 +137,11 @@ args:
 
 ```yaml
 images:
-  - name: ark-hub
-    newName: registry.example.com/ark-hub
+  - name: odin-hub
+    newName: registry.example.com/odin-hub
     newTag: v1.0.0
-  - name: ark
-    newName: registry.example.com/ark
+  - name: odin
+    newName: registry.example.com/odin
     newTag: v1.0.0
 ```
 
@@ -151,7 +151,7 @@ images:
 
 ```bash
 # 从仓库根目录构建（Dockerfile 里的 COPY 是相对根目录的）
-docker build -t ark-hub:latest -f deploy/Dockerfile.hub .
+docker build -t odin-hub:latest -f deploy/Dockerfile.hub .
 ```
 
 运行阶段是 `distroless/static`，不是 `scratch`：Hub 要用 HTTPS 连
@@ -161,7 +161,7 @@ kube-apiserver，需要一套 CA 证书。
 
 ```bash
 # 从仓库根目录构建（Dockerfile 里的 COPY 是相对根目录的）
-docker build -t ark-agent:latest -f deploy/Dockerfile.agent .
+docker build -t odin-agent:latest -f deploy/Dockerfile.agent .
 ```
 
 运行阶段是 `scratch`：agent 读的全是内核生成的文件，一个 shell、一个包管理器
@@ -173,11 +173,11 @@ docker build -t ark-agent:latest -f deploy/Dockerfile.agent .
 
 ```bash
 # 转发 HTTP API 端口
-kubectl port-forward -n ark-system svc/ark-hub 8081:8081
+kubectl port-forward -n odin-system svc/odin-hub 8081:8081
 
 # 在另一个终端使用 CLI
-ark cluster ps --hub http://localhost:8081
-ark cluster why job-1234 --hub http://localhost:8081
+odin cluster ps --hub http://localhost:8081
+odin cluster why job-1234 --hub http://localhost:8081
 ```
 
 ### 直接看某个节点的 agent 在报什么
@@ -218,10 +218,10 @@ curl -s http://127.0.0.1:9101/events | jq '[.events[].event_type] | group_by(.) 
 
 ```bash
 # 查看事件
-kubectl describe pod -n ark-system -l app=ark-hub
+kubectl describe pod -n odin-system -l app=odin-hub
 
 # 查看日志
-kubectl logs -n ark-system -l app=ark-hub
+kubectl logs -n odin-system -l app=odin-hub
 ```
 
 ### Hub 抓不到 agent
@@ -229,7 +229,7 @@ kubectl logs -n ark-system -l app=ark-hub
 方向别搞反：是 Hub 去抓 agent，不是 agent 连 Hub。所以先看 Hub 日志里的分项计数：
 
 ```bash
-kubectl logs -n ark-system -l app=ark-hub --tail=50 | grep Scraped
+kubectl logs -n odin-system -l app=odin-hub --tail=50 | grep Scraped
 # Scraped 4821 events total (dcgm=3600 node-exporter=1181 agent=40 cadvisor=0)
 ```
 
@@ -238,12 +238,12 @@ kubectl logs -n ark-system -l app=ark-hub --tail=50 | grep Scraped
 
 ```bash
 # 1. agent 没起来
-kubectl get ds -n ark-system ark-agent
-kubectl get pods -n ark-system -l app=ark-agent -o wide | grep -v Running
+kubectl get ds -n odin-system odin-agent
+kubectl get pods -n odin-system -l app=odin-agent -o wide | grep -v Running
 
 # 2. 端口不一致：agent 的 -listen 和 Hub 的 -agent-port 必须是同一个
-kubectl get ds -n ark-system ark-agent -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
-kubectl get deploy -n ark-system ark-hub -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
+kubectl get ds -n odin-system odin-agent -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
+kubectl get deploy -n odin-system odin-hub -o jsonpath='{.spec.template.spec.containers[0].args}'; echo
 
 # 3. Hub 到节点 IP 的 9101 不通（NetworkPolicy / 安全组）
 #    agent 走 hostNetwork，Hub 用的是 Node 对象上的 IP

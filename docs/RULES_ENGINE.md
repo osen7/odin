@@ -1,4 +1,7 @@
-# Ark 规则引擎设计（声明式知识库）
+# Odin 规则引擎设计（声明式知识库）
+
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
 
 ## 设计原则
 
@@ -9,7 +12,7 @@
 ### 规则文件结构
 
 ```
-ark-infra/
+odin-infra/
 ├── rules/
 │   ├── manifest.yaml         # 规则包加载配置（可选）
 │   ├── core/                 # 通用规则包
@@ -48,7 +51,7 @@ legacy:
 如需在 CI/发布阶段强制失败，可启用：
 
 ```bash
-ARK_RULES_STRICT=1 cargo run -p ark-hub -- --rules-dir rules
+ARK_RULES_STRICT=1 cargo run -p odin-hub -- --rules-dir rules
 ```
 
 严格模式下只要存在 `skipped_rules > 0` 即启动失败。
@@ -59,13 +62,13 @@ ARK_RULES_STRICT=1 cargo run -p ark-hub -- --rules-dir rules
 
 ```bash
 # 单文件预览（不写盘）
-cargo run -p ark-core --bin rules-migrate -- rules/legacy/foo.yaml --dry-run
+cargo run -p odin-core --bin rules-migrate -- rules/legacy/foo.yaml --dry-run
 
 # 目录迁移到输出目录
-cargo run -p ark-core --bin rules-migrate -- rules --out-dir /tmp/rules-migrated
+cargo run -p odin-core --bin rules-migrate -- rules --out-dir /tmp/rules-migrated
 
 # 严格模式：出现 partial/failed 即返回非 0
-cargo run -p ark-core --bin rules-migrate -- rules --strict
+cargo run -p odin-core --bin rules-migrate -- rules --strict
 ```
 
 ### 规则文件格式（YAML）
@@ -103,7 +106,7 @@ solution_steps:
   
   - step: 2
     action: "终止占用显存最大的进程"
-    command: "ark zap <pid>"
+    command: "odin zap <pid>"
   
   - step: 3
     action: "降低批处理大小或模型精度"

@@ -1,10 +1,10 @@
-# Ark Incident Catalog (v1)
+# Odin Incident Catalog (v1)
 
-本目录定义 Ark 在大规模 AI infra 集群中的统一事故模型，目标是让规则库可以持续扩展到 80-120 个 scenes 而不失控。
+本目录定义 Odin 在大规模 AI infra 集群中的统一事故模型，目标是让规则库可以持续扩展到 80-120 个 scenes 而不失控。
 
 ## 1. 模型
 
-Ark 使用三层模型：
+Odin 使用三层模型：
 
 1. `Event`: 探针原始事实（eBPF/NVML/K8s/Storage 等）
 2. `Signal`: 经过窗口聚合和降噪后的稳定信号

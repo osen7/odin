@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osen7/ark-infra/pkg/event"
+	"github.com/osen7/odin/pkg/event"
 )
 
 // Real exporter output, captured from this cluster 2026-11-01. The label block
@@ -87,7 +87,7 @@ func TestParseDCGM_Gauges(t *testing.T) {
 }
 
 // The straggler case, and the reason the blanket zero-drop had to go: a GPU at
-// 0% while its peers run at 100% is the single most important reading Ark can
+// 0% while its peers run at 100% is the single most important reading Odin can
 // take, and the old parser discarded it because the value was zero.
 func TestParseDCGM_ZeroGaugeIsReported(t *testing.T) {
 	line := `DCGM_FI_PROF_GR_ENGINE_ACTIVE{gpu="3",UUID="GPU-x",namespace="ns1",pod="p1"} 0` + "\n" +
@@ -126,7 +126,7 @@ func TestParseDCGM_NVLinkNotCollected(t *testing.T) {
 }
 
 // A line with no gpu or UUID label cannot be attributed to a device, so it is
-// not a reading Ark can use.
+// not a reading Odin can use.
 func TestParseDCGM_UnidentifiedDeviceSkipped(t *testing.T) {
 	line := `DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="ns1",pod="p1"} 0.5` + "\n"
 

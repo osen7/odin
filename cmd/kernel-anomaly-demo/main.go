@@ -7,8 +7,8 @@ import (
 	"math"
 	"math/rand"
 
-	"github.com/osen7/ark-infra/pkg/detector"
-	"github.com/osen7/ark-infra/pkg/source"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/source"
 )
 
 func main() {

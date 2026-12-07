@@ -1,18 +1,21 @@
 # eBPF 网络探针实现指南
 
+> **状态：本文写于 Rust 版本，迁移到 Go 后部分内容与代码不符，待重写。**
+> 当前实现入口是 `cmd/odin-agent` 和 `cmd/odin-hub`，命令示例见 `docs/quickstart.md`。
+
 ## 🎯 终极战役：eBPF 真实网络探针
 
-这是 Ark 项目技术含量最高、护城河最深的模块。通过 eBPF 直接从 Linux 内核态捕获 TCP 重传和丢包事件，实现**零侵入**的网络监控。
+这是 Odin 项目技术含量最高、护城河最深的模块。通过 eBPF 直接从 Linux 内核态捕获 TCP 重传和丢包事件，实现**零侵入**的网络监控。
 
 ## 📋 项目结构
 
 ```
-ark-probe-ebpf/
+odin-probe-ebpf/
 ├── Cargo.toml              # Workspace 配置
-├── ark-probe-ebpf/         # 用户态程序
+├── odin-probe-ebpf/         # 用户态程序
 │   ├── Cargo.toml
 │   └── src/main.rs         # 加载 eBPF、读取 RingBuffer、输出 JSONL
-├── ark-probe-ebpf-ebpf/    # 内核态 eBPF 程序
+├── odin-probe-ebpf-ebpf/    # 内核态 eBPF 程序
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs         # kprobe 逻辑（Hook tcp_retransmit_skb）
@@ -77,7 +80,7 @@ sudo apt-get install -y \
 
 ```bash
 # 方式 1：使用构建脚本
-cd ark-probe-ebpf
+cd odin-probe-ebpf
 chmod +x build.sh
 ./build.sh
 
@@ -85,9 +88,9 @@ chmod +x build.sh
 cargo run --manifest-path xtask/Cargo.toml
 
 # 方式 3：手动构建
-cd ark-probe-ebpf-ebpf
+cd odin-probe-ebpf-ebpf
 cargo +nightly build --release --target bpfel-unknown-none
-cd ../ark-probe-ebpf
+cd ../odin-probe-ebpf
 cargo build --release
 ```
 
@@ -95,10 +98,10 @@ cargo build --release
 
 ```bash
 # 作为独立程序运行（需要 root 权限）
-sudo ./target/release/ark-probe-ebpf
+sudo ./target/release/odin-probe-ebpf
 
-# 集成到 ark
-ark run --probe ./target/release/ark-probe-ebpf
+# 集成到 odin
+odin run --probe ./target/release/odin-probe-ebpf
 ```
 
 ## 🔄 数据流向
@@ -116,7 +119,7 @@ PerfEventArray (RingBuffer)
     ↓
 JSONL 格式输出
     ↓
-ark 事件总线
+odin 事件总线
     ↓
 状态图建立 WaitsOn 边
     ↓
@@ -163,15 +166,15 @@ Linux 内核的 eBPF 验证器会检查所有 eBPF 程序：
 
 ```bash
 # 使用 systemd 管理，自动获取权限
-sudo systemctl enable ark-probe-ebpf
-sudo systemctl start ark-probe-ebpf
+sudo systemctl enable odin-probe-ebpf
+sudo systemctl start odin-probe-ebpf
 ```
 
 ## 🐛 故障排除
 
 ### 编译错误
 
-**问题**：`error: failed to run custom build command for 'ark-probe-ebpf-ebpf'`
+**问题**：`error: failed to run custom build command for 'odin-probe-ebpf-ebpf'`
 
 **解决**：
 ```bash
@@ -187,10 +190,10 @@ cargo install bpf-linker
 **解决**：
 ```bash
 # 使用 root 权限运行
-sudo ./target/release/ark-probe-ebpf
+sudo ./target/release/odin-probe-ebpf
 
 # 或设置 capability
-sudo setcap cap_bpf,cap_sys_admin+ep ./target/release/ark-probe-ebpf
+sudo setcap cap_bpf,cap_sys_admin+ep ./target/release/odin-probe-ebpf
 ```
 
 ### 内核版本问题
@@ -246,15 +249,15 @@ pub fn mlx5e_handle_rx_cqe(ctx: ProbeContext) -> u32 {
 - [Aya 框架文档](https://aya-rs.dev/book/)
 - [eBPF 官方文档](https://ebpf.io/what-is-ebpf/)
 - [Linux 内核网络栈](https://www.kernel.org/doc/html/latest/networking/)
-- [ark 主项目](../README.md)
+- [odin 主项目](../README.md)
 
 ## 🎉 总结
 
-eBPF 网络探针是 ark 的**核心技术护城河**，实现了：
+eBPF 网络探针是 odin 的**核心技术护城河**，实现了：
 
 ✅ **零侵入**：不需要修改任何业务代码  
 ✅ **内核级**：直接从内核态捕获事件  
 ✅ **高性能**：极低开销，实时监控  
 ✅ **精准定位**：精确到进程级别  
 
-这使得 ark 在 AI 训练网络故障诊断领域**毫无敌手**。
+这使得 odin 在 AI 训练网络故障诊断领域**毫无敌手**。

@@ -1,4 +1,4 @@
-# ark-hub 镜像。
+# odin-hub 镜像。
 #
 # 与 agent 不同,这里不能用 scratch:Hub 要用 HTTPS 连 kube-apiserver,
 # 需要一套 CA 证书。distroless/static 带了证书和 /etc/passwd 里的 nonroot
@@ -16,14 +16,14 @@ COPY cmd cmd
 
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath -ldflags="-s -w" \
-    -o /ark-hub ./cmd/ark-hub
+    -o /odin-hub ./cmd/odin-hub
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY --from=builder /ark-hub /ark-hub
+COPY --from=builder /odin-hub /odin-hub
 
 USER nonroot:nonroot
 
 # 不 EXPOSE 任何端口:Hub 不监听。它抓取各 exporter 和 agent,把结论写成
-# ArkIncident CRD,输出路径是 kube-apiserver。
-ENTRYPOINT ["/ark-hub"]
+# Incident CRD,输出路径是 kube-apiserver。
+ENTRYPOINT ["/odin-hub"]
