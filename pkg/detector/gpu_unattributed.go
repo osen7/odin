@@ -282,6 +282,7 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 	// Which pool a node belongs to decides what unattributed framebuffer means
 	// there; see poolSeverity.
 	pools := nodePools(events)
+	trainingPods := trainingPodCounts(events)
 
 	nodes := make([]string, 0, len(hitsByNode))
 	for node := range hitsByNode {
@@ -291,7 +292,7 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 
 	scenes := make([]*Scene, 0, len(nodes))
 	for _, node := range nodes {
-		scenes = append(scenes, gpuUnattributedScene(node, pools[node], hitsByNode[node], holders[node]))
+		scenes = append(scenes, gpuUnattributedScene(node, pools[node], nodeRunsTraining(trainingPods, node), hitsByNode[node], holders[node]))
 	}
 	sortScenes(scenes)
 	return scenes
@@ -457,7 +458,7 @@ func containsPID(pids []uint32, pid uint32) bool {
 
 // gpuUnattributedScene builds one node's scene from the devices that met the
 // condition.
-func gpuUnattributedScene(node, pool string, hits []gpuUnattributedHit, holders []*hostAcceleratorProcess) *Scene {
+func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattributedHit, holders []*hostAcceleratorProcess) *Scene {
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].device != hits[j].device {
 			return hits[i].device < hits[j].device
@@ -480,7 +481,7 @@ func gpuUnattributedScene(node, pool string, hits []gpuUnattributedHit, holders 
 	// conflict. Downgrading is not tolerance of the condition; it is the
 	// difference between "someone is using their node" and "the scheduler is
 	// about to place a job on a full card".
-	if isUserFacingPool(pool) {
+	if !training {
 		severity = event.SeverityWarning
 	}
 
@@ -503,16 +504,15 @@ func gpuUnattributedScene(node, pool string, hits []gpuUnattributedHit, holders 
 			"%s: %.1f GiB used, pod=\"\" namespace=\"\" (no pod attribution) for %d consecutive rounds",
 			h.device, h.bytes/gpuBytesPerGiB, h.streak))
 	}
-	poolLine := "node pool unknown"
-	switch {
-	case pool == "":
-	case isUserFacingPool(pool):
-		poolLine = fmt.Sprintf("node pool %s is the debug pool: interactive work here is expected and is not a fault on its own", pool)
-	default:
-		poolLine = fmt.Sprintf("node pool %s runs training jobs: this framebuffer is competing with the scheduler, not idling on an unassigned machine", pool)
+	roleLine := "no job pod ran on this node this round, so the framebuffer is held by interactive work -- expected, and not a fault on its own"
+	if training {
+		roleLine = "a training job's pod ran on this node this round, so this framebuffer is competing with the scheduler rather than idling on an unassigned machine"
+	}
+	if pool != "" {
+		roleLine = fmt.Sprintf("node pool %s; %s", pool, roleLine)
 	}
 	s.Detail = append(s.Detail,
-		poolLine,
+		roleLine,
 		"the exporter attributed this framebuffer to no pod, so pod-based scheduling accounting cannot see it")
 
 	if len(holders) == 0 {
@@ -607,8 +607,13 @@ func (d *GPUUnattributedDetector) breakStreaks() {
 	}
 }
 
-// MetricNodePool is the fact name pkg/cluster publishes per node.
-const MetricNodePool = "node.pool"
+// MetricNodePool and MetricNodeTrainingPods are the per-node facts
+// pkg/cluster publishes: which reserved pool the node belongs to, and how many
+// training job pods ran on it this round.
+const (
+	MetricNodePool         = "node.pool"
+	MetricNodeTrainingPods = "node.training_pods"
+)
 
 // nodePools indexes this round's node-pool facts.
 func nodePools(events []*event.Event) map[string]string {
@@ -622,13 +627,33 @@ func nodePools(events []*event.Event) map[string]string {
 	return out
 }
 
-// isUserFacingPool reports whether a pool is a debug pool.
+// nodeRunsTraining reports whether the node currently hosts a training job's
+// pod, from the count pkg/cluster publishes each round.
 //
-// Exactly one pool on this platform is: "cog1", five nodes kept for interactive
-// work and debugging. Every other pool runs training jobs, so a Docker inference
-// server holding a card there is competing with the scheduler, not using a
-// machine that belongs to it. An unknown pool counts as training for the same
-// reason -- the expensive mistake is silence about a card a job is about to use.
-func isUserFacingPool(pool string) bool {
-	return strings.Contains(pool, "cog1")
+// This is what a node's role is decided on, and it is deliberately not a pool
+// name: naming a pool here would encode one cluster's vocabulary into the
+// detector, and the next cluster names its pools differently. "Does a job run
+// here right now" is the question that decides whether a card held outside
+// Kubernetes is a conflict or somebody's own machine.
+//
+// A node with no fact at all is treated as a training node: the expensive
+// mistake is staying quiet about a card a job is about to use.
+func nodeRunsTraining(counts map[string]int, node string) bool {
+	n, ok := counts[node]
+	if !ok {
+		return true
+	}
+	return n > 0
+}
+
+// trainingPodCounts indexes this round's per-node job-pod counts.
+func trainingPodCounts(events []*event.Event) map[string]int {
+	out := make(map[string]int, 8)
+	for _, e := range events {
+		if e == nil || e.Metric != MetricNodeTrainingPods {
+			continue
+		}
+		out[e.NodeID] = int(e.Value.Numeric)
+	}
+	return out
 }

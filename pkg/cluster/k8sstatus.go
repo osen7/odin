@@ -258,7 +258,7 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	}
 
 	stats.Pods = len(pods)
-	return append(poolEvents, out...), stats
+	return append(append(poolEvents, nodeTrainingPodEvents(pods, now)...), out...), stats
 }
 
 // trainingPodIdentity decides whether a pod belongs to a training job.
@@ -519,6 +519,38 @@ func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) []*e
 			Metric:   MetricNodePool,
 			Value:    event.Value{Kind: event.ValueText, Text: pool},
 			NodeID:   n.Name,
+		})
+	}
+	return out
+}
+
+// MetricNodeTrainingPods is how many in-scope job pods ran on a node this round.
+//
+// It is what tells a node's role apart without naming any pool: a node with
+// training pods on it is a training node, and a card held outside Kubernetes
+// there is competing with the scheduler. A node with none is somebody's
+// interactive machine, and the same reading is expected.
+const MetricNodeTrainingPods = "node.training_pods"
+
+// nodeTrainingPodEvents publishes the per-node count of job pods.
+func nodeTrainingPodEvents(pods []k8sStatusPod, ts time.Time) []*event.Event {
+	counts := make(map[string]int, 8)
+	for _, p := range pods {
+		if p.pod == nil || p.pod.Spec.NodeName == "" {
+			continue
+		}
+		counts[p.pod.Spec.NodeName]++
+	}
+	out := make([]*event.Event, 0, len(counts))
+	for node, n := range counts {
+		out = append(out, &event.Event{
+			TS:       uint64(ts.UnixMilli()),
+			Kind:     event.KindConfigFact,
+			Source:   "k8s",
+			EntityID: node,
+			Metric:   MetricNodeTrainingPods,
+			Value:    event.Value{Kind: event.ValueNumeric, Numeric: float64(n)},
+			NodeID:   node,
 		})
 	}
 	return out
