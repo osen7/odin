@@ -696,3 +696,85 @@ func TestProcRootOr(t *testing.T) {
 		t.Errorf("procRootOr(%q) = %q, want it unchanged", "/fake/proc", got)
 	}
 }
+
+func TestReadRankFromCmdlineWhenEnvHasNone(t *testing.T) {
+	root := t.TempDir()
+	// The debug nodes run jobs that pass --rank on the command line and export
+	// no RANK at all; before this fallback the binding silently reported -1.
+	dir := writeProc(t, root, 4242, envBlock("CUDA_VISIBLE_DEVICES=0"),
+		"0::/user.slice/user-10010.slice/session-500925.scope\n", "python")
+	writeFile(t, filepath.Join(dir, "cmdline"),
+		[]byte("/usr/bin/python\x00train.py\x00--rank\x0016\x00--start\x00"))
+
+	b, err := Read(root, 4242)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if b.Rank != 16 || b.RankSource != "cmdline" {
+		t.Errorf("rank = %d from %q, want 16 from cmdline", b.Rank, b.RankSource)
+	}
+}
+
+func TestEnvRankWinsOverCmdline(t *testing.T) {
+	root := t.TempDir()
+	// Both present: the environment is authoritative because the launcher set it
+	// for this process, while a flag can be inherited from a template.
+	dir := writeProc(t, root, 4243, envBlock("RANK=3", "LOCAL_RANK=1"), "0::/kubepods.slice/x.scope\n", "python")
+	writeFile(t, filepath.Join(dir, "cmdline"), []byte("python\x00--rank\x0016\x00"))
+
+	b, err := Read(root, 4243)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if b.Rank != 3 || b.RankSource != "env" {
+		t.Errorf("rank = %d from %q, want 3 from env", b.Rank, b.RankSource)
+	}
+}
+
+func TestMalformedCmdlineRankStaysUnknown(t *testing.T) {
+	root := t.TempDir()
+	dir := writeProc(t, root, 4244, envBlock(), "0::/user.slice/x.scope\n", "python")
+	writeFile(t, filepath.Join(dir, "cmdline"), []byte("python\x00train.py\x00--rank\x00abc\x00"))
+
+	b, err := Read(root, 4244)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if b.Rank != -1 || b.RankSource != "" {
+		t.Errorf("rank = %d from %q, want unknown", b.Rank, b.RankSource)
+	}
+}
+
+func TestMissingCmdlineIsNotAnError(t *testing.T) {
+	root := t.TempDir()
+	writeProc(t, root, 4245, envBlock(), "0::/user.slice/x.scope\n", "kworker")
+	if _, err := Read(root, 4245); err != nil {
+		t.Fatalf("a process without cmdline must still read: %v", err)
+	}
+}
+
+func TestParseRankFromCmdline(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		rank      int
+		localRank int
+	}{
+		{"two tokens", []string{"--rank", "16"}, 16, -1},
+		{"equals form", []string{"--rank=7"}, 7, -1},
+		{"local-rank hyphen", []string{"--local-rank", "2"}, -1, 2},
+		{"local_rank underscore", []string{"--local_rank=3"}, -1, 3},
+		{"missing value", []string{"--rank"}, -1, -1},
+		{"next token is a flag", []string{"--rank", "--start"}, -1, -1},
+		{"negative is not a rank", []string{"--rank=-1"}, -1, -1},
+		{"rank zero is a rank", []string{"--rank=0"}, 0, -1},
+		{"absent", []string{"python", "train.py"}, -1, -1},
+		{"unrelated equals arg", []string{"--seed=42", "--mode=loop2"}, -1, -1},
+	}
+	for _, c := range cases {
+		rank, local := parseRankFromCmdline(c.args)
+		if rank != c.rank || local != c.localRank {
+			t.Errorf("%s: got rank=%d local=%d, want %d/%d", c.name, rank, local, c.rank, c.localRank)
+		}
+	}
+}

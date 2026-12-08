@@ -93,6 +93,17 @@ type Binding struct {
 	// kernel truncates it to 15 bytes, and a training launcher can name its
 	// workers anything.
 	Comm string
+
+	// RankSource says where Rank came from: "env" when RANK was in the
+	// environment, "cmdline" when it was read from an argument, empty when
+	// neither had it.
+	//
+	// The distinction matters because the two come from different launch
+	// styles. torchrun exports RANK; a hand-written launcher very often passes
+	// --rank N instead, and a job started that way has no RANK variable at all.
+	// Measured on the debug nodes: the running job passes --rank 16 on the
+	// command line and exports nothing.
+	RankSource string
 }
 
 // ScanStats reports what one Scan did. It exists because Scan skips
@@ -144,6 +155,22 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 	b.Rank = envInt(env, "RANK")
 	b.LocalRank = envInt(env, "LOCAL_RANK")
 	b.WorldSize = envInt(env, "WORLD_SIZE")
+	if b.Rank >= 0 {
+		b.RankSource = "env"
+	} else if rawCmd, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
+		// Fallback, not a preference: when RANK exists it is authoritative
+		// because the launcher set it for this process specifically. A flag can
+		// be inherited by a re-exec or left over from a template, which is why
+		// env wins when both are present. A missing cmdline is normal (kernel
+		// threads) and must not turn a readable process into an error.
+		rank, local := parseRankFromCmdline(splitNUL(rawCmd))
+		if rank >= 0 {
+			b.Rank, b.RankSource = rank, "cmdline"
+		}
+		if b.LocalRank < 0 && local >= 0 {
+			b.LocalRank = local
+		}
+	}
 	b.GPUs, b.GPUStrings = parseCUDAVisibleDevices(env["CUDA_VISIBLE_DEVICES"])
 
 	cg := parseCgroup(string(rawCgroup))
@@ -590,4 +617,52 @@ func isDNS1123Subdomain(s string) bool {
 
 func isLowerAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
+
+// splitNUL splits a /proc/<pid>/cmdline block. Arguments are NUL-separated and
+// the file usually ends with a NUL, which produces one empty trailing element.
+func splitNUL(raw []byte) []string {
+	parts := strings.Split(string(raw), "\x00")
+	out := parts[:0]
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parseRankFromCmdline finds a rank passed as an argument.
+//
+// Both spellings are accepted because both are in use: "--rank 16" (two tokens)
+// and "--rank=16" (one). The same goes for local-rank, with hyphen and
+// underscore, because torchrun's own flag uses a hyphen while several launchers
+// use an underscore.
+//
+// It returns -1 for a value that is missing or not a plain integer. A negative
+// rank is never returned as a rank: the caller uses -1 to mean "unknown", and
+// conflating the two would make a malformed argument look like a real position.
+func parseRankFromCmdline(args []string) (rank, localRank int) {
+	rank, localRank = -1, -1
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, value, hasValue := strings.Cut(arg, "=")
+		switch name {
+		case "--rank", "-rank":
+			if !hasValue && i+1 < len(args) {
+				value, i = args[i+1], i+1
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 0 {
+				rank = n
+			}
+		case "--local-rank", "--local_rank", "-local-rank":
+			if !hasValue && i+1 < len(args) {
+				value, i = args[i+1], i+1
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 0 {
+				localRank = n
+			}
+		}
+	}
+	return rank, localRank
 }
