@@ -743,6 +743,12 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 		RankEvents: 2,
 		PeerFailed: 1,
 		PeerGone:   1,
+		// The same unreadable descriptor directory costs the device read a
+		// process, and it is counted apart from the peer failure because the
+		// two say different things: no peer could be read, and no device could
+		// be. pid 200 exited, and that is churn for both reads rather than a
+		// failure of either.
+		GPUFDFailed: 1,
 		Config: jobconfig.DiscoverStats{
 			Pods:        1,
 			CmdlineGone: 2,
