@@ -167,6 +167,21 @@ type Binding struct {
 	Accelerator     bool
 	AcceleratorKind string
 
+	// User is the account name the process runs as, and UserSource says how it
+	// was derived: "home" from the last element of HOME (verified by checking
+	// that the directory is owned by this uid), "env" from USER or LOGNAME, or
+	// empty when neither was usable.
+	//
+	// It is derived, not looked up. On this platform accounts come from LDAP
+	// through SSSD (`passwd: files systemd sss`), so /etc/passwd does not
+	// contain most users and a container cannot query NSS at all. The
+	// environment is the only source the agent has, and it can be stale after a
+	// setuid: measured on one node, a process running as uid 103 carried
+	// USER=root inherited from the shell that started it. The ownership check
+	// on HOME is what keeps that case from being reported as the wrong person.
+	User       string
+	UserSource string
+
 	// RankSource says where Rank came from: "env" when RANK was in the
 	// environment, "cmdline" when it was read from an argument, empty when
 	// neither had it.
@@ -296,6 +311,8 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 	// terminator: the name itself may contain spaces and parentheses, and a
 	// general TrimSpace would silently alter it.
 	b.Comm = strings.TrimSuffix(string(rawComm), "\n")
+
+	b.User, b.UserSource = userFromEnv(env, b.UID)
 	return b, nil
 }
 
@@ -972,4 +989,47 @@ func acceleratorFromEnv(env map[string]string) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// userFromEnv derives the account name from the process environment.
+//
+// HOME's last element is preferred because a login sets it and it is the
+// platform's layout (HOME=/xj-home/<group>/<user>). It is only trusted when the
+// directory is owned by the same uid, which filters out a HOME inherited across
+// a setuid. USER and LOGNAME are the fallback even though they are the weaker
+// signal: a process that dropped privileges keeps the name of whoever started
+// it.
+//
+// Nothing here consults NSS. The agent runs in a container, the cluster resolves
+// accounts through SSSD, and /etc/passwd does not list ordinary users.
+func userFromEnv(env map[string]string, uid int) (string, string) {
+	if home := env["HOME"]; home != "" {
+		cleaned := strings.TrimSuffix(home, "/")
+		if name := cleaned[strings.LastIndexByte(cleaned, '/')+1:]; name != "" &&
+			!strings.ContainsAny(name, " \t") && homeOwnedBy(home, uid) {
+			return name, "home"
+		}
+	}
+	for _, k := range []string{"USER", "LOGNAME"} {
+		if v := env[k]; v != "" && v != "root" || (v == "root" && uid == 0) {
+			return v, "env"
+		}
+	}
+	return "", ""
+}
+
+// homeOwnedBy reports whether path exists and is owned by uid.
+func homeOwnedBy(path string, uid int) bool {
+	if uid < 0 {
+		return false
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return int(sys.Uid) == uid
 }

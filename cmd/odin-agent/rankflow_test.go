@@ -1042,3 +1042,33 @@ func TestFactSource_SkipsProcessesWithoutAccelerators(t *testing.T) {
 		t.Errorf("rank = %v, want 1", ranks[0].Value.Numeric)
 	}
 }
+
+func TestFactSource_EmitsOneUserFactPerEntity(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	// Two ranks of one job: the same account must not produce two facts.
+	for _, pid := range []uint32{100, 101} {
+		addProc(t, proc, pid, envBlock(
+			"RANK="+strconv.Itoa(int(pid-100)),
+			"CUDA_VISIBLE_DEVICES=0",
+			"USER=someone",
+		), namedPodCgroup(testPodUIDSystemd, "bt-job-0"), "python3\n")
+	}
+	events, stats := newFactSource("node-a", root).collect(1000)
+
+	var users []*event.Event
+	for _, e := range events {
+		if e.Metric == "user" {
+			users = append(users, e)
+		}
+	}
+	if len(users) != 1 {
+		t.Fatalf("user facts = %d, want 1 per entity", len(users))
+	}
+	if users[0].Value.Text != "someone" || users[0].Kind != event.KindConfigFact {
+		t.Errorf("user fact = %+v, want text someone", users[0].Value)
+	}
+	if stats.UserEvents != 1 {
+		t.Errorf("UserEvents = %d, want 1", stats.UserEvents)
+	}
+}

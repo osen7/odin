@@ -215,6 +215,9 @@ type hostAcceleratorProcess struct {
 	entity string
 	pids   []uint32
 	event  *event.Event
+	// user is the account name the agent derived from the process
+	// environment, when it could. Empty means it could not.
+	user string
 }
 
 // hostProcessKey deduplicates the facts one host job reports: a rank and a
@@ -355,6 +358,18 @@ func gpuDeviceName(entityID string) string {
 func collectHostAcceleratorProcesses(events []*event.Event) map[string][]*hostAcceleratorProcess {
 	byNode := make(map[string][]*hostAcceleratorProcess)
 	index := make(map[hostProcessKey]*hostAcceleratorProcess)
+	// Account names arrive as their own fact, possibly in a different order
+	// than the rank/device facts, so they are indexed first and attached
+	// during the walk.
+	users := make(map[hostProcessKey]string)
+	for _, e := range events {
+		if e == nil || e.NodeID == "" || !strings.HasPrefix(e.EntityID, "host:") {
+			continue
+		}
+		if e.Metric == "user" && e.Value.Text != "" {
+			users[hostProcessKey{node: e.NodeID, entity: e.EntityID}] = e.Value.Text
+		}
+	}
 
 	for _, e := range events {
 		if e == nil || e.NodeID == "" || !strings.HasPrefix(e.EntityID, "host:") {
@@ -389,6 +404,9 @@ func collectHostAcceleratorProcesses(events []*event.Event) map[string][]*hostAc
 		if e.PID != 0 && !containsPID(p.pids, e.PID) {
 			p.pids = append(p.pids, e.PID)
 		}
+		if u := users[key]; u != "" {
+			p.user = u
+		}
 	}
 
 	for node := range byNode {
@@ -406,12 +424,18 @@ func collectHostAcceleratorProcesses(events []*event.Event) map[string][]*hostAc
 // entity and each of its processes that read an accelerator. A fact without a
 // pid yields the entity alone rather than a fabricated process id.
 func (p *hostAcceleratorProcess) labels() []string {
+	// The account name is what an operator acts on; the entity carries the uid
+	// because that is the stable identifier. Both are printed for that reason.
+	who := p.entity
+	if p.user != "" {
+		who = p.user + " " + p.entity
+	}
 	if len(p.pids) == 0 {
-		return []string{p.entity}
+		return []string{who}
 	}
 	out := make([]string, 0, len(p.pids))
 	for _, pid := range p.pids {
-		out = append(out, fmt.Sprintf("%s (pid %d)", p.entity, pid))
+		out = append(out, fmt.Sprintf("%s (pid %d)", who, pid))
 	}
 	return out
 }

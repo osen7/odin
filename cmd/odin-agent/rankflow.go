@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -127,6 +128,7 @@ type factStats struct {
 	Unreadable int    `json:"unreadable"`
 	Gone       int    `json:"gone"`
 	KThreads   int    `json:"kthread"`
+	UserEvents int    `json:"user_events"`
 	Truncated  int    `json:"truncated"`
 	ScanError  string `json:"scan_error,omitempty"`
 
@@ -301,6 +303,9 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// the device read never has to name a process a second time and cannot
 	// disagree with the rank fact about who the process is.
 	devTargets := make([]devTarget, 0, len(bindings))
+	// One account name per entity, not per process: a job runs eight ranks as
+	// the same user, and repeating the fact eight times per round is noise.
+	users := make(map[string]userFact, 8)
 	for _, b := range bindings {
 		// Only processes started in an accelerator context are training jobs.
 		// A node carries a few thousand other processes -- pytest runs, shells,
@@ -350,6 +355,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			// node's device picture is partial rather than that this process
 			// holds nothing.
 			stats.GPUOwnerTruncated++
+		}
+
+		if b.User != "" {
+			if _, seen := users[entity]; !seen {
+				users[entity] = userFact{name: b.User, source: b.UserSource, pid: b.PID, podName: b.PodName, podUID: b.PodUID}
+			}
 		}
 
 		if b.Rank < 0 {
@@ -454,6 +465,7 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	cfgEvents, cfgStats := f.config.collect(ts, cfgTargets)
 	stats.Config = cfgStats
 	out = append(out, cfgEvents...)
+	out = append(out, userEvents(ts, users, f.nodeName, &stats)...)
 
 	return out, stats
 }
@@ -691,4 +703,49 @@ func factEntity(b rankinfo.Binding) string {
 // consumer of a rank's peers correlate two events.
 func peerCountMetric(ip string) string {
 	return "peer_count/" + ip
+}
+
+// userFact is one entity's account name, recorded once per round.
+type userFact struct {
+	name    string
+	source  string
+	pid     uint32
+	podName string
+	podUID  string
+}
+
+// userEvents renders one fact per entity, in sorted order so a test can compare
+// the slice without depending on map iteration.
+//
+// The name travels as its own fact rather than inside the entity because the
+// entity has to stay stable: a uid does not change, an account name can be
+// renamed, and every historical entity string would break with it.
+func userEvents(ts uint64, users map[string]userFact, node string, stats *factStats) []*event.Event {
+	if len(users) == 0 {
+		return nil
+	}
+	entities := make([]string, 0, len(users))
+	for e := range users {
+		entities = append(entities, e)
+	}
+	sort.Strings(entities)
+
+	out := make([]*event.Event, 0, len(entities))
+	for _, e := range entities {
+		u := users[e]
+		out = append(out, &event.Event{
+			TS:       ts,
+			Kind:     event.KindConfigFact,
+			Source:   "procfs",
+			EntityID: e,
+			Metric:   "user",
+			Value:    event.Value{Kind: event.ValueText, Text: u.name},
+			NodeID:   node,
+			PID:      u.pid,
+			PodName:  u.podName,
+			PodUID:   u.podUID,
+		})
+	}
+	stats.UserEvents = len(out)
+	return out
 }

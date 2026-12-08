@@ -439,3 +439,36 @@ func TestGPUUnattributed_StateIsBounded(t *testing.T) {
 			got, maxGPUUnattributedPairs)
 	}
 }
+
+func TestGPUUnattributedNamesTheHolderAccount(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	var scenes []*Scene
+	for round := 0; round < 2; round++ {
+		events := []*event.Event{
+			testFBUsed(uint64(round), gpuTestNode, 0, 92.5*testGiB, "", ""),
+			{
+				TS: uint64(round), Kind: event.KindConfigFact, Source: "procfs",
+				EntityID: "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh",
+				Metric:   "user", Value: event.Value{Kind: event.ValueText, Text: "fyyuan"},
+				NodeID: gpuTestNode, PID: 277533,
+			},
+			{
+				TS: uint64(round), Kind: event.KindConfigFact, Source: "procfs",
+				EntityID: "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh",
+				Metric:   "rank", Value: event.Value{Kind: event.ValueNumeric, Numeric: 0},
+				NodeID: gpuTestNode, PID: 277533,
+			},
+		}
+		scenes = d.Detect(events, nil)
+	}
+	if len(scenes) != 1 {
+		t.Fatalf("scenes = %d, want 1", len(scenes))
+	}
+	joined := strings.Join(scenes[0].Detail, "\n")
+	if !strings.Contains(joined, "fyyuan") {
+		t.Errorf("Detail does not name the account:\n%s", joined)
+	}
+	if !strings.Contains(joined, "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh") {
+		t.Errorf("Detail does not keep the entity:\n%s", joined)
+	}
+}

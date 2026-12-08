@@ -986,3 +986,34 @@ func TestScanCountsKernelThreadsSeparately(t *testing.T) {
 		t.Errorf("bindings = %d, want 1", len(bindings))
 	}
 }
+
+func TestUserFromEnv(t *testing.T) {
+	home := t.TempDir() // owned by the uid running the tests
+	name := filepath.Base(home)
+	self := os.Getuid()
+
+	got, src := userFromEnv(map[string]string{"HOME": home}, self)
+	if got != name || src != "home" {
+		t.Errorf("HOME-owned: got %q/%q, want %q/home", got, src, name)
+	}
+
+	// A different uid means the HOME was inherited, not earned.
+	got, src = userFromEnv(map[string]string{"HOME": home, "USER": "someone"}, self+1)
+	if got != "someone" || src != "env" {
+		t.Errorf("foreign HOME: got %q/%q, want someone/env", got, src)
+	}
+
+	// USER=root on a non-root process is the case measured on a real node: a
+	// process running as uid 103 carried USER=root from the shell that started
+	// it. Reporting "root" there would name the wrong account.
+	if got, _ := userFromEnv(map[string]string{"USER": "root"}, 103); got != "" {
+		t.Errorf("USER=root on uid 103: got %q, want empty", got)
+	}
+	if got, _ := userFromEnv(map[string]string{"HOME": home, "USER": "root"}, 0); got != name {
+		t.Errorf("root's own HOME: got %q, want %q", got, name)
+	}
+
+	if got, src := userFromEnv(nil, self); got != "" || src != "" {
+		t.Errorf("empty env: got %q/%q, want empty", got, src)
+	}
+}
