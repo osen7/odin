@@ -68,6 +68,12 @@ type factSource struct {
 	// round already produced. It keeps its own cache, so a pod is read once and
 	// its facts are re-published every round after that.
 	config *configSource
+
+	// vm is this round's bounded aggregate for pkg/vmexport. collect replaces
+	// it wholesale every round rather than clearing it, so a snapshot already
+	// handed to the exporter keeps pointing at the previous round's maps and
+	// cannot be changed underneath a POST.
+	vm vmFacts
 }
 
 // newFactSource roots the reads at the host's procfs, derived from -sys-root.
@@ -84,6 +90,10 @@ func newFactSource(node, sysRoot string) *factSource {
 		maxProcs: maxFactProcsPerRound,
 		maxPeers: maxPeersPerProc,
 		config:   newConfigSource(node, sysRoot),
+		vm: vmFacts{
+			users:   make(map[string]int, 8),
+			devices: make(map[string]int, 8),
+		},
 	}
 }
 
@@ -276,6 +286,14 @@ func (s factStats) String() string {
 func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	var stats factStats
 
+	// Fresh maps per round. The previous snapshot may still be in flight in
+	// the exporter, and replacing the maps is what keeps that request's view
+	// immutable.
+	f.vm = vmFacts{
+		users:   make(map[string]int, 8),
+		devices: make(map[string]int, 8),
+	}
+
 	bindings, scan, err := rankinfo.ScanWithStats(f.procRoot)
 	if err != nil {
 		// The proc table itself is unreadable — a missing mount, not a
@@ -316,6 +334,14 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			continue
 		}
 		stats.GPUProcs++
+		// The account is counted here, before host identity is attempted: a
+		// process Odin cannot name as a job is still an accelerator process
+		// running as someone, and "which account" is the question this
+		// aggregate exists to answer. A process with no readable account is
+		// left out rather than assigned a made-up one.
+		if b.User != "" {
+			f.vm.users[b.User]++
+		}
 		// entity is the identity the facts will carry. A pod process keeps
 		// the old pod-name-or-pid entity; a host process gets the stable
 		// hostjob entity, and is skipped when no rule can name it.

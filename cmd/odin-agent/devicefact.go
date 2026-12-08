@@ -183,6 +183,10 @@ func (f *factSource) deviceEvents(ts uint64, targets []devTarget, fds fdRead, st
 
 		stats.GPUOwnerProcs++
 		for _, device := range devices {
+			// One holder per process. flow deduplicates a device opened twice
+			// by the same process, so this counts processes, matching the
+			// number of gpu_device facts this loop emits.
+			f.vm.devices[device]++
 			out = append(out, &event.Event{
 				TS:       ts,
 				Kind:     event.KindConfigFact,
