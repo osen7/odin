@@ -554,6 +554,13 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 		})
 
 	case incident.Resolve:
+		if ch.Name == "" {
+			// The condition ended before the throttle let it be created. There
+			// is no object to resolve, and the tracker must forget the key or
+			// it will try to patch a nameless object every tick.
+			tracker.Forget(ch.Key)
+			return
+		}
 		log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times)",
 			ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations)
 		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
