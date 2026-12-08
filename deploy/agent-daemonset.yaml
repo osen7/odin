@@ -117,6 +117,12 @@ spec:
         - name: host-sys
           mountPath: /host/sys
           readOnly: true
+          # tracefs 在宿主上是 /sys/kernel/tracing 的一个挂载点。默认的 hostPath
+          # 只绑定目录本身,不传递它下面的子挂载,容器里看到的会是一个空目录。
+          # eBPF 探针要从 .../events/<group>/<name>/id 取 tracepoint id,拿不到就
+          # attach 不上。HostToContainer 让子挂载对容器可见,且容器内的 mount
+          # 不会传播回宿主(单向),只读语义不变。
+          mountPropagation: HostToContainer
         - name: host-proc
           mountPath: /host/proc
           readOnly: true
