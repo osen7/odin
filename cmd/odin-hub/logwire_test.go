@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -369,6 +370,86 @@ func TestTrainingLogPipelineProducesIncident(t *testing.T) {
 	}
 }
 
+// The whole stall path: a job writes steps, then stops, while discovery keeps
+// seeing it active. That is the NCCL-barrier case no step-window detector can
+// report, because there is no new step to feed it.
+func TestTrainingLogPipelineStallProducesIncident(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	gaps := make([]time.Duration, 10)
+	for i := range gaps {
+		gaps[i] = time.Second
+	}
+
+	fakeES := &fakeTrainingES{docs: stepLogDocs(base, "sid-a", gaps)}
+	srv := newFakeTrainingES(t, fakeES)
+
+	k8s := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK},
+		trainingJob(testPyTorchGVK, "train-1", map[string]string{"ky-sid": "sid-a"}, nil, nil))
+
+	p := newTrainingLogPipeline(k8s, trainingLogConfig{
+		url: srv.URL, index: "test-index", window: time.Hour, maxDocs: 20000,
+	})
+	if p == nil {
+		t.Fatal("complete configuration produced a nil pipeline")
+	}
+	now := base.Add(time.Hour)
+	p.now = func() time.Time { return now }
+
+	tracker := incident.NewTracker()
+	scrapers := []scraper{{"training-log", p.scrape}}
+	detectors := newDetectors()
+	topo := &topology.Index{}
+	cycle := func() {
+		t.Helper()
+		if err := runDetection(context.Background(), k8s, scrapers, detectors, topo, tracker); err != nil {
+			t.Fatalf("runDetection: %v", err)
+		}
+	}
+
+	// The first cycle has the step series, so nothing is stalled.
+	cycle()
+	if n := tracker.Live(); n != 0 {
+		t.Fatalf("a job that is stepping produced %d live condition(s)", n)
+	}
+
+	// Then the trainer goes silent. The documents are gone from Elasticsearch,
+	// but discovery still lists the job, which is the whole signal.
+	fakeES.mu.Lock()
+	fakeES.docs = nil
+	fakeES.mu.Unlock()
+	now = now.Add(11 * time.Minute)
+	cycle()
+
+	list := &v1alpha1.IncidentList{}
+	if err := k8s.List(context.Background(), list); err != nil {
+		t.Fatalf("list incidents: %v", err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("incidents = %d, want 1: %+v", len(list.Items), list.Items)
+	}
+	inc := &list.Items[0]
+	if inc.Spec.Scene != detector.SceneTrainingStalled {
+		t.Errorf("scene = %q, want %q", inc.Spec.Scene, detector.SceneTrainingStalled)
+	}
+	if inc.Spec.Subject != "sid-a" {
+		t.Errorf("subject = %q, want sid-a", inc.Spec.Subject)
+	}
+	if inc.Spec.Severity != string(event.SeverityCritical) {
+		t.Errorf("severity = %q, want critical", inc.Spec.Severity)
+	}
+	// The evidence is the last step (no longer in any scrape window) and this
+	// round's heartbeat. One source alone explains half the conclusion.
+	if len(inc.Spec.Evidence) != 2 {
+		t.Fatalf("evidence = %d entries, want 2: %+v", len(inc.Spec.Evidence), inc.Spec.Evidence)
+	}
+	if got := inc.Spec.Evidence[0].Metric; got != detector.MetricStepDuration {
+		t.Errorf("evidence[0].metric = %q, want %q", got, detector.MetricStepDuration)
+	}
+	if got := inc.Spec.Evidence[1].Metric; got != detector.MetricJobActive {
+		t.Errorf("evidence[1].metric = %q, want %q", got, detector.MetricJobActive)
+	}
+}
+
 // One job's query failing loses that job's window and nothing else.
 func TestTrainingLogPipelineSkipsOnlyFailedSID(t *testing.T) {
 	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
@@ -395,16 +476,128 @@ func TestTrainingLogPipelineSkipsOnlyFailedSID(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed sid query was not reported")
 	}
-	if len(events) == 0 {
-		t.Fatal("sid-a's events were dropped with sid-b's failure")
-	}
+
+	// Discovery succeeded, so both jobs still get a heartbeat even though one
+	// job's logs are unreadable. A failed query means "no logs", not "no job".
+	var heartbeats, stepEvents int
 	for _, ev := range events {
-		if ev.EntityID != "sid-a" {
-			t.Errorf("event entity = %q, want only sid-a", ev.EntityID)
+		if ev.Metric == detector.MetricJobActive {
+			heartbeats++
+			if ev.EntityID != "sid-a" && ev.EntityID != "sid-b" {
+				t.Errorf("heartbeat entity = %q, want sid-a or sid-b", ev.EntityID)
+			}
+			continue
 		}
+		stepEvents++
+		if ev.EntityID != "sid-a" {
+			t.Errorf("log event entity = %q, want only sid-a", ev.EntityID)
+		}
+	}
+	if heartbeats != 2 {
+		t.Errorf("heartbeats = %d, want 2 (one per discovered sid)", heartbeats)
+	}
+	if stepEvents == 0 {
+		t.Fatal("sid-a's events were dropped with sid-b's failure")
 	}
 	if got := fakeES.queryCount(); got != 2 {
 		t.Errorf("ES queries = %d, want 2", got)
+	}
+}
+
+// Every discovered sid gets one job.active event per round, carrying this
+// round's time and a numeric 1. A duplicate sid across CRD families is one
+// job, not two heartbeats.
+func TestTrainingLogPipelineEmitsJobActivePerSID(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	srv := newFakeTrainingES(t, &fakeTrainingES{})
+
+	k8s := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK, testRayGVK},
+		trainingJob(testPyTorchGVK, "pt-a", map[string]string{"ky-sid": "sid-a"}, nil, nil),
+		trainingJob(testRayGVK, "ray-a", map[string]string{"ky-sid": "sid-a"}, nil, nil),
+		trainingJob(testPyTorchGVK, "pt-b", map[string]string{"ky-sid": "sid-b"}, nil, nil))
+
+	p := newTrainingLogPipeline(k8s, trainingLogConfig{
+		url: srv.URL, index: "test-index", window: time.Hour, maxDocs: 20000,
+	})
+	if p == nil {
+		t.Fatal("complete configuration produced a nil pipeline")
+	}
+	p.now = func() time.Time { return base }
+
+	events, err := p.scrape(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("scrape: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2 heartbeats and nothing else: %+v", len(events), events)
+	}
+
+	bySID := make(map[string]*event.Event, 2)
+	for _, ev := range events {
+		if ev.Metric != detector.MetricJobActive {
+			t.Errorf("event metric = %q, want %q", ev.Metric, detector.MetricJobActive)
+		}
+		if ev.Kind != event.KindProcessState {
+			t.Errorf("event kind = %q, want %q", ev.Kind, event.KindProcessState)
+		}
+		if ev.Source != heartbeatSource {
+			t.Errorf("event source = %q, want %q", ev.Source, heartbeatSource)
+		}
+		if ev.Value.Kind != event.ValueNumeric || ev.Value.Numeric != 1 {
+			t.Errorf("event value = %+v, want numeric 1", ev.Value)
+		}
+		if want := uint64(base.UnixMilli()); ev.TS != want {
+			t.Errorf("event TS = %d, want this round's %d", ev.TS, want)
+		}
+		if _, dup := bySID[ev.EntityID]; dup {
+			t.Errorf("sid %q got more than one heartbeat", ev.EntityID)
+		}
+		bySID[ev.EntityID] = ev
+	}
+	for _, sid := range []string{"sid-a", "sid-b"} {
+		if _, ok := bySID[sid]; !ok {
+			t.Errorf("no heartbeat for %s", sid)
+		}
+	}
+}
+
+// failingListClient fails every List the way an unreachable API server does.
+type failingListClient struct {
+	client.Client
+}
+
+func (failingListClient) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("api server unavailable")
+}
+
+// Discovery failure is not "no jobs running": the round publishes no heartbeat
+// at all, so nothing downstream can mistake the outage for an empty cluster.
+func TestTrainingLogPipelineEmitsNoHeartbeatOnDiscoveryFailure(t *testing.T) {
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	fakeES := &fakeTrainingES{}
+	srv := newFakeTrainingES(t, fakeES)
+
+	healthy := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK},
+		trainingJob(testPyTorchGVK, "pt-a", map[string]string{"ky-sid": "sid-a"}, nil, nil))
+
+	p := newTrainingLogPipeline(healthy, trainingLogConfig{
+		url: srv.URL, index: "test-index", window: time.Hour, maxDocs: 20000,
+	})
+	if p == nil {
+		t.Fatal("complete configuration produced a nil pipeline")
+	}
+	p.now = func() time.Time { return base }
+	p.k8s = failingListClient{Client: healthy}
+
+	events, err := p.scrape(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("a discovery failure is skipped, not returned as a scrape error: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events = %d, want 0 on a failed discovery: %+v", len(events), events)
+	}
+	if got := fakeES.queryCount(); got != 0 {
+		t.Errorf("ES queries = %d, want 0 without a sid", got)
 	}
 }
 
@@ -421,7 +614,9 @@ func (d *recordingDetector) Detect(events []*event.Event, _ *topology.Index) []*
 }
 
 // Elasticsearch being down must not stop the DCGM/agent path, which feeds the
-// same detector list through the same allEvents slice.
+// same detector list through the same allEvents slice. It also must not erase
+// the job: discovery runs before the query, so the round still carries one
+// job.active heartbeat even though no log line was fetched.
 func TestTrainingLogFailureDoesNotStopOtherScrapers(t *testing.T) {
 	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	srv := newFakeTrainingES(t, &fakeTrainingES{status: http.StatusInternalServerError})
@@ -449,8 +644,8 @@ func TestTrainingLogFailureDoesNotStopOtherScrapers(t *testing.T) {
 		[]detector.Detector{rec}, &topology.Index{}, incident.NewTracker()); err != nil {
 		t.Fatalf("runDetection: %v", err)
 	}
-	if rec.events != 1 {
-		t.Fatalf("detector saw %d events, want the 1 from the healthy scraper", rec.events)
+	if rec.events != 2 {
+		t.Fatalf("detector saw %d events, want 2: the DCGM event plus the job.active heartbeat", rec.events)
 	}
 }
 
@@ -463,6 +658,7 @@ func TestNewDetectorsCoversTrainingLogPath(t *testing.T) {
 	}
 	for _, want := range []string{
 		"step_time",
+		"training_stalled",
 		detector.SceneRLDivergence,
 		detector.SceneRLRewardSaturation,
 		detector.SceneRLPhaseImbalance,
@@ -471,5 +667,11 @@ func TestNewDetectorsCoversTrainingLogPath(t *testing.T) {
 		if !have[want] {
 			t.Errorf("detector %q is not in the hub's list", want)
 		}
+	}
+	// log_pattern consumed training_step_last, which no binary produces. It
+	// was removed rather than left in the list where silence looked like
+	// coverage. Keep it removed.
+	if have["log_pattern"] {
+		t.Error("log_pattern is registered again, but nothing produces training_step_last")
 	}
 }

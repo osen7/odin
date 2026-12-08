@@ -204,10 +204,6 @@ func newDetectors() []detector.Detector {
 		// sysfs. A port at 25% of peer median is the early warning that training
 		// will degrade before it crashes.
 		&detector.ThroughputMonitor{},
-		// Training progress monitoring: parse training logs for step numbers,
-		// detect hung/slow ranks without NCCL instrumentation (Megatrace-inspired,
-		// but non-invasive: read logs from /var/log/containers, no patching).
-		&detector.LogPatternDetector{},
 		// Consumers of the Elasticsearch training-log path. StepTimeDetector
 		// reads the step_duration_ms series logpipe derives from consecutive
 		// step timestamps; the four RL detectors read the rl./perf./pipe./seq.*
@@ -215,6 +211,13 @@ func newDetectors() []detector.Detector {
 		// events, which costs nothing and keeps the list independent of how
 		// the hub was configured.
 		&detector.StepTimeDetector{},
+		// The one detector that does not need a new step to speak. It joins
+		// logwire's job.active heartbeat with the sid's step_duration_ms
+		// history, so a job that stopped producing steps (NCCL barrier, hung
+		// collective) is reported instead of looking like a quiet window. It
+		// keeps per-sid state across cycles, so it is constructed once here
+		// with the other detectors rather than per tick.
+		&detector.TrainingStalledDetector{},
 		&detector.RLDivergenceDetector{},
 		&detector.RLRewardSaturationDetector{},
 		&detector.RLPhaseImbalanceDetector{},

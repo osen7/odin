@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/cluster"
+	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/logpipe"
 	"github.com/osen7/odin/pkg/topology"
@@ -49,6 +50,11 @@ const (
 	// into these variables.
 	esUserEnv = "ODIN_ES_USER"
 	esPassEnv = "ODIN_ES_PASS"
+
+	// heartbeatSource is Event.Source for the job.active heartbeat. It names
+	// the component that observed the job's existence, not the trainer: the
+	// trainer is silent by definition when this event matters.
+	heartbeatSource = "odin-hub"
 )
 
 var (
@@ -124,7 +130,10 @@ type trainingLogPipeline struct {
 //
 // The nil return is the off switch: the caller appends a scraper only for a
 // non-nil pipeline, so nothing in the detection loop needs to know that this
-// source exists when it is disabled.
+// source exists when it is disabled. It also switches off job discovery, and
+// with it the job.active heartbeat: a hub that cannot see the API objects has
+// no authority to say a job is running, and a liveness signal invented from
+// nothing would make the stall detector's silence look like coverage.
 func newTrainingLogPipeline(k8s client.Client, cfg trainingLogConfig) *trainingLogPipeline {
 	if reason := cfg.disabledReason(); reason != "" {
 		log.Printf("training-log pipeline disabled: %s", reason)
@@ -171,6 +180,20 @@ func newTrainingLogPipeline(k8s client.Client, cfg trainingLogConfig) *trainingL
 // job whose query times out loses its own window and nothing else. It also
 // keeps the ES query's terms clause to one value, which is the shape that
 // index was measured against.
+//
+// Every sid discovery returned also gets a job.active heartbeat, and it is
+// emitted before the first query. A job blocked in a collective writes no
+// training lines, so on the log path it is indistinguishable from a job that
+// does not exist; the heartbeat is the one fact the hub holds independently of
+// the trainer's output. It is produced here, next to discovery, because that is
+// where "active" is defined: a scraper that read Elasticsearch cannot invent
+// liveness it never observed.
+//
+// Two rounds deliberately produce no heartbeat. With no pipeline (no -es-url)
+// the scrape is not registered at all: without discovery the hub has no
+// authority to call any job active. A failed discovery returns before the loop:
+// "unknown" must not be published as "not running", or the stall detector would
+// see every job disappear during a list outage.
 func (p *trainingLogPipeline) scrape(ctx context.Context, _ *topology.Index) ([]*event.Event, error) {
 	now := p.now().UTC()
 	from := now.Add(-p.window)
@@ -188,9 +211,16 @@ func (p *trainingLogPipeline) scrape(ctx context.Context, _ *topology.Index) ([]
 		return nil, nil
 	}
 
+	// One heartbeat per sid, before any query: a failed query means "this job's
+	// logs are unreadable", not "this job ended".
+	out := make([]*event.Event, 0, len(jobs.sids))
+	for _, sid := range jobs.sids {
+		out = append(out, jobActiveEvent(sid, now))
+	}
+
 	var (
-		out    []*event.Event
-		failed int
+		fetched int
+		failed  int
 	)
 	for _, sid := range jobs.sids {
 		events, err := p.pipe.Run(ctx, sid, []string{sid}, from, now)
@@ -199,17 +229,35 @@ func (p *trainingLogPipeline) scrape(ctx context.Context, _ *topology.Index) ([]
 			log.Printf("training-log: sid %s: %v", sid, err)
 			continue
 		}
+		fetched += len(events)
 		out = append(out, events...)
 	}
 
-	log.Printf("training-log: %d active job(s) (%d without a sid), %d sid(s), %d event(s), %d query failure(s) (window %s..%s)",
-		jobs.objects, jobs.noSID, len(jobs.sids), len(out), failed,
+	log.Printf("training-log: %d active job(s) (%d without a sid), %d sid(s), %d heartbeat(s) + %d log event(s), %d query failure(s) (window %s..%s)",
+		jobs.objects, jobs.noSID, len(jobs.sids), len(jobs.sids), fetched, failed,
 		from.Format(time.RFC3339), now.Format(time.RFC3339))
 
 	if failed > 0 {
 		return out, fmt.Errorf("%d of %d sid queries failed", failed, len(jobs.sids))
 	}
 	return out, nil
+}
+
+// jobActiveEvent is the hub's liveness heartbeat for one discovered job.
+//
+// Value is 1 and the metric is the wire name TrainingStalledDetector consumes.
+// TS is this round's time, not the job's last log timestamp: the heartbeat says
+// "discovery saw it active now", which is exactly the fact a stalled job's
+// silent log cannot provide.
+func jobActiveEvent(sid string, now time.Time) *event.Event {
+	return &event.Event{
+		TS:       uint64(now.UnixMilli()),
+		Kind:     event.KindProcessState,
+		Source:   heartbeatSource,
+		EntityID: sid,
+		Metric:   detector.MetricJobActive,
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: 1},
+	}
 }
 
 // trainingJobCRDs lists the two CRD families a training job is submitted as.

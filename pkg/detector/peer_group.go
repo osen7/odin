@@ -10,10 +10,9 @@ import (
 
 // Peer grouping: which ranks of a job are actually comparable to each other.
 //
-// Both PeerDeviationDetector and LogPatternDetector need the same thing — a set
-// of ranks whose expected cost is identical, so that one of them reading
-// differently is a fault and not a job's own structure. Neither needs to know
-// what the structure is *called*.
+// PeerDeviationDetector needs a set of ranks whose expected cost is identical,
+// so that one of them reading differently is a fault and not a job's own
+// structure. It does not need to know what that structure is *called*.
 //
 // The obvious way to get that set is to ask the platform for the parallelism
 // layout and divide the ranks by it. That does not work. On this cluster the
@@ -234,12 +233,10 @@ func groupOneWorkload(events []*event.Event) behaviorGroups {
 
 	// One component means the job is homogeneous, and "everyone is one group" is
 	// the same statement as "I found no subdivision". Returning the same empty
-	// value for both is not a shortcut: it keeps every caller from having to ask
+	// value for both is not a shortcut: it keeps the caller from having to ask
 	// whether its group id is meaningful. peer_deviation would otherwise print
 	// "peers sharing this rank's measured workload, not the whole job" about a
-	// group that is exactly the whole job, and log_pattern would claim a measured
-	// grouping it did not measure, suppressing the declared-parallelism fallback
-	// that is strictly better informed than a single instant of uniform counters.
+	// group that is exactly the whole job.
 	//
 	// A homogeneous snapshot is also weak evidence: ranks in different TP groups
 	// of the same step look identical, so uniformity does not prove DP-only.
