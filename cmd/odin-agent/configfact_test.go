@@ -169,6 +169,43 @@ func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
 	}
 }
 
+// A host job's config is read through the same collection path a pod's is.
+// This is the wiring test: rankflow has to hand jobconfig the hostjob entity
+// it derived, or the read never happens (the old code dropped every binding
+// with no pod UID before it reached the discoverer).
+func TestFactSource_HostJobConfigFacts(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "python\n", testHostCwd,
+		"/usr/bin/timeout", "4500s", "bash",
+		"/xj-home/user/job-1/entry.sh")
+	writeFile(t, filepath.Join(dir, "root", "xj-home", "user", "job-1",
+		"run", ".hydra", "config.yaml"), agentHydraConfig)
+
+	events, stats := newFactSource("node-a", root).collect(1)
+
+	cfgs := configKindEvents(events)
+	if len(cfgs) != 10 {
+		t.Fatalf("host config facts = %d, want 10: %v", len(cfgs), cfgs)
+	}
+	wantEntity := "host:10010:/xj-home/user/job-1/entry.sh"
+	for _, e := range cfgs {
+		if e.EntityID != wantEntity {
+			t.Errorf("%s entity = %q, want %q", e.Metric, e.EntityID, wantEntity)
+		}
+		if e.PodUID != "" || e.PodName != "" {
+			t.Errorf("%s carries pod identity %q/%q", e.Metric, e.PodName, e.PodUID)
+		}
+		if e.PID != 500 || e.NodeID != "node-a" {
+			t.Errorf("%s attribution = pid %d node %q", e.Metric, e.PID, e.NodeID)
+		}
+	}
+	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != 10 {
+		t.Errorf("config stats = %s, want one host job read with 10 facts", stats.Config)
+	}
+}
+
 // A launcher with no config file on disk must not take the rank and peer facts
 // with it, and the skip must be visible as counters rather than as a failed
 // round.

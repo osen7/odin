@@ -28,23 +28,24 @@ import (
 // the kernel's own answer: it is a magic symlink to that process's root, so
 // <procroot>/<pid>/root<runroot>/run/.hydra/config.yaml resolves inside the
 // container's mount namespace, using the container's paths, without a mount
-// and without a socket to anything.
+// and without a socket to anything. For a job that runs directly on the node,
+// the same symlink is "/" and the path is the host's, which is the other half
+// of the coverage: the node's jobs are not all pods.
 //
 // # What it costs the job
 //
 // One open, a couple of stats and a read of a file the job wrote itself, once
-// per pod, plus a cmdline read per process until the pod's entry script is
-// found.
-// Nothing is written, nothing is attached, no signal is sent. A process that
-// exits, a path that does not exist and a file that is too large are counters,
-// not errors: this source is optional, and a node that cannot produce config
-// facts must still produce rank and peer facts.
+// per job, plus a cmdline read per process until the job's entry script is
+// found. Nothing is written, nothing is attached, no signal is sent. A process
+// that exits, a path that does not exist and a file that is too large are
+// counters, not errors: this source is optional, and a node that cannot
+// produce config facts must still produce rank and peer facts.
 //
 // # Bounds
 //
 // Every read carries a deadline and a size cap, because the file may sit on
 // NFS and a hung open() or read() would otherwise stall the agent's scrape
-// loop forever. Each pod is read at most once: a Hydra config is written at
+// loop forever. Each job is read at most once: a Hydra config is written at
 // launch and does not change while the process lives, so re-reading it every
 // fifteen seconds would buy nothing and cost the shared filesystem. The parsed
 // Config is cached and re-published each round, so the facts do not flicker
@@ -52,13 +53,15 @@ import (
 //
 // # What this does not do
 //
-// It does not detect a config change. A pod's file is read once; a run that
-// rewrites its config in place would keep reporting the first version. A
-// restarted run is a new pod with a new UID and a fresh read, which is the case
-// that matters: Hydra composes the config before the training process starts.
-//
-// It does not resolve ${...} interpolations, look at Hydra's defaults list, or
-// contact the platform database. See the package comment.
+// It does not detect a config change. A pod's file is read once per pod UID,
+// and a host job's once per host entity. A restarted pod is a new UID and a
+// fresh read, which is the case that matters: Hydra composes the config before
+// the training process starts. A restarted host job keeps its entity by
+// design, so it keeps its first config for as long as the entity is seen; a
+// generation check (the launcher's pid, the file's mtime) would be needed to
+// close that and is not implemented. It also does not resolve ${...}
+// interpolations, look at Hydra's defaults list, or contact the platform
+// database. See the package comment.
 //
 // # The one thing the path check cannot do
 //
@@ -91,17 +94,19 @@ const (
 	// for the life of the pod either.
 	DefaultRetryAfter = 10 * time.Minute
 
-	// DefaultEntryTTL is how long a cached result for a pod that is no longer
-	// on the node is kept. Pod UIDs are unique, so an entry past its TTL can
-	// only be a dead pod's; dropping it bounds the map on a churning node.
+	// DefaultEntryTTL is how long a cached result for a job that is no longer
+	// on the node is kept. A job unseen for this long is treated as gone --
+	// for a pod, its UID will never return; for a host job, the entity may
+	// return on a restart, and then it is a fresh read from the empty cache.
+	// Dropping the entry bounds the map on a churning node.
 	DefaultEntryTTL = time.Hour
 
-	// DefaultMaxPodsPerRound bounds how many pods one round opens a file for.
-	// A node runs a handful of training pods; the cap exists so a pathological
+	// DefaultMaxPodsPerRound bounds how many jobs one round opens a file for.
+	// A node runs a handful of training jobs; the cap exists so a pathological
 	// node cannot turn one scrape into thousands of opens.
 	DefaultMaxPodsPerRound = 32
 
-	// DefaultMaxEntries bounds the cache. A node with more distinct pods than
+	// DefaultMaxEntries bounds the cache. A node with more distinct jobs than
 	// this in one TTL window evicts the least recently seen; the entry would
 	// have been dropped by the TTL anyway.
 	DefaultMaxEntries = 1024
@@ -161,14 +166,39 @@ var (
 
 // Target is one candidate process to read a config through.
 //
-// PodUID is what makes the read once per pod rather than once per rank: every
-// process in a pod resolves the same file, so the first one whose command line
-// names the entry script pays for it and the rest are served from cache. PID
-// and PodName come from rankinfo's Binding and are carried onto the events.
+// A target names either a pod job or a host job, and the name it is filed
+// under is what makes the read once per job rather than once per rank: every
+// process in a job resolves the same file, so the first one whose command line
+// names the entry script pays for it and the rest are served from cache.
+//
+//   - A pod job sets PodUID (and PodName when the cgroup path carries one).
+//     Its key is the UID, and its events carry PodUID because that is the
+//     identity the Hub can join to the Kubernetes API.
+//   - A host job sets HostEntity to hostjob.Identity.Entity(), for example
+//     "host:10010:/path/to/entry.sh" or "ray:02000000". Its events carry that
+//     entity as EntityID and leave PodUID empty.
+//
+// A target with neither is not a candidate. The two kinds share one cache, so
+// the keys must not collide: pod UIDs are UUIDs, host entities always start
+// with "<kind>:". PID and PodName come from rankinfo's Binding.
 type Target struct {
 	PID     uint32
 	PodUID  string
 	PodName string
+
+	// HostEntity is the stable identity of a job that runs outside a pod,
+	// from hostjob.Identity.Entity(). It is used only when PodUID is empty.
+	HostEntity string
+}
+
+// entityKey is the key this target is cached and de-duplicated under: the pod
+// UID for a pod job, the host entity for a host job. The empty string means
+// the target cannot name a job.
+func (t Target) entityKey() string {
+	if t.PodUID != "" {
+		return t.PodUID
+	}
+	return t.HostEntity
 }
 
 // Discoverer reads Hydra configs through /proc and caches the parsed result.
@@ -195,17 +225,19 @@ type Discoverer struct {
 	Timeout time.Duration
 	// RetryAfter is the backoff after a read that failed for an I/O reason.
 	RetryAfter time.Duration
-	// EntryTTL is how long an entry for a pod that stopped appearing is kept.
+	// EntryTTL is how long an entry for a job that stopped appearing is kept.
 	EntryTTL time.Duration
 	// RoundBudget is the wall-clock time one Collect may spend reading files.
 	RoundBudget time.Duration
-	// MaxPodsPerRound and MaxEntries bound the work and the cache.
+	// MaxPodsPerRound and MaxEntries bound the work and the cache. The name of
+	// the first is historical: a job is a pod or a host job.
 	MaxPodsPerRound int
 	MaxEntries      int
 
-	// mu serialises Collect. entries is keyed by pod UID: the unit a config
-	// belongs to, and the only identity a node has for a pod that outlives any
-	// one of its processes.
+	// mu serialises Collect. entries is keyed by job: the unit a config
+	// belongs to, and the only identity a node has for a job that outlives any
+	// one of its processes. A pod job's key is its UID; a host job's is its
+	// hostjob entity.
 	mu      sync.Mutex
 	entries map[string]*entry
 
@@ -215,12 +247,16 @@ type Discoverer struct {
 	now func() time.Time
 }
 
-// entry is the cached outcome for one pod.
+// entry is the cached outcome for one job.
 //
 // ok means a config parsed and its events can be re-published. done means no
 // further read will be attempted: either the config was read, or a file was
 // found and was not YAML, which re-reading will not change. retryAt is when an
-// I/O failure may be retried; it is zero for a pod that has not been tried.
+// I/O failure may be retried; it is zero for a job that has not been tried.
+//
+// entity is what the events name as their subject: the pod name (or
+// "pod-<uid>") for a pod job, the hostjob entity for a host job. podUID stays
+// empty for a host job, because there is no pod to attribute it to.
 type entry struct {
 	cfg     Config
 	ok      bool
@@ -228,6 +264,7 @@ type entry struct {
 	retryAt time.Time
 	seen    time.Time
 
+	entity  string
 	podUID  string
 	podName string
 	pid     uint32
@@ -303,27 +340,31 @@ func cleanRunRoot(p string) (string, error) {
 	return filepath.Clean(p), nil
 }
 
-// DiscoverStats is one round's accounting. The counters are pod-scoped except
+// DiscoverStats is one round's accounting. The counters are job-scoped except
 // where the name says otherwise, and each way of producing no events has its
 // own counter: "a node with no hydra job" and "a node whose hydra reads are all
 // timing out" are different operational facts, and the second is a bug.
+//
+// "Job" here is both kinds this source serves: a pod job, keyed by PodUID, and
+// a host job, keyed by its hostjob entity. The cfg_pods prefix is kept on the
+// wire because it is what dashboards already parse; the value counts jobs.
 type DiscoverStats struct {
-	// Pods is how many distinct pods this round offered. Cached is how many
-	// were served from an earlier read, and Events how many config facts came
-	// out of the round.
+	// Pods is how many distinct jobs this round offered, pods and host jobs
+	// together. Cached is how many were served from an earlier read, and
+	// Events how many config facts came out of the round.
 	Pods   int `json:"pods"`
 	Cached int `json:"cached"`
 	Events int `json:"events"`
 
-	// Reads counts candidate files opened or stat'ed, across all pods. ReadOK
-	// is pods whose config parsed. A pod with a config pays one read; a pod
+	// Reads counts candidate files opened or stat'ed, across all jobs. ReadOK
+	// is jobs whose config parsed. A job with a config pays one read; a job
 	// with none pays up to len(configPaths).
 	Reads  int `json:"reads"`
 	ReadOK int `json:"read_ok"`
 
-	// Why a pod produced no run root. CmdlineGone/CmdlineFailed are per
-	// process: the command line could not be read at all. NoRunRoot is per pod:
-	// every process in it was read and none named an entry script.
+	// Why a job produced no run root. CmdlineGone/CmdlineFailed are per
+	// process: the command line could not be read at all. NoRunRoot is per
+	// job: every process in it was read and none named an entry script.
 	NoRunRoot     int `json:"no_runroot"`
 	UnsafeRunRoot int `json:"unsafe_runroot"`
 	CmdlineGone   int `json:"cmdline_gone"`
@@ -340,13 +381,13 @@ type DiscoverStats struct {
 	ReadFailed int `json:"read_failed"`
 
 	// ParseFailed counts files that were read but were not a YAML mapping.
-	// Skipped counts pods whose cached outcome says "do not try again"
-	// (a parse failure); RetryWait counts pods still in their backoff window.
+	// Skipped counts jobs whose cached outcome says "do not try again"
+	// (a parse failure); RetryWait counts jobs still in their backoff window.
 	ParseFailed int `json:"parse_failed"`
 	Skipped     int `json:"skipped"`
 	RetryWait   int `json:"retry_wait"`
 
-	// OverCap counts pods skipped by MaxPodsPerRound, Budget counts pods
+	// OverCap counts jobs skipped by MaxPodsPerRound, Budget counts jobs
 	// skipped because RoundBudget was spent, and Empty counts configs that
 	// parsed into no facts at all (no parallelism, no plan: a job that does
 	// not use any of the keys this package reads).
@@ -370,41 +411,41 @@ func (s DiscoverStats) String() string {
 		s.Skipped, s.RetryWait, s.OverCap, s.Budget, s.Empty)
 }
 
-// Collect publishes the config facts for the pods among targets.
+// Collect publishes the config facts for the jobs among targets.
 //
-// One event per non-zero field per pod, per round: the read is cached and the
+// One event per non-zero field per job, per round: the read is cached and the
 // facts are re-rendered with the round's timestamp, so a detector sees the
-// configuration for as long as the pod is on the node instead of once, at
+// configuration for as long as the job is on the node instead of once, at
 // launch. ts is passed through unchanged.
 //
-// Nothing here returns an error. A pod that cannot be read is a counter: the
+// Nothing here returns an error. A job that cannot be read is a counter: the
 // agent has no way to act on the failure, and failing the round would drop the
-// facts of every other pod on the node with it.
+// facts of every other job on the node with it.
 func (d *Discoverer) Collect(ts uint64, targets []Target) ([]*event.Event, DiscoverStats) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.normalize()
 
 	now := d.now()
-	groups, order := groupByPod(targets)
+	groups, order := groupByJob(targets)
 	stats := DiscoverStats{Pods: len(order)}
 
 	// The budget is wall-clock and starts here, not at the tick: file reads
 	// cannot be fast-forwarded by the fake clock the retry tests use.
 	deadline := time.Now().Add(d.RoundBudget)
-	podsLeft := d.MaxPodsPerRound
+	jobsLeft := d.MaxPodsPerRound
 	seen := make(map[string]bool, len(order))
 
 	var out []*event.Event
-	for _, uid := range order {
-		seen[uid] = true
-		e := d.entries[uid]
+	for _, key := range order {
+		seen[key] = true
+		e := d.entries[key]
 		if e == nil {
-			if !d.takePod(&podsLeft, deadline, &stats) {
+			if !d.takeJob(&jobsLeft, deadline, &stats) {
 				continue
 			}
-			e = d.read(uid, groups[uid], now, deadline, &stats)
-			d.entries[uid] = e
+			e = d.read(key, groups[key], now, deadline, &stats)
+			d.entries[key] = e
 		} else {
 			e.seen = now
 			switch {
@@ -417,11 +458,11 @@ func (d *Discoverer) Collect(ts uint64, targets []Target) ([]*event.Event, Disco
 				stats.RetryWait++
 				continue
 			default:
-				if !d.takePod(&podsLeft, deadline, &stats) {
+				if !d.takeJob(&jobsLeft, deadline, &stats) {
 					continue
 				}
-				e = d.read(uid, groups[uid], now, deadline, &stats)
-				d.entries[uid] = e
+				e = d.read(key, groups[key], now, deadline, &stats)
+				d.entries[key] = e
 			}
 		}
 		if !e.ok {
@@ -436,13 +477,13 @@ func (d *Discoverer) Collect(ts uint64, targets []Target) ([]*event.Event, Disco
 	return out, stats
 }
 
-// takePod spends one pod's read from the round's allowance.
+// takeJob spends one job's read from the round's allowance.
 //
 // A spent count and a spent budget are different counters because they are
-// different operational facts: "too many pods for one scrape" is a sizing
+// different operational facts: "too many jobs for one scrape" is a sizing
 // decision, "the filesystem is hanging" is a bug.
-func (d *Discoverer) takePod(podsLeft *int, deadline time.Time, stats *DiscoverStats) bool {
-	if *podsLeft <= 0 {
+func (d *Discoverer) takeJob(jobsLeft *int, deadline time.Time, stats *DiscoverStats) bool {
+	if *jobsLeft <= 0 {
 		stats.OverCap++
 		return false
 	}
@@ -450,20 +491,31 @@ func (d *Discoverer) takePod(podsLeft *int, deadline time.Time, stats *DiscoverS
 		stats.Budget++
 		return false
 	}
-	*podsLeft--
+	*jobsLeft--
 	return true
 }
 
-// read resolves one pod's run root, reads the first candidate that parses, and
+// read resolves one job's run root, reads the first candidate that parses, and
 // returns the entry to cache. Every failure is recorded in stats and turned
 // into an entry that says when (or whether) to try again.
-func (d *Discoverer) read(uid string, targets []Target, now time.Time, deadline time.Time, stats *DiscoverStats) *entry {
+func (d *Discoverer) read(key string, targets []Target, now time.Time, deadline time.Time, stats *DiscoverStats) *entry {
 	runroot, podName, pid := d.resolveRunRoot(targets, deadline, stats)
 
-	e := &entry{seen: now, podUID: uid, podName: podName, pid: pid}
+	e := &entry{seen: now, podName: podName, pid: pid}
+	if len(targets) > 0 && targets[0].PodUID != "" {
+		e.podUID = key
+		e.entity = podName
+		if e.entity == "" {
+			e.entity = "pod-" + key
+		}
+	} else {
+		// A host job: no pod to attribute, and the hostjob entity is already
+		// the event subject the rank and peer facts use.
+		e.entity = key
+	}
 	if runroot == "" {
 		// Asking again next round costs one cmdline read per process and
-		// cannot succeed before the pod's launcher restarts, so the pod waits
+		// cannot succeed before the job's launcher restarts, so the job waits
 		// out the retry window like any other failure.
 		e.retryAt = now.Add(d.RetryAfter)
 		return e
@@ -511,9 +563,11 @@ func (d *Discoverer) read(uid string, targets []Target, now time.Time, deadline 
 	return e
 }
 
-// resolveRunRoot walks a pod's processes until one command line names an entry
+// resolveRunRoot walks a job's processes until one command line names an entry
 // script. It is per process because only the launcher has that line; the
 // workers' command lines are `python ...` and say nothing about the run root.
+// The result is a container path for a pod job and a host path for a host job;
+// either way it is joined under that process's /proc/<pid>/root.
 func (d *Discoverer) resolveRunRoot(targets []Target, deadline time.Time, stats *DiscoverStats) (string, string, uint32) {
 	podName := ""
 	unsafe := false
@@ -570,17 +624,14 @@ func joinUnder(base, runroot, rel string) (string, bool) {
 
 // events renders the cached config as facts for one round.
 //
-// The entity is the pod, not the process: a config describes the run, and every
-// process in the pod resolves the same file, so keying it on a rank would make
-// the same fact appear once per rank while the cache says it was read once.
-// PodName is preferred because it is what a human reads; the UID is the join
-// key the Hub has, and is on the event either way.
+// The entity is the job, not the process: a config describes the run, and
+// every process in the job resolves the same file, so keying it on a rank
+// would make the same fact appear once per rank while the cache says it was
+// read once. For a pod that is PodName when the cgroup path carries one, with
+// "pod-<uid>" as the fallback; for a host job it is the hostjob entity. PodUID
+// is set only when there is a pod to name.
 func (e *entry) events(node string, ts uint64) []*event.Event {
-	entity := e.podName
-	if entity == "" {
-		entity = "pod-" + e.podUID
-	}
-	out := e.cfg.Events(entity, ts)
+	out := e.cfg.Events(e.entity, ts)
 	for _, ev := range out {
 		ev.NodeID = node
 		ev.PodUID = e.podUID
@@ -590,40 +641,42 @@ func (e *entry) events(node string, ts uint64) []*event.Event {
 	return out
 }
 
-// groupByPod collapses the process targets into pods, keeping first-seen order
-// so the counters and the read order are stable across rounds. A process with
-// no pod UID is a host process and is not a candidate.
-func groupByPod(targets []Target) (map[string][]Target, []string) {
+// groupByJob collapses the process targets into jobs, keeping first-seen order
+// so the counters and the read order are stable across rounds. A target with
+// no pod UID and no host entity is a process no job was named for, and is not
+// a candidate.
+func groupByJob(targets []Target) (map[string][]Target, []string) {
 	groups := make(map[string][]Target, len(targets))
 	order := make([]string, 0, len(targets))
 	for _, t := range targets {
-		if t.PodUID == "" || t.PID == 0 {
+		key := t.entityKey()
+		if key == "" || t.PID == 0 {
 			continue
 		}
-		if _, ok := groups[t.PodUID]; !ok {
-			order = append(order, t.PodUID)
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
 		}
-		groups[t.PodUID] = append(groups[t.PodUID], t)
+		groups[key] = append(groups[key], t)
 	}
 	return groups, order
 }
 
-// prune drops entries for pods that are no longer seen once their TTL has
+// prune drops entries for jobs that are no longer seen once their TTL has
 // passed, then trims to MaxEntries least-recently-seen first. Without the TTL a
 // node that churns through short jobs would grow the map without bound; without
 // the cap a single mass launch could grow it faster.
 func (d *Discoverer) prune(now time.Time, seen map[string]bool) {
-	for uid, e := range d.entries {
-		if !seen[uid] && now.Sub(e.seen) > d.EntryTTL {
-			delete(d.entries, uid)
+	for key, e := range d.entries {
+		if !seen[key] && now.Sub(e.seen) > d.EntryTTL {
+			delete(d.entries, key)
 		}
 	}
 	for len(d.entries) > d.MaxEntries {
 		var oldest string
 		var oldestSeen time.Time
-		for uid, e := range d.entries {
+		for key, e := range d.entries {
 			if oldest == "" || e.seen.Before(oldestSeen) {
-				oldest, oldestSeen = uid, e.seen
+				oldest, oldestSeen = key, e.seen
 			}
 		}
 		delete(d.entries, oldest)

@@ -285,8 +285,10 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 		}
 	}
 
-	// The pod process with no RANK and the unidentified host process produce
-	// nothing, and both are counted rather than silently absent.
+	// The pod process with no RANK emits no fact, but it is still read for
+	// peers: its descriptor directory is absent, so the attempt lands in
+	// PeerGone rather than silently not happening. The unidentified host
+	// process produces nothing at all.
 	if got := len(eventsWithPID(events, 300)); got != 0 {
 		t.Errorf("emitted %d facts for a pod process with no rank", got)
 	}
@@ -300,6 +302,8 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 		NoRank:           1,
 		RankEvents:       2,
 		PeerReads:        2,
+		PeerRanked:       2,
+		PeerGone:         1, // pid 300, read for peers despite having no rank
 		PeerEvents:       2,
 		// Three pod processes share one pod UID and none has a cmdline in
 		// this fixture: one pod, three gone command lines, no config read.
@@ -405,23 +409,116 @@ func TestFactSource_HostJobFacts(t *testing.T) {
 }
 
 // A host job identified by its command line but with no RANK publishes no rank
-// fact, exactly like a pod process with no RANK, and is counted in no_rank.
-func TestFactSource_HostJobWithoutRankEmitsNothing(t *testing.T) {
+// fact, exactly like a pod process with no RANK -- but it is still read for
+// peers. The peer set does not need a rank to be useful: the launcher that
+// exports none can still be the process holding the connections, and on a node
+// where ranks are sparse this is the difference between a peer source that
+// covers the node and one that is empty.
+func TestFactSource_UnrankedHostJobStillReadsPeers(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	addHostProc(t, proc, 501, 10010, envBlock("PATH=/usr/bin"),
+	dir := addHostProc(t, proc, 501, 10010, envBlock("PATH=/usr/bin"),
 		hostCgroup(10010), "python\n", testHostCwd,
 		"python", "code/train.py")
+	addSocket(t, dir, 3, 5001)
+	writeTCPTable(t, proc,
+		tcpRow("0100000A", "C350", "0200000A", "1F90", 5001), // -> 10.0.0.2:8080
+	)
 
 	events, stats := newFactSource("node-a", root).collect(1)
-	if len(events) != 0 {
-		t.Fatalf("emitted %d facts for a host job with no rank", len(events))
+
+	if got := len(eventsWithMetric(events, "rank")); got != 0 {
+		t.Fatalf("rank events = %d, want 0", got)
 	}
-	if stats.HostIdentified != 1 || stats.NoRank != 1 || stats.RankEvents != 0 {
-		t.Errorf("stats = %s, want host_identified=1 no_rank=1 rank_events=0", stats)
+	peers := eventsWithKind(events, event.KindTransportBW)
+	if len(peers) != 1 {
+		t.Fatalf("peer events = %d, want 1: %v", len(peers), peers)
 	}
-	if stats.PeerReads != 0 {
-		t.Errorf("read peers for a host job with no rank: %s", stats)
+	wantEntity := "host:10010:" + testHostCwd + "/code/train.py"
+	if peers[0].EntityID != wantEntity || peers[0].Metric != "peer_count/10.0.0.2" {
+		t.Errorf("peer fact = entity %q metric %q", peers[0].EntityID, peers[0].Metric)
+	}
+	if peers[0].PodUID != "" || peers[0].PID != 501 {
+		t.Errorf("host peer attribution = uid %q pid %d", peers[0].PodUID, peers[0].PID)
+	}
+	if stats.HostIdentified != 1 || stats.NoRank != 1 {
+		t.Errorf("host counters = %d/%d, want 1/1",
+			stats.HostIdentified, stats.HostUnidentified)
+	}
+	if stats.PeerReads != 1 || stats.PeerOnly != 1 || stats.PeerRanked != 0 {
+		t.Errorf("peer counters = %s, want one peer-only read", stats)
+	}
+	if stats.RankEvents != 0 {
+		t.Errorf("stats = %s, want no rank event", stats)
+	}
+}
+
+// The same decoupling for a pod process: no RANK, but the sockets are there.
+// The pod identity still travels on the event.
+func TestFactSource_UnrankedPodProcessStillReadsPeers(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	dir := addProc(t, proc, 100, envBlock("PATH=/usr/bin"),
+		podCgroup(testPodUIDSystemd), "python3\n")
+	addSocket(t, dir, 3, 6001)
+	writeTCPTable(t, proc,
+		tcpRow("0100000A", "C350", "0400000A", "1F90", 6001), // -> 10.0.0.4:8080
+	)
+
+	events, stats := newFactSource("node-a", root).collect(1)
+
+	peers := eventsWithKind(events, event.KindTransportBW)
+	if len(peers) != 1 {
+		t.Fatalf("peer events = %d, want 1: %v", len(peers), peers)
+	}
+	if peers[0].EntityID != "pid-100" || peers[0].PodUID != testPodUID {
+		t.Errorf("peer fact = entity %q uid %q, want pid-100/%s",
+			peers[0].EntityID, peers[0].PodUID, testPodUID)
+	}
+	if stats.NoRank != 1 || stats.PeerOnly != 1 || stats.PeerRanked != 0 {
+		t.Errorf("stats = %s, want no_rank=1 peer_only=1", stats)
+	}
+	if stats.RankEvents != 0 {
+		t.Errorf("stats = %s, want no rank event", stats)
+	}
+}
+
+// The 256-process budget is one budget for the round, not one per source:
+// ranked processes spend it first so the unranked read cannot cost a rank fact
+// its slot, and the remainder bounds the peer-only reads.
+func TestFactSource_UnrankedPeersShareTheProcessBudget(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, pid := range []uint32{100, 101} {
+		dir := addProc(t, proc, pid, envBlock("RANK="+strconv.Itoa(int(pid-100))),
+			podCgroup(testPodUIDSystemd), "python3\n")
+		addSocket(t, dir, 3, uint64(pid))
+	}
+	for _, pid := range []uint32{200, 201, 202} {
+		dir := addProc(t, proc, pid, envBlock("PATH=/usr/bin"),
+			podCgroup(testPodUIDSystemd), "python3\n")
+		addSocket(t, dir, 3, uint64(pid))
+	}
+	// An empty table: every read succeeds and finds no peer, which is what
+	// makes PeerRanked/PeerOnly count the read rather than the fact.
+	writeTCPTable(t, proc)
+
+	f := newFactSource("node-a", root)
+	f.maxProcs = 4
+	events, stats := f.collect(1)
+
+	if got := len(eventsWithMetric(events, "rank")); got != 2 {
+		t.Errorf("rank events = %d, want 2", got)
+	}
+	if stats.PeerRanked != 2 || stats.PeerOnly != 2 {
+		t.Errorf("peer counters = %s, want peer_ranked=2 peer_only=2", stats)
+	}
+	if stats.OverCap != 1 {
+		t.Errorf("over_cap = %d, want the unranked process past the shared budget",
+			stats.OverCap)
+	}
+	if got := len(eventsWithPID(events, 202)); got != 0 {
+		t.Errorf("emitted %d facts for the process past the cap", got)
 	}
 }
 
@@ -533,9 +630,11 @@ func TestFactSource_MissingRankEmitsNothing(t *testing.T) {
 	if stats.NoRank != 1 || stats.RankEvents != 0 {
 		t.Errorf("stats = %s, want no_rank=1 rank_events=0", stats)
 	}
-	// No rank means no peer read: the bound is spent on ranks.
-	if stats.PeerReads != 0 {
-		t.Errorf("read peers for a process with no rank: %s", stats)
+	// No rank means no rank fact, but the process is still read for peers. The
+	// fixture has no fd directory, so the attempt is a gone process, counted
+	// rather than skipped: "read and failed" and "not read" are different.
+	if stats.PeerReads != 0 || stats.PeerGone != 1 {
+		t.Errorf("peer counters = %s, want peer_procs_gone=1", stats)
 	}
 }
 

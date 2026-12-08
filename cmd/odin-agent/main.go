@@ -33,12 +33,14 @@
 // its command line and cwd instead, so the same walk covers both launch styles.
 // A TCP peer set comes from pkg/flow: socket inodes out of /proc/<pid>/fd joined
 // against /proc/net/tcp{,6} answer "who is this rank talking to" without
-// attaching to it. A pod's Hydra config comes from pkg/jobconfig through
-// /proc/<pid>/root, the container's own filesystem: parallelism, step budget
-// and sequence limits are readable without an NFS mount and without the platform
-// database. All are wired in rankflow.go and configfact.go, and all belong here
-// rather than in the Hub for the same reason as /sys: they describe only the
-// machine that is read.
+// attaching to it. It is read for every identified process, not only the ones
+// that report a rank, because a launcher with no RANK still owns connections.
+// A job's Hydra config comes from pkg/jobconfig through /proc/<pid>/root, the
+// process's own filesystem: for a pod that is the container's, for a host job
+// the host's, and parallelism, step budget and sequence limits are readable
+// without an NFS mount and without the platform database. All are wired in
+// rankflow.go and configfact.go, and all belong here rather than in the Hub for
+// the same reason as /sys: they describe only the machine that is read.
 package main
 
 import (
