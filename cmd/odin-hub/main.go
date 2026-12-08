@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -299,7 +300,12 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 		// timed out" must not discard the 118.
 		got, err := s.scrape(ctx, topo)
 		if err != nil {
-			log.Printf("%s scrape: %v", s.name, err)
+			// Summarised, not printed per node. On a cluster where the agent
+			// runs on three of 131 nodes, the joined error is 128 identical
+			// "connection refused" lines every 30 seconds, which turns the log
+			// into something nobody reads -- including the one line that
+			// matters.
+			log.Printf("%s scrape: %s", s.name, summariseScrapeError(err))
 		}
 		allEvents = append(allEvents, got...)
 		counts = append(counts, fmt.Sprintf("%s=%d", s.name, len(got)))
@@ -467,6 +473,40 @@ func (t *throttleState) allow(now time.Time) bool {
 	t.cycleN++
 	t.cycleStart = now
 	return true
+}
+
+// summariseScrapeError collapses per-node failures into one line: the count,
+// the number of distinct causes, and the first two examples.
+func summariseScrapeError(err error) string {
+	msg := err.Error()
+	lines := strings.Split(msg, "\n")
+	if len(lines) <= 3 {
+		return msg
+	}
+	reasons := make(map[string]int, 4)
+	examples := make([]string, 0, 2)
+	for _, ln := range lines {
+		if ln == "" {
+			continue
+		}
+		// Failures are shaped "scrape <node>: <cause>"; the cause is what
+		// repeats, so group on it.
+		cause := ln
+		if i := strings.LastIndex(ln, ": "); i >= 0 && strings.HasPrefix(ln, "scrape ") {
+			cause = ln[i+2:]
+		}
+		reasons[cause]++
+		if len(examples) < 2 {
+			examples = append(examples, ln)
+		}
+	}
+	parts := make([]string, 0, len(reasons))
+	for cause, n := range reasons {
+		parts = append(parts, fmt.Sprintf("%d x %s", n, cause))
+	}
+	sort.Strings(parts)
+	return fmt.Sprintf("%d node(s) failed: %s (e.g. %s)",
+		len(lines)-1, strings.Join(parts, "; "), strings.Join(examples, " | "))
 }
 
 // applyChange makes the API server match one tracker decision.
