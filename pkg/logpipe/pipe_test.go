@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/metrics"
-	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/steplog"
 	"github.com/osen7/odin/pkg/stepmark"
 )
@@ -100,7 +100,7 @@ func newTestPipe(t *testing.T, f *fakeES, maxDocs int) *Pipe {
 	srv := httptest.NewServer(http.HandlerFunc(f.handler))
 	t.Cleanup(srv.Close)
 
-	p := New(&source.ESLogClient{
+	p := New(&cluster.ESLogClient{
 		BaseURL:  srv.URL,
 		Index:    "prod-training-job-log-v2-1-*",
 		PageSize: 100,
@@ -309,7 +309,7 @@ func TestRunHonoursStricterClientCap(t *testing.T) {
 	defer srv.Close()
 	// The client's cap is stricter than the pipe's: the client wins, so the
 	// pipe's promise of "at most MaxDocs" still holds and the cap is reported.
-	p := New(&source.ESLogClient{
+	p := New(&cluster.ESLogClient{
 		BaseURL: srv.URL, Index: "idx-*", PageSize: 100, MaxDocs: 2,
 	}, steplog.Verl{})
 	p.MaxDocs = 100
@@ -434,7 +434,7 @@ func TestNewNilProviderDefaultsToVerl(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(f.handler))
 	defer srv.Close()
 
-	p := New(&source.ESLogClient{BaseURL: srv.URL, Index: "idx-*", PageSize: 100, MaxDocs: 100}, nil)
+	p := New(&cluster.ESLogClient{BaseURL: srv.URL, Index: "idx-*", PageSize: 100, MaxDocs: 100}, nil)
 	events, err := p.Run(context.Background(), "job-1", []string{"sid-a"}, base, base.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -597,7 +597,7 @@ func TestRunDocumentCapComesFromConfig(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(f.handler))
 	defer srv.Close()
 
-	p := New(&source.ESLogClient{
+	p := New(&cluster.ESLogClient{
 		BaseURL: srv.URL, Index: "idx-*", PageSize: 2, MaxDocs: 1000,
 	}, steplog.Verl{})
 	p.MaxDocs = 3

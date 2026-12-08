@@ -1,5 +1,7 @@
-// Package source extracts Events from telemetry sources.
-package source
+// Package cluster extracts Events from cluster-scoped telemetry: cAdvisor,
+// node-exporter, DCGM, odin-agent and Elasticsearch. Node-local collection,
+// which needs no Kubernetes API, lives in pkg/source.
+package cluster
 
 import (
 	"bufio"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/topology"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,7 +33,7 @@ type DCGMSource struct {
 	// Without it an ECC total is read as a rate: a GPU that has ever passed
 	// the threshold reports a fault on every scrape for the lifetime of the
 	// driver, whether or not anything is still going wrong.
-	counters *counterCache
+	counters *source.CounterCache
 }
 
 // NewDCGMSource creates a source that scrapes dcgm-exporter pods. The typical
@@ -42,7 +45,7 @@ func NewDCGMSource(c client.Client, namespace, appLabel string, port int) *DCGMS
 		exporterNS:  namespace,
 		exporterApp: appLabel,
 		port:        port,
-		counters:    newCounterCache(),
+		counters:    source.NewCounterCache(),
 	}
 }
 
@@ -97,7 +100,7 @@ func (s *DCGMSource) Scrape(ctx context.Context, topo *topology.Index) ([]*event
 // checking the parse rather than the delta; the Hub always goes through
 // DCGMSource.parseMetrics.
 func parsePrometheusText(r io.Reader, nodeID string, ts time.Time) []*event.Event {
-	return (&DCGMSource{counters: newCounterCache()}).parseMetrics(r, nodeID, ts)
+	return (&DCGMSource{counters: source.NewCounterCache()}).parseMetrics(r, nodeID, ts)
 }
 
 // parseMetrics reads text-format Prometheus metrics into Events.
@@ -238,7 +241,7 @@ func (s *DCGMSource) parseMetrics(r io.Reader, nodeID string, ts time.Time) []*e
 			// produced an incident every five minutes for a GPU that was no
 			// longer degrading.
 			//
-			// counterCache yields nothing on first sight or on a decrease, so
+			// source.CounterCache yields nothing on first sight or on a decrease, so
 			// a driver reload re-baselines instead of reporting its whole
 			// history as new damage.
 			delta, ok := s.counters.Delta(deviceID+"/ecc_sbe", value)

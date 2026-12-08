@@ -1,4 +1,4 @@
-package source
+package cluster
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/source"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -22,7 +23,7 @@ import (
 type NodeExporterSource struct {
 	client   client.Client
 	fetcher  Fetcher
-	counters *counterCache
+	counters *source.CounterCache
 }
 
 // DefaultNodeExporterPort is the hostPort the DaemonSet publishes.
@@ -36,7 +37,7 @@ func NewNodeExporterSource(c client.Client, port int) *NodeExporterSource {
 // NewNodeExporterSourceWithFetcher injects a Fetcher, for tests or for reaching
 // node-exporter through a proxy.
 func NewNodeExporterSourceWithFetcher(c client.Client, f Fetcher) *NodeExporterSource {
-	return &NodeExporterSource{client: c, fetcher: f, counters: newCounterCache()}
+	return &NodeExporterSource{client: c, fetcher: f, counters: source.NewCounterCache()}
 }
 
 // nodeExporterWant is the whole read surface. Kept deliberately small: these
@@ -191,7 +192,7 @@ func (s *NodeExporterSource) emit(node NodeRef, h *hostFacts, now time.Time) []*
 			h.load1/float64(node.Cores)))
 	}
 
-	// Counter: only a real advance is an event. See counterCache.
+	// Counter: only a real advance is an event. See source.CounterCache.
 	if h.haveOOMKill {
 		if delta, ok := s.counters.Delta("oom_kill@"+node.Name, h.oomKill); ok && delta > 0 {
 			out = append(out, g.new(event.KindHostOOM, node.Name, "kernel_oom_kills", delta))

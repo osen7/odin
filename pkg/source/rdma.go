@@ -44,7 +44,7 @@ import (
 type RDMASource struct {
 	fs       sysFS
 	nodeName string
-	counters *counterCache
+	counters *CounterCache
 }
 
 // NewRDMASource reads the live /sys of the machine it runs on. The node name
@@ -59,7 +59,7 @@ func NewRDMASourceAt(root, nodeName string) *RDMASource {
 	return &RDMASource{
 		fs:       newSysFS(root),
 		nodeName: nodeName,
-		counters: newCounterCache(),
+		counters: NewCounterCache(),
 	}
 }
 
@@ -91,7 +91,7 @@ var ibDataCounters = map[string]string{
 	// already bytes here, so no entry in counterScale.
 	//
 	// Only the v4 counters are mapped, and the v6 ones must not be added to
-	// this table: two files mapping to one metric would key counterCache on
+	// this table: two files mapping to one metric would key CounterCache on
 	// the same entity/metric twice per scrape, so each would re-baseline
 	// against the other's value and both deltas would be garbage. This cluster
 	// is v4. A node that is not needs a metric name of its own, not a second
@@ -369,7 +369,7 @@ func (s *RDMASource) portState(ts uint64, entity, base string) []*event.Event {
 // exposes only hw_counters/, with no counters/ at all. The pre-4.5 kernel's
 // counters_ext/ is deliberately not read — it does not exist on this cluster
 // (5.15), and reading it alongside counters/ would feed the same metric into
-// counterCache twice.
+// CounterCache twice.
 func (s *RDMASource) portCounters(ts uint64, entity, base string) []*event.Event {
 	var out []*event.Event
 	for _, dir := range []string{"counters", "hw_counters"} {
@@ -383,7 +383,7 @@ func (s *RDMASource) portCounters(ts uint64, entity, base string) []*event.Event
 // All of these are cumulative, and the 32-bit IB port counters wrap often
 // enough that reading the absolute value alone is misleading. The delta is
 // what says "errors are happening now" rather than "errors happened once in
-// the last 90 days"; counterCache yields nothing on first sight or on a
+// the last 90 days"; CounterCache yields nothing on first sight or on a
 // decrease, so a wrap re-baselines instead of reporting a billion new errors.
 func (s *RDMASource) readCounterDir(ts uint64, entity, dir string) []*event.Event {
 	var out []*event.Event

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/logpipe"
-	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/topology"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -131,7 +131,7 @@ func newTrainingLogPipeline(k8s client.Client, cfg trainingLogConfig) *trainingL
 		return nil
 	}
 
-	es := &source.ESLogClient{
+	es := &cluster.ESLogClient{
 		BaseURL: cfg.url,
 		Index:   cfg.index,
 		User:    cfg.user,

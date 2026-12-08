@@ -1,4 +1,4 @@
-package source
+package cluster
 
 import (
 	"strings"
@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/source"
 )
 
 // realLabels reproduces the label set observed on a live H200 cluster, including
@@ -149,7 +150,7 @@ func TestParse_DBE_Uncorrectable(t *testing.T) {
 // hardware with a long history; one correcting 40 since the last scrape is
 // memory starting to fail.
 func TestParse_SBE_ReportsAdvanceNotTotal(t *testing.T) {
-	s := &DCGMSource{counters: newCounterCache()}
+	s := &DCGMSource{counters: source.NewCounterCache()}
 	line := func(v string) string {
 		return "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{" + realLabels + "} " + v + "\n"
 	}

@@ -1,4 +1,4 @@
-package source
+package cluster
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/source"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -22,7 +23,7 @@ import (
 type CAdvisorSource struct {
 	client   client.Client
 	fetcher  Fetcher
-	counters *counterCache
+	counters *source.CounterCache
 }
 
 // DefaultCAdvisorPath is the kubelet-relative metrics path, reached through the
@@ -43,7 +44,7 @@ func NewCAdvisorSource(c client.Client, cfg *rest.Config) (*CAdvisorSource, erro
 // NewCAdvisorSourceWithFetcher injects a Fetcher, for tests or for reaching the
 // kubelet directly.
 func NewCAdvisorSourceWithFetcher(c client.Client, f Fetcher) *CAdvisorSource {
-	return &CAdvisorSource{client: c, fetcher: f, counters: newCounterCache()}
+	return &CAdvisorSource{client: c, fetcher: f, counters: source.NewCounterCache()}
 }
 
 // cadvisorWant is the whole read surface: host RAM pressure attributable to a
