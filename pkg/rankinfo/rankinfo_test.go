@@ -859,3 +859,82 @@ func TestParseRankFromCmdline(t *testing.T) {
 		}
 	}
 }
+
+// The scheduler job id is read from the four schedulers' variables, in the
+// documented priority order. A Ray cluster started from Slurm carries both
+// ids; the Ray job is the narrower identity and wins. An unusable value is
+// treated as absent and the next scheduler is consulted.
+func TestReadSchedulerID(t *testing.T) {
+	cases := []struct {
+		name string
+		env  []string
+		kind string
+		id   string
+	}{
+		{"ray", []string{"RAY_JOB_ID=02000000"}, SchedulerRay, "02000000"},
+		{"slurm", []string{"SLURM_JOB_ID=12345"}, SchedulerSlurm, "12345"},
+		{"slurm array", []string{"SLURM_JOB_ID=12345_7"}, SchedulerSlurm, "12345_7"},
+		{"pbs", []string{"PBS_JOBID=12345.pbs01"}, SchedulerPBS, "12345.pbs01"},
+		{"lsf", []string{"LSB_JOBID=987"}, SchedulerLSF, "987"},
+		{"ray over slurm", []string{"SLURM_JOB_ID=12345", "RAY_JOB_ID=02000000"},
+			SchedulerRay, "02000000"},
+		{"slurm over pbs", []string{"PBS_JOBID=1.pbs", "SLURM_JOB_ID=2"},
+			SchedulerSlurm, "2"},
+		{"pbs over lsf", []string{"LSB_JOBID=3", "PBS_JOBID=4.pbs"},
+			SchedulerPBS, "4.pbs"},
+		{"invalid ray falls through", []string{
+			"RAY_JOB_ID=job id", "SLURM_JOB_ID=12345",
+		}, SchedulerSlurm, "12345"},
+		{"empty ray falls through", []string{
+			"RAY_JOB_ID=", "PBS_JOBID=7.pbs",
+		}, SchedulerPBS, "7.pbs"},
+		{"ray sentinel is lexically valid", []string{"RAY_JOB_ID=ffffffff"},
+			SchedulerRay, RayNoJobID},
+		{"no scheduler", []string{"RANK=0", "WORLD_SIZE=1"}, "", ""},
+		{"all invalid", []string{
+			"RAY_JOB_ID=a b", "SLURM_JOB_ID=a/b", "PBS_JOBID=a@b",
+			"LSB_JOBID=a[1]",
+		}, "", ""},
+		{"too long", []string{
+			"RAY_JOB_ID=" + strings.Repeat("a", MaxSchedulerIDLen+1),
+			"SLURM_JOB_ID=" + strings.Repeat("9", MaxSchedulerIDLen+1),
+		}, "", ""},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeProc(t, root, 100, envBlock(c.env...), testCgroup, "python3\n")
+
+			got, err := Read(root, 100)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if got.SchedulerKind != c.kind || got.SchedulerID != c.id {
+				t.Errorf("scheduler = %q/%q, want %q/%q",
+					got.SchedulerKind, got.SchedulerID, c.kind, c.id)
+			}
+		})
+	}
+}
+
+func TestValidSchedulerID(t *testing.T) {
+	valid := []string{
+		"1", "02000000", "12345_7", "12345.pbs01", "a-b", "A:z", "0",
+		strings.Repeat("a", MaxSchedulerIDLen),
+	}
+	for _, s := range valid {
+		if !validSchedulerID(s) {
+			t.Errorf("validSchedulerID(%q) = false, want true", s)
+		}
+	}
+	invalid := []string{
+		"", " ", " job", "job ", "job id", "job/1", "job@1", "job[1]",
+		"job\n", "job\x00", "作业", strings.Repeat("a", MaxSchedulerIDLen+1),
+	}
+	for _, s := range invalid {
+		if validSchedulerID(s) {
+			t.Errorf("validSchedulerID(%q) = true, want false", s)
+		}
+	}
+}
