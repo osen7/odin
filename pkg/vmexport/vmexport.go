@@ -83,6 +83,7 @@ const (
 // was written to.
 const (
 	metricAccelProcesses = "odin_node_accel_processes"
+	metricEnvAccelProcs  = "odin_node_accel_env_processes"
 	metricRankFacts      = "odin_node_rank_facts"
 	metricPeerEdges      = "odin_node_peer_edges"
 	metricConfigReadOK   = "odin_node_config_read_ok"
@@ -101,8 +102,16 @@ type Snapshot struct {
 	// round put on its events.
 	TS int64
 
-	// AccelProcs is how many processes were started in an accelerator context.
-	AccelProcs int
+	// AccelProcs is how many processes actually hold an accelerator device
+	// open. EnvAccelProcs is how many merely name one in their environment.
+	//
+	// The two differ because the environment is inherited: on a node running a
+	// pytest suite, 2127 processes carried CUDA_VISIBLE_DEVICES while 6 held a
+	// device. The panel should read the first; the second is exported because
+	// the gap itself is the signal that something is spawning children inside
+	// an accelerator context.
+	AccelProcs    int
+	EnvAccelProcs int
 	// RankFacts and PeerEdges are how many rank bindings and peer facts the
 	// round published.
 	RankFacts int
@@ -281,6 +290,7 @@ func Render(node string, s Snapshot) ([]byte, Report) {
 	// node has no accelerator process" is a fact, and a missing series cannot
 	// be told from an agent that stopped exporting.
 	add(metricAccelProcesses, "", s.AccelProcs)
+	add(metricEnvAccelProcs, "", s.EnvAccelProcs)
 	add(metricRankFacts, "", s.RankFacts)
 	add(metricPeerEdges, "", s.PeerEdges)
 	add(metricConfigReadOK, "", s.CFGReadOK)

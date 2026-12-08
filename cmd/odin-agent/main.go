@@ -226,8 +226,13 @@ func (c *collection) refresh() {
 	// one observation. Unattributed is left nil: the agent has no framebuffer
 	// byte source, and no series is defined for it.
 	snap := vmexport.Snapshot{
-		TS:            int64(ts),
-		AccelProcs:    stats.GPUProcs,
+		TS: int64(ts),
+		// The exported count is the device-confirmed one. The environment
+		// count is exported separately because it is the misleading one: a
+		// pytest run inheriting CUDA_VISIBLE_DEVICES made 2127 processes look
+		// like GPU users on one node while 6 held a device.
+		AccelProcs:    stats.GPUOwnerProcs,
+		EnvAccelProcs: stats.GPUProcs,
 		RankFacts:     stats.RankEvents,
 		PeerEdges:     stats.PeerEvents,
 		CFGReadOK:     stats.Config.ReadOK,

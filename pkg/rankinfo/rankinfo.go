@@ -38,13 +38,15 @@ import (
 
 const (
 	// MaxScanPIDs is the ceiling on how many process directories one Scan
+	// (raised from 4096 after a node running a pytest suite held 8719 processes and
+	// 4623 of them were silently never examined)
 	// reads. A node normally has a few hundred to a couple of thousand
 	// processes; the limit exists so a pathological /proc (a fork bomb, a
 	// container that leaked thousands of processes) cannot turn one scrape
 	// into an unbounded amount of work. The numeric PIDs are read in
 	// ascending order, and everything past the limit is counted, not silently
 	// dropped.
-	MaxScanPIDs = 4096
+	MaxScanPIDs = 32768
 
 	// maxExpandedGPUs caps how many entries one range in
 	// CUDA_VISIBLE_DEVICES may expand to. "0-7" is eight; "0-999999999" is a

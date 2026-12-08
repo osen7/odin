@@ -156,7 +156,7 @@ func TestVMLoop_FlushesNewRoundOnShutdown(t *testing.T) {
 
 	select {
 	case body := <-bodies:
-		if !strings.Contains(body, `odin_node_accel_processes{node="node-a"} 2 `) {
+		if !strings.Contains(body, `odin_node_accel_env_processes{node="node-a"} 2 `) {
 			t.Errorf("shutdown flush did not carry the second round:\n%s", body)
 		}
 	case <-time.After(2 * time.Second):
