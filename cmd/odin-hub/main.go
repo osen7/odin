@@ -515,6 +515,15 @@ func summariseScrapeError(err error) string {
 // independent object, and one rejected write must not skip the others. The
 // next tick retries, which is what level-triggered reconciliation buys.
 func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Tracker, ch incident.Change) {
+	// Every non-create action addresses an existing object. A change without a
+	// namespace and name is one whose create was throttled and whose condition
+	// then ended: there is nothing to patch, and retrying the patch forever
+	// would fill the log with the same empty line. Drop the key instead; the
+	// condition is gone, so nothing is lost.
+	if ch.Action != incident.Create && (ch.Namespace == "" || ch.Name == "") {
+		tracker.Forget(ch.Key)
+		return
+	}
 	switch ch.Action {
 	case incident.Create:
 		obj := sceneToIncident(ch.Scene)
@@ -554,13 +563,6 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 		})
 
 	case incident.Resolve:
-		if ch.Name == "" {
-			// The condition ended before the throttle let it be created. There
-			// is no object to resolve, and the tracker must forget the key or
-			// it will try to patch a nameless object every tick.
-			tracker.Forget(ch.Key)
-			return
-		}
 		log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times)",
 			ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations)
 		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
