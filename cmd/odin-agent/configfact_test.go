@@ -1,0 +1,201 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/jobconfig"
+)
+
+// agentHydraConfig is a resolved Hydra config, with the paths around it
+// invented: the test must not carry a real run root or user name.
+const agentHydraConfig = `
+actor_rollout_ref:
+  actor:
+    optim:
+      lr: 1.0e-06
+      total_training_steps: 500
+    megatron:
+      tensor_model_parallel_size: 2
+      pipeline_model_parallel_size: 4
+      context_parallel_size: 8
+      expert_model_parallel_size: 8
+data:
+  max_prompt_length: 4096
+  max_response_length: 8192
+trainer:
+  nnodes: 2
+  n_gpus_per_node: 8
+`
+
+// fakeConfigNode is a host tree with one rank-0 training process inside a pod
+// whose launcher command line names an entry script, and the Hydra config that
+// script's run root holds. The config is only reachable through
+// <proc>/<pid>/root, the way the agent sees a training container's filesystem.
+func fakeConfigNode(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+
+	pid := addProc(t, proc, 100, envBlock(
+		"RANK=0",
+		"LOCAL_RANK=0",
+		"WORLD_SIZE=8",
+		"CUDA_VISIBLE_DEVICES=0,1,2,3",
+	), podCgroup(testPodUIDSystemd), "python3\n")
+
+	writeFile(t, filepath.Join(pid, "cmdline"),
+		"/bin/bash\x00/work/job-1/entry.sh\x00--config\x00job\n")
+	writeFile(t, filepath.Join(pid, "root", "work", "job-1", "run", ".hydra", "config.yaml"),
+		agentHydraConfig)
+
+	return root
+}
+
+// configKindEvents keeps this package's facts apart from the rank fact, which
+// shares KindConfigFact but has no "config." prefix.
+func configKindEvents(events []*event.Event) []*event.Event {
+	var out []*event.Event
+	for _, e := range events {
+		if e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config.") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The config facts have to come out of the collection path the Hub scrapes:
+// read through the process root, attributed to the pod, and still there on the
+// next round without a second read.
+func TestFactSource_ConfigFacts(t *testing.T) {
+	c := newCollection("node-a", fakeConfigNode(t))
+	c.refresh()
+
+	events, _, _, stats := c.snapshot()
+
+	cfgs := configKindEvents(events)
+	if len(cfgs) != 10 {
+		t.Fatalf("config facts = %d, want 10: %v", len(cfgs), cfgs)
+	}
+	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != len(cfgs) {
+		t.Errorf("config stats = %s, want one pod read with %d events", stats.Config, len(cfgs))
+	}
+	if stats.Config.NotFound != 0 || stats.Config.ReadFailed != 0 {
+		t.Errorf("config stats = %s, want a first-candidate hit", stats.Config)
+	}
+
+	// One event per value, and the values are the ones in the file.
+	byMetric := make(map[string]*event.Event, len(cfgs))
+	for _, e := range cfgs {
+		byMetric[e.Metric] = e
+	}
+	want := map[string]float64{
+		jobconfig.MetricTensorParallel:   2,
+		jobconfig.MetricPipelineParallel: 4,
+		jobconfig.MetricContextParallel:  8,
+		jobconfig.MetricExpertParallel:   8,
+		jobconfig.MetricTotalSteps:       500,
+		jobconfig.MetricLearningRate:     1.0e-06,
+		jobconfig.MetricMaxPromptLen:     4096,
+		jobconfig.MetricMaxRespLen:       8192,
+		jobconfig.MetricNodes:            2,
+		jobconfig.MetricGPUsPerNode:      8,
+	}
+	for metric, value := range want {
+		e, ok := byMetric[metric]
+		if !ok {
+			t.Errorf("no %s event", metric)
+			continue
+		}
+		if e.Value.Kind != event.ValueNumeric || e.Value.Numeric != value {
+			t.Errorf("%s = %+v, want numeric %v", metric, e.Value, value)
+		}
+	}
+
+	// A config belongs to a pod, not to a rank: the entity is the pod, and the
+	// UID that lets the Hub join it to the API is on every event.
+	for _, e := range cfgs {
+		if e.EntityID != "pod-"+testPodUID {
+			t.Errorf("%s entity = %q, want the pod UID", e.Metric, e.EntityID)
+		}
+		if e.PodUID != testPodUID || e.PID != 100 || e.NodeID != "node-a" {
+			t.Errorf("%s attribution = uid %q pid %d node %q",
+				e.Metric, e.PodUID, e.PID, e.NodeID)
+		}
+	}
+
+	// The rank fact is still produced from the same round: the config read is
+	// additive, not a replacement.
+	if got := len(eventsWithMetric(events, "rank")); got != 1 {
+		t.Errorf("rank events = %d, want 1", got)
+	}
+
+	// The second round must re-publish the facts from cache, not lose them or
+	// re-read the file: a config is written at launch and does not change.
+	c.refresh()
+	events, _, _, stats = c.snapshot()
+	if got := len(configKindEvents(events)); got != 10 {
+		t.Errorf("config facts on the second round = %d, want 10", got)
+	}
+	if stats.Config.Reads != 0 || stats.Config.Cached != 1 {
+		t.Errorf("second round config stats = %s, want a cache hit", stats.Config)
+	}
+}
+
+// The counters belong on the operator's line, next to the process counters.
+func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
+	c := newCollection("node-a", fakeConfigNode(t))
+	c.refresh()
+
+	rec := httptest.NewRecorder()
+	c.handleHealthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	body, err := io.ReadAll(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(body), "ok") {
+		t.Fatalf("healthz = %q, want it to start with ok", body)
+	}
+	for _, want := range []string{"cfg_pods=1", "cfg_read_ok=1", "cfg_events=10"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("healthz = %q, missing %s", body, want)
+		}
+	}
+}
+
+// A launcher with no config file on disk must not take the rank and peer facts
+// with it, and the skip must be visible as counters rather than as a failed
+// round.
+func TestFactSource_ConfigMissingKeepsRankFacts(t *testing.T) {
+	root := fakeConfigNode(t)
+	proc := filepath.Join(root, "proc")
+
+	// Remove the config, keep the command line: a hydra job that keeps its
+	// config somewhere this source does not look.
+	if err := os.Remove(filepath.Join(proc, "100", "root", "work", "job-1", "run",
+		".hydra", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newCollection("node-a", root)
+	c.refresh()
+	events, _, _, stats := c.snapshot()
+
+	if got := len(configKindEvents(events)); got != 0 {
+		t.Fatalf("config facts = %d, want 0", got)
+	}
+	if got := len(eventsWithMetric(events, "rank")); got != 1 {
+		t.Errorf("rank events = %d: a missing config voided the rank read", got)
+	}
+	// Three candidate paths, all absent: the read is counted, not retried
+	// inside the round, and the rank fact above still made it out.
+	if stats.Config.NotFound != 3 || stats.Config.ReadOK != 0 {
+		t.Errorf("config stats = %s, want every candidate missing", stats.Config)
+	}
+}

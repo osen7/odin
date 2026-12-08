@@ -8,6 +8,7 @@ import (
 
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/flow"
+	"github.com/osen7/odin/pkg/jobconfig"
 	"github.com/osen7/odin/pkg/rankinfo"
 )
 
@@ -31,20 +32,23 @@ const (
 	maxPeersPerProc = 32
 )
 
-// factSource reads the two facts the agent publishes beyond process state:
-// which rank a training process runs, and which TCP peers it is talking to.
+// factSource reads the facts the agent publishes beyond process state: which
+// rank a training process runs, which TCP peers it is talking to, and which
+// Hydra config its pod was launched with.
 //
-// Both packages already existed and neither was reachable from the agent, so
+// The three packages already existed and none was reachable from the agent, so
 // the node that could see the facts was the one binary that never produced
 // them. This type is the wiring: one scan of /proc per round, one rank binding
-// and one peer read per training process, all of it bounded and all of it
-// counted.
+// and one peer read per training process, and one config read per pod, all of
+// it bounded and all of it counted.
 //
 // The split of work follows the packages. rankinfo owns the chain
 // pid -> environ -> rank/gpus -> cgroup -> pod UID and does its own per-process
 // error handling; flow owns pid -> fd -> socket inode -> TCP tables -> peers and
-// does its own bounding. Nothing here re-parses either one's files, and nothing
-// here mutates them: this is a caller, not a second implementation.
+// does its own bounding; jobconfig owns pid -> cmdline -> run root ->
+// /proc/<pid>/root/config file -> parse and does its own deadlines, caps and
+// one-read-per-pod cache. Nothing here re-parses any of their files, and
+// nothing here mutates them: this is a caller, not a second implementation.
 //
 // It is separate from source.ProcSource even though both walk /proc: ProcSource
 // answers "is this process running", this answers "which rank is it and who is
@@ -55,6 +59,11 @@ type factSource struct {
 	nodeName string
 	maxProcs int
 	maxPeers int
+
+	// config reads each pod's Hydra config through the same rank bindings this
+	// round already produced. It keeps its own cache, so a pod is read once and
+	// its facts are re-published every round after that.
+	config *configSource
 }
 
 // newFactSource roots the reads at the host's procfs, derived from -sys-root.
@@ -70,6 +79,7 @@ func newFactSource(node, sysRoot string) *factSource {
 		nodeName: node,
 		maxProcs: maxFactProcsPerRound,
 		maxPeers: maxPeersPerProc,
+		config:   newConfigSource(node, sysRoot),
 	}
 }
 
@@ -129,6 +139,13 @@ type factStats struct {
 	// remote addresses past maxPeers for their process.
 	PeerEvents  int `json:"peer_events"`
 	PeerDropped int `json:"peer_dropped"`
+
+	// Config is the Hydra-config read, which is pod-scoped rather than
+	// process-scoped. It sits in this struct rather than beside it because
+	// /healthz and the Hub payload carry one accounting line: "a node whose
+	// config reads all time out" has to be as visible as "a node with no
+	// ranks".
+	Config jobconfig.DiscoverStats `json:"config"`
 }
 
 // String renders the counters on one line for /healthz.
@@ -148,7 +165,10 @@ func (s factStats) String() string {
 		// logging it every interval on a node where that is permanent.
 		line += " scan_error=" + strconv.Quote(s.ScanError)
 	}
-	return line
+	// Always present, even when zero: an operator comparing two nodes wants
+	// the same keys on both, and cfg_read_ok=0 next to pids=400 is the line
+	// that says the config read is not working on that node.
+	return line + " " + s.Config.String()
 }
 
 // collect runs one round.
@@ -202,6 +222,15 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		stats.RankEvents++
 		out = append(out, f.peerEvents(ts, b, &stats)...)
 	}
+
+	// The same bindings are the config read's input: the walk has already said
+	// which process is in which pod, so no second scan is needed. The read is
+	// per pod and cached, and outlives a rank that exits while its workers keep
+	// running.
+	cfgEvents, cfgStats := f.config.collect(ts, bindings)
+	stats.Config = cfgStats
+	out = append(out, cfgEvents...)
+
 	return out, stats
 }
 

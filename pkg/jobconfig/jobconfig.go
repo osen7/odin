@@ -15,11 +15,12 @@
 // # The file
 //
 // The platform database stores a run's curPath; the complete hyperparameters
-// are in <curPath>/run/.hydra/config.yaml. This package deliberately knows
-// neither: it takes an io.Reader. Reading curPath needs MySQL, and reading the
-// file needs the training cluster's NFS mount. Both belong to the caller. That
-// boundary is also what lets the parser be tested against a fixture instead of
-// a production filesystem.
+// are in <curPath>/run/.hydra/config.yaml. ParseHydra deliberately knows
+// neither: it takes an io.Reader, so the parser is testable against a fixture
+// instead of a production filesystem and a caller can hand it bytes from
+// anywhere. For the node-local agent that caller is Discoverer in discover.go,
+// which finds the file through /proc/<pid>/root -- the training container's own
+// root filesystem -- rather than through an NFS mount or the platform database.
 //
 // # Values, not an evaluated config
 //
