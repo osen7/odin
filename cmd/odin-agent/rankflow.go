@@ -42,7 +42,7 @@ const (
 // The three packages already existed and none was reachable from the agent, so
 // the node that could see the facts was the one binary that never produced
 // them. This type is the wiring: one scan of /proc per round, one rank binding
-// and one peer read per training process, and one config read per pod, all of
+// and one batched peer read per round, and one config read per pod, all of
 // it bounded and all of it counted.
 //
 // The split of work follows the packages. rankinfo owns the chain
@@ -166,7 +166,7 @@ type factStats struct {
 
 	// PeerReads counts processes whose sockets were read successfully; having
 	// no peer is an answer and counts here. PeerGone and PeerFailed are the
-	// ones flow.Read could not answer for.
+	// ones flow.ReadMany could not answer for.
 	//
 	// PeerRanked and PeerOnly split PeerReads by whether the process also
 	// published a rank, so PeerReads == PeerRanked + PeerOnly. The split is
@@ -305,6 +305,11 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// and the unranked peer reads. Ranked processes spend it first, so adding
 	// the unranked source cannot cost a rank fact its slot.
 	procsLeft := f.maxProcs
+	// peerTargets is the round's peer work, gathered before it is done. The
+	// per-process fd walk stays per process, but collecting the targets first
+	// lets one flow.ReadMany parse /proc/net/tcp{,6} once for all of them
+	// instead of once per process.
+	peerTargets := make([]peerTarget, 0, len(candidates)+len(unranked))
 	for i, c := range candidates {
 		if joblessScheduler(c.binding) {
 			stats.RankNoJob++
@@ -326,7 +331,11 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 
 		out = append(out, f.rankEvent(ts, c.binding, c.entity))
 		stats.RankEvents++
-		out = append(out, f.peerEvents(ts, c.binding, c.entity, true, &stats)...)
+		peerTargets = append(peerTargets, peerTarget{
+			binding: c.binding,
+			entity:  c.entity,
+			ranked:  true,
+		})
 	}
 
 	// The unranked processes are where the peer source used to go blind: a
@@ -344,8 +353,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			continue
 		}
 		procsLeft--
-		out = append(out, f.peerEvents(ts, c.binding, c.entity, false, &stats)...)
+		peerTargets = append(peerTargets, peerTarget{binding: c.binding, entity: c.entity})
 	}
+
+	// One table parse for the whole round, after every per-process fd walk has
+	// said which inodes each process holds.
+	out = append(out, f.peerEvents(ts, peerTargets, &stats)...)
 
 	// The same bindings are the config read's input: the walk has already said
 	// which process is in which pod and which hostjob entity names a host
@@ -474,65 +487,86 @@ func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding, entity string) *ev
 	}
 }
 
-// peerEvents publishes one event per remote address the process is connected
-// to, carrying the number of connections to it.
+// peerTarget is one process whose peers a round reads: the binding that names
+// it on the event, the entity the fact is published under, and whether it also
+// reported a rank (which only decides the counter the read lands in).
+type peerTarget struct {
+	binding rankinfo.Binding
+	entity  string
+	ranked  bool
+}
+
+// peerEvents publishes one event per remote address a target process is
+// connected to, carrying the number of connections to it.
 //
-// flow.Read joins the process's socket inodes against the kernel's TCP tables
-// and touches nothing else: no socket of our own, no attach to the process, no
-// signal. It is called for every ranked process this round publishes and for
-// every identified process that reports no rank; a launcher that exports no
-// RANK still owns connections, and on a node where ranks are sparse the peer
-// set was previously empty for that reason alone. (A rank de-duplicated onto
-// another process is represented by that process's read; a scheduler's idle
-// pool is not a job.) ranked only decides which counter the read lands in, so
-// PeerReads can be read as PeerRanked + PeerOnly.
+// The round's targets are read in one flow.ReadMany call. That still walks each
+// process's descriptors -- there is no way to learn which descriptors are
+// sockets without readlinking them -- but it joins all of them against a single
+// parse of /proc/net/tcp{,6}. Calling flow.Read per process made the table, not
+// the descriptors, the dominant cost of a scrape: every process re-read and
+// re-parsed thousands of node-wide rows it shared with every other process.
+//
+// The read touches nothing: no socket of our own, no attach to the process, no
+// signal. Targets are every ranked process this round publishes and every
+// identified process that reports no rank; a launcher that exports no RANK
+// still owns connections, and on a node where ranks are sparse the peer set was
+// previously empty for that reason alone. (A rank de-duplicated onto another
+// process is represented by that process's read; a scheduler's idle pool is not
+// a job.)
 //
 // The two failure modes are counted apart, because they are different
 // operational events: a process that exited between the scan and the read is a
 // rank restarting and should not look like a scrape that failed.
-func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, entity string, ranked bool, stats *factStats) []*event.Event {
-	peers, err := flow.Read(f.procRoot, b.PID)
-	if err != nil {
-		if errors.Is(err, flow.ErrProcessGone) {
-			stats.PeerGone++
-			return nil
+func (f *factSource) peerEvents(ts uint64, targets []peerTarget, stats *factStats) []*event.Event {
+	pids := make([]uint32, len(targets))
+	for i, t := range targets {
+		pids[i] = t.binding.PID
+	}
+	peersByPID, errs := flow.ReadMany(f.procRoot, pids)
+
+	var out []*event.Event
+	for i, t := range targets {
+		if err := errs[i]; err != nil {
+			if errors.Is(err, flow.ErrProcessGone) {
+				stats.PeerGone++
+				continue
+			}
+			stats.PeerFailed++
+			continue
 		}
-		stats.PeerFailed++
-		return nil
-	}
-	stats.PeerReads++
-	if ranked {
-		stats.PeerRanked++
-	} else {
-		stats.PeerOnly++
-	}
+		stats.PeerReads++
+		if t.ranked {
+			stats.PeerRanked++
+		} else {
+			stats.PeerOnly++
+		}
 
-	summaries := flow.Aggregate(peers)
-	if len(summaries) > f.maxPeers {
-		// Aggregate orders by connection count, so the kept peers are the
-		// busiest and the dropped ones are the quiet tail.
-		stats.PeerDropped += len(summaries) - f.maxPeers
-		summaries = summaries[:f.maxPeers]
-	}
+		summaries := flow.Aggregate(peersByPID[t.binding.PID])
+		if len(summaries) > f.maxPeers {
+			// Aggregate orders by connection count, so the kept peers are the
+			// busiest and the dropped ones are the quiet tail.
+			stats.PeerDropped += len(summaries) - f.maxPeers
+			summaries = summaries[:f.maxPeers]
+		}
 
-	out := make([]*event.Event, 0, len(summaries))
-	for _, peer := range summaries {
-		out = append(out, &event.Event{
-			TS:       ts,
-			Kind:     event.KindTransportBW,
-			Source:   "procfs",
-			EntityID: entity,
-			Metric:   peerCountMetric(peer.RemoteIP),
-			NodeID:   f.nodeName,
-			PodName:  b.PodName,
-			PodUID:   b.PodUID,
-			PID:      b.PID,
-			Value: event.Value{
-				Kind:    event.ValueNumeric,
-				Numeric: float64(peer.Peers),
-			},
-		})
-		stats.PeerEvents++
+		for _, peer := range summaries {
+			out = append(out, &event.Event{
+				TS:       ts,
+				Kind:     event.KindTransportBW,
+				Source:   "procfs",
+				EntityID: t.entity,
+				Metric:   peerCountMetric(peer.RemoteIP),
+				NodeID:   f.nodeName,
+				PodName:  t.binding.PodName,
+				PodUID:   t.binding.PodUID,
+				PID:      t.binding.PID,
+				Value: event.Value{
+					Kind:    event.ValueNumeric,
+					Numeric: float64(peer.Peers),
+				},
+			})
+			stats.PeerEvents++
+		}
 	}
 	return out
 }

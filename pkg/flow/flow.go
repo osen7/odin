@@ -180,31 +180,111 @@ type Peer struct {
 //
 // The package comment explains what Read cannot see: RDMA peers, and sockets
 // belonging to a process in another network namespace.
+//
+// Read is ReadMany for one process. The batch form exists because the two TCP
+// tables are node-wide state: joining a process list against them should parse
+// them once, not once per process.
 func Read(procRoot string, pid uint32) ([]Peer, error) {
+	peers, errs := ReadMany(procRoot, []uint32{pid})
+	if err := errs[0]; err != nil {
+		return nil, err
+	}
+	return peers[pid], nil
+}
+
+// ReadMany returns the TCP connections held by each of pids, reading and
+// parsing the two kernel TCP tables once for the whole batch.
+//
+// The join is exactly Read's: per process, collect the socket inodes behind
+// /proc/<pid>/fd, then look each inode up in /proc/net/tcp{,6}. The per-process
+// half is unavoidable -- every descriptor has to be readlinked to learn whether
+// it is a socket -- but the table half is not process-specific, and on a node
+// with hundreds of training processes the tables run to thousands of rows. Read
+// parsing them once per pid made the table, not the descriptors, the dominant
+// cost of a scrape; here it is parsed once per batch.
+//
+// The returned map holds an entry only for a pid that produced at least one
+// peer: a process with no TCP socket is absent, which is the batch spelling of
+// Read's (nil, nil). errs is parallel to pids -- errs[i] belongs to pids[i] and
+// is nil when that process was read. A process that exited is reported in its
+// own slot as an error matching ErrProcessGone (and fs.ErrNotExist); it does not
+// affect any other process in the batch. A pid repeated in pids is scanned once
+// per occurrence and its result is the same either way; callers should pass
+// each pid once, which the agent's round does by construction.
+//
+// If the TCP table itself is unreadable, every pid that had socket descriptors
+// receives that error, while a pid with none still reports no peers and no
+// error -- the same answer Read gives it, because it never needs the table.
+//
+// ReadMany does not stop at the first failure and does not return an aggregate
+// error: one unreadable process in a node-wide scan is a counter, not a failed
+// round. Callers decide which errors are normal (ErrProcessGone) and which are
+// not (fs.ErrPermission, a broken procfs).
+func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
 	root := procRoot
 	if root == "" {
 		root = defaultProcRoot
 	}
 
-	fdDir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10), "fd")
-	inodes, err := socketInodes(fdDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w: pid %d: %w", ErrProcessGone, pid, err)
-		}
-		return nil, fmt.Errorf("flow: pid %d: %w", pid, err)
+	out := make(map[uint32][]Peer, len(pids))
+	errs := make([]error, len(pids))
+	if len(pids) == 0 {
+		return out, errs
 	}
-	// No socket descriptors means there is nothing to join, and reading two
-	// tables for a process that cannot match anything is wasted work.
-	if len(inodes) == 0 {
-		return nil, nil
+
+	// scan is one process whose descriptors have been read and whose socket
+	// inodes are waiting for the shared table.
+	type scan struct {
+		pos    int
+		pid    uint32
+		inodes map[uint64]struct{}
+	}
+	scans := make([]scan, 0, len(pids))
+	for i, pid := range pids {
+		fdDir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10), "fd")
+		inodes, err := socketInodes(fdDir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				errs[i] = fmt.Errorf("%w: pid %d: %w", ErrProcessGone, pid, err)
+			} else {
+				errs[i] = fmt.Errorf("flow: pid %d: %w", pid, err)
+			}
+			continue
+		}
+		// No socket descriptors means there is nothing to join. Skipping the
+		// scan here is also what lets a batch of only socket-less processes
+		// avoid the table read entirely, as Read does for one.
+		if len(inodes) == 0 {
+			continue
+		}
+		scans = append(scans, scan{pos: i, pid: pid, inodes: inodes})
+	}
+	if len(scans) == 0 {
+		return out, errs
 	}
 
 	conns, err := readTCPTables(root)
 	if err != nil {
-		return nil, err
+		for _, s := range scans {
+			errs[s.pos] = err
+		}
+		return out, errs
 	}
 
+	for _, s := range scans {
+		if peers := peersFor(s.inodes, conns); len(peers) > 0 {
+			out[s.pid] = peers
+		}
+	}
+	return out, errs
+}
+
+// peersFor joins one process's socket inodes against the already-parsed table.
+//
+// An inode in neither table is skipped: it may be a Unix socket, a netlink
+// socket, or a connection that closed between the fd scan and the table read.
+// The result is sorted so two reads of an unchanged process are identical.
+func peersFor(inodes map[uint64]struct{}, conns map[uint64]conn) []Peer {
 	peers := make([]Peer, 0, len(inodes))
 	for inode := range inodes {
 		c, ok := conns[inode]
@@ -221,10 +301,10 @@ func Read(procRoot string, pid uint32) ([]Peer, error) {
 		})
 	}
 	if len(peers) == 0 {
-		return nil, nil
+		return nil
 	}
 	sortPeers(peers)
-	return peers, nil
+	return peers
 }
 
 // socketInodes collects the socket inodes behind a process's descriptors.
@@ -246,6 +326,10 @@ func socketInodes(fdDir string) (map[uint64]struct{}, error) {
 	defer dir.Close()
 
 	inodes := make(map[uint64]struct{})
+	// The directory path is the same for every descriptor, and filepath.Join
+	// would re-clean it per entry. Concatenating the fixed prefix is both
+	// cheaper and exact: entry names never contain a separator.
+	prefix := fdDir + "/"
 	for seen := 0; seen < maxFDs; {
 		want := min(maxFDs-seen, fdReadBatch)
 		entries, readErr := dir.ReadDir(want)
@@ -256,7 +340,7 @@ func socketInodes(fdDir string) (map[uint64]struct{}, error) {
 			seen++
 			// A descriptor can close between the directory read and this
 			// readlink. That is a race with the process, not a failure.
-			target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+			target, err := os.Readlink(prefix + entry.Name())
 			if err != nil {
 				continue
 			}
@@ -337,7 +421,13 @@ func readTCPTables(root string) (map[uint64]conn, error) {
 // collide.
 func parseTCPTable(raw string) map[uint64]conn {
 	conns := make(map[uint64]conn)
-	for _, line := range strings.Split(raw, "\n") {
+	for len(raw) > 0 {
+		line := raw
+		if i := strings.IndexByte(raw, '\n'); i >= 0 {
+			line, raw = raw[:i], raw[i+1:]
+		} else {
+			raw = ""
+		}
 		c, inode, ok := parseTCPLine(line)
 		if !ok || inode == 0 {
 			continue
@@ -355,9 +445,22 @@ func parseTCPTable(raw string) map[uint64]conn {
 // state, and field 9 is the inode. The layout is proc(5)'s, checked against a
 // live 5.15 kernel: on that kernel the inode column is field 9 and any row
 // shorter than that is not a TCP row.
+//
+// The ten fields this function needs are scanned out of the line rather than
+// materialised with strings.Fields. Fields would allocate a fifteen-string
+// slice for every row, and a node-wide table has thousands of rows: the
+// allocation is the cost of parsing, not the decode.
 func parseTCPLine(line string) (conn, uint64, bool) {
-	f := strings.Fields(line)
-	if len(f) < 10 || !strings.HasSuffix(f[0], ":") {
+	var f [10]string
+	for i := range f {
+		field, rest, ok := nextField(line)
+		if !ok {
+			return conn{}, 0, false
+		}
+		f[i] = field
+		line = rest
+	}
+	if !strings.HasSuffix(f[0], ":") {
 		return conn{}, 0, false
 	}
 
@@ -384,6 +487,24 @@ func parseTCPLine(line string) (conn, uint64, bool) {
 		remotePort: remotePort,
 		state:      tcpStateName(state),
 	}, inode, true
+}
+
+// nextField splits the next space- or tab-delimited field off s, returning it
+// and the remainder after it. ok is false when s holds no further field.
+func nextField(s string) (field, rest string, ok bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i == len(s) {
+		return "", "", false
+	}
+	s = s[i:]
+	j := 0
+	for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+		j++
+	}
+	return s[:j], s[j:], true
 }
 
 // parseProcEndpoint splits and decodes one "address:port" field.
