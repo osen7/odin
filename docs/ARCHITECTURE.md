@@ -118,6 +118,43 @@ type Coverage struct {
 
 有了 `Coverage`，结论才能诚实地说：「判它是 ECC，依据 GPU 遥测 + 主机 RDMA；交换机层没接，所以不排除同时存在链路退化。」没有它，全栈数据源只是把不确定性藏起来。
 
+## 5.5 作业身份
+
+事故对象要跨重启收敛，前提是"同一个作业"每次都得到同一个标识。这一步在 K8s
+里是免费的（pod 有 UID、平台有 `ky-sid` 标签），在裸起的环境里不是——而"兼容
+所有训练任务"意味着必须覆盖后者。
+
+身份按四层解析，**命中即止，且每一层都记录来源**：
+
+| 层 | 判据 | Entity 形式 | 验证状态 |
+|---|---|---|---|
+| 1. K8s pod | cgroup 里有 `kubepods-…-pod<uid>` | pod 名或 pod UID | 真机验证 |
+| 2. 调度器作业号 | `RAY_JOB_ID` / `SLURM_JOB_ID` / `PBS_JOBID` / `LSB_JOBID` | `<kind>:<id>`，如 `ray:02000000` | Ray 真机验证；Slurm/PBS/LSF 按公开约定实现，**未在真实集群验证** |
+| 3. 命令行 | `.sh` 入口 > `--runtime` > `.py`（相对路径按 `/proc/<pid>/cwd` 解析） | `host:<uid>:<路径>` | 真机验证 |
+| 4. 识别不出 | argv 被改写（如非 Ray 的 `ray::*`）、编译型程序、`python -c` | —— | 计入 `host_unidentified`，**不猜** |
+
+几条由现场数据逼出来的规则：
+
+- **调度器作业号优先于路径**。Ray worker 的 argv 会被 libray 改写成
+  `ray::WorkerDict`，路径规则完全失效；而它的环境里有 `RAY_JOB_ID`。宿主作业
+  的 rank 甚至不在环境变量里，而在命令行（`--rank 16`），所以两条都要有。
+- **Entity 不含 uid**。一个 Ray 作业的 worker 可能跑在不同容器、不同 uid 下，
+  把 uid 拼进去会把一个作业拆成多个。
+- **每轮按 `(Entity, Rank)` 去重**。现场有 `timeout 4500s python … --rank 16`，
+  wrapper 与子进程落到同一 Entity、都报 rank 16；不去重会让"重复 rank"检测器
+  把父子关系误报成两个进程抢一个 rank。去重保留 PID 较大者（真正持有 socket 的
+  子进程）；跨实体的重复 rank 仍然由检测器抓到。
+- **Ray 的 `ffffffff` 是哨兵**，表示"不属于任何作业的 idle worker"，只计数
+  （`rank_nojob`）不发 rank 事实。
+- **退出 ≠ 读不到**。`/proc/<pid>` 在进程被回收前一直存在，但 mm 已释放，
+  `open(environ)` 返回 `ESRCH`。忙碌节点上一次扫描有 68% 的 PID 处于这个状态
+  （实测 3508 个里 2378 个），把它们记成 `unreadable` 会让churn看起来像权限
+  故障。两个计数器必须分开。
+
+已知未覆盖：Ray 的 dashboard/monitor/autoscaler 没有 `RAY_JOB_ID`，仍以路径实体
+产出 rank 0；Slurm 的数组作业（`123[]`）与带簇前缀的 id 会按字符集判非法并丢弃
+（宁可没有，不发布可疑 id）。
+
 ## 6. 部署形态
 
 同一份 agent，三种装法，不改代码：
