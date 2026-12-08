@@ -279,6 +279,9 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 	}
 
 	holders := collectHostAcceleratorProcesses(events)
+	// Which pool a node belongs to decides what unattributed framebuffer means
+	// there; see poolSeverity.
+	pools := nodePools(events)
 
 	nodes := make([]string, 0, len(hitsByNode))
 	for node := range hitsByNode {
@@ -288,7 +291,7 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 
 	scenes := make([]*Scene, 0, len(nodes))
 	for _, node := range nodes {
-		scenes = append(scenes, gpuUnattributedScene(node, hitsByNode[node], holders[node]))
+		scenes = append(scenes, gpuUnattributedScene(node, pools[node], hitsByNode[node], holders[node]))
 	}
 	sortScenes(scenes)
 	return scenes
@@ -454,7 +457,7 @@ func containsPID(pids []uint32, pid uint32) bool {
 
 // gpuUnattributedScene builds one node's scene from the devices that met the
 // condition.
-func gpuUnattributedScene(node string, hits []gpuUnattributedHit, holders []*hostAcceleratorProcess) *Scene {
+func gpuUnattributedScene(node, pool string, hits []gpuUnattributedHit, holders []*hostAcceleratorProcess) *Scene {
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].device != hits[j].device {
 			return hits[i].device < hits[j].device
@@ -469,6 +472,16 @@ func gpuUnattributedScene(node string, hits []gpuUnattributedHit, holders []*hos
 		if h.bytes >= gpuUnattributedCriticalBytes {
 			severity = event.SeverityCritical
 		}
+	}
+	// The pool decides what this means. On a user-facing pool a GPU held by a
+	// Docker container is how people work: inference servers run beside
+	// containerd on the same nodes, and some outlive the docker service that
+	// started them. On a managed pool the same reading is a scheduling
+	// conflict. Downgrading is not tolerance of the condition; it is the
+	// difference between "someone is using their node" and "the scheduler is
+	// about to place a job on a full card".
+	if isUserFacingPool(pool) {
+		severity = event.SeverityWarning
 	}
 
 	s := &Scene{
@@ -490,7 +503,16 @@ func gpuUnattributedScene(node string, hits []gpuUnattributedHit, holders []*hos
 			"%s: %.1f GiB used, pod=\"\" namespace=\"\" (no pod attribution) for %d consecutive rounds",
 			h.device, h.bytes/gpuBytesPerGiB, h.streak))
 	}
+	poolLine := "node pool unknown"
+	switch {
+	case pool == "":
+	case isUserFacingPool(pool):
+		poolLine = fmt.Sprintf("node pool %s is user-facing: interactive inference runs here beside the scheduler, so this is expected and is not a fault on its own", pool)
+	default:
+		poolLine = fmt.Sprintf("node pool %s is scheduler-managed: a job placed here will find these cards full", pool)
+	}
 	s.Detail = append(s.Detail,
+		poolLine,
 		"the exporter attributed this framebuffer to no pod, so pod-based scheduling accounting cannot see it")
 
 	if len(holders) == 0 {
@@ -583,4 +605,29 @@ func (d *GPUUnattributedDetector) breakStreaks() {
 	for _, st := range d.pairs {
 		st.streak = 0
 	}
+}
+
+// MetricNodePool is the fact name pkg/cluster publishes per node.
+const MetricNodePool = "node.pool"
+
+// nodePools indexes this round's node-pool facts.
+func nodePools(events []*event.Event) map[string]string {
+	out := make(map[string]string, 8)
+	for _, e := range events {
+		if e == nil || e.Metric != MetricNodePool || e.Value.Text == "" {
+			continue
+		}
+		out[e.NodeID] = e.Value.Text
+	}
+	return out
+}
+
+// isUserFacingPool reports whether a pool is one people work in directly.
+//
+// On this platform "coding" and "agent" are the user pools: interactive
+// sessions, docker inference servers, notebooks. "infra" and "cog1" are
+// scheduler-managed. An unknown pool is treated as managed, because the
+// expensive mistake is silence on a card the scheduler is about to use.
+func isUserFacingPool(pool string) bool {
+	return strings.Contains(pool, "coding") || strings.Contains(pool, "agent")
 }

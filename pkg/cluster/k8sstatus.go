@@ -157,7 +157,12 @@ type k8sStatusPod struct {
 func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.Event, K8sStatusStats) {
 	var stats K8sStatusStats
 
+	// The pool facts come first so a round that fails on pods still reports
+	// which nodes belong where; they are the cheapest list in the cycle.
+	poolEvents := s.nodePoolEvents(ctx, now)
+
 	podList := &corev1.PodList{}
+
 	if err := s.client.List(ctx, podList); err != nil {
 		log.Printf("k8s-status: list pods failed, skipping this cycle: %v", err)
 		return nil, stats
@@ -253,7 +258,7 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	}
 
 	stats.Pods = len(pods)
-	return out, stats
+	return append(poolEvents, out...), stats
 }
 
 // trainingPodIdentity decides whether a pod belongs to a training job.
@@ -482,4 +487,39 @@ func boolNumber(v bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+// MetricNodePool names the fact that carries a node's reserved pool.
+const MetricNodePool = "node.pool"
+
+// nodePoolEvents publishes each node's reserved pool.
+//
+// The pool decides what an observation means. On the user-facing pools a GPU
+// held by a Docker container is how people work -- inference servers run beside
+// containerd, and some keep running after the docker service is stopped. On the
+// managed pools the same reading is a scheduling conflict. A detector cannot
+// tell the two apart from GPU metrics alone, so the pool travels with the facts.
+func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) []*event.Event {
+	var nodes corev1.NodeList
+	if err := s.client.List(ctx, &nodes); err != nil {
+		return nil
+	}
+	out := make([]*event.Event, 0, len(nodes.Items))
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		pool := n.Labels["reserved"]
+		if pool == "" {
+			continue
+		}
+		out = append(out, &event.Event{
+			TS:       uint64(ts.UnixMilli()),
+			Kind:     event.KindConfigFact,
+			Source:   "k8s",
+			EntityID: n.Name,
+			Metric:   MetricNodePool,
+			Value:    event.Value{Kind: event.ValueText, Text: pool},
+			NodeID:   n.Name,
+		})
+	}
+	return out
 }
