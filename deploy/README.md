@@ -264,3 +264,40 @@ kubectl get nodes -o custom-columns=NAME:.metadata.name,IP:.status.addresses[0].
 - [项目 README](../README.md)
 - [架构文档](../docs/WORKSPACE_ARCHITECTURE.md)
 - [快速开始](../QUICKSTART.md)
+
+## 训练日志通路（默认关闭）
+
+Hub 除了抓 DCGM / node-exporter / agent，还可以从 Elasticsearch 读训练日志，
+由此产出 `step_duration_ms` 和 `rl.*` / `perf.*` / `pipe.*` / `seq.*` 指标，
+喂给步时长和 RL 健康检测器。这条通路**默认关闭**，不配 `-es-url` 时 Hub 启动
+正常、只少这一类输入。
+
+打开需要三样：
+
+```bash
+# 1. 凭据只走环境变量，不进 flag（flag 会出现在 ps 和 pod spec 里）
+kubectl -n odin-system create secret generic odin-es \
+  --from-literal=user='<只读账号>' \
+  --from-literal=password='<密码>'
+
+# 2. 在 hub-deployment.yaml 里取消 -es-url / -es-index / -log-window /
+#    -log-max-docs 和 env 段的注释
+
+# 3. 重新 apply
+kubectl apply -k deploy/
+```
+
+窗口怎么定：`-log-window` 是每个作业每轮读多久的日志。检测器是**无状态**的，
+每轮重新读一个窗口，所以窗口必须覆盖足够多的采样点——`StepTimeDetector`
+至少需要 8 个 step，而生产 RL 作业 2–5 分钟才一步，默认 10 分钟往往不够。
+按作业节奏调到 30–60 分钟；ES 侧的开销随窗口线性增长。
+
+看这条通路是否在跑：
+
+```bash
+kubectl -n odin-system logs deploy/odin-hub | grep training-log
+# 期望：training-log: N active job(s), K sid(s), E event(s), F query failure(s)
+```
+
+`F` 不为 0 通常是 ES 认证失败或 sid 在该窗口里没有日志；两种情况都只影响这条
+通路，DCGM 和 agent 不受影响。
