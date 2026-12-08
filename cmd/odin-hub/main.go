@@ -210,7 +210,14 @@ func newDetectors() []detector.Detector {
 		// The first consumer of the numeric sources. The two above read faults
 		// the hardware reports about itself; this one reads the cases where
 		// nothing is reported and a node is simply off its peers.
-		&detector.PeerDeviationDetector{},
+		// PeerDeviationDetector is disabled until it is calibrated against real
+		// jobs. In its first two minutes in production it opened 47 incidents:
+		// comparing power and tensor activity across every GPU of a job flags
+		// ranks that are simply in different phases (checkpointing, generation,
+		// between micro-batches). The per-metric rules are reasoned, not
+		// measured, and a detector that fires more often than the faults it
+		// looks for is worse than no detector.
+		// &detector.PeerDeviationDetector{},
 		// Real-time throughput monitoring inspired by BCCL: while BCCL instruments
 		// NCCL for per-communicator bandwidth, we observe port-level throughput from
 		// sysfs. A port at 25% of peer median is the early warning that training
@@ -337,7 +344,18 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 	// is how a fault ending is observed, and skipping the call on len==0 would
 	// mean the last fault before a recovery never resolved.
 	var dropped int
+	// Per-scene cap on top of the global one. A single detector finding the
+	// same condition on fifty entities is one story, not fifty objects.
+	const maxPerScenePerCycle = 3
+	perScene := make(map[string]int, 8)
 	for _, ch := range tracker.Reconcile(allScenes) {
+		if ch.Action == incident.Create {
+			if perScene[ch.Key.Scene] >= maxPerScenePerCycle {
+				dropped++
+				continue
+			}
+			perScene[ch.Key.Scene]++
+		}
 		// A detector that goes noisy must not turn into a write amplifier: 57
 		// incidents in the first five minutes of production were enough to
 		// make the output unreadable, and every one of them is an API write.
@@ -584,6 +602,13 @@ func dns1123Prefix(id string) string {
 // attribution is a node- or device-level fault with no owner yet; those go to
 // odinFallbackNamespace, where Odin itself runs.
 func incidentNamespace(scene *detector.Scene) string {
+	// A cluster-scoped condition has no owning workload, and letting the pods
+	// carry their own namespaces in would put the same condition in as many
+	// namespaces as there are queued jobs -- which is exactly how one shortage
+	// became twenty objects.
+	if scene.Subject == "cluster" {
+		return odinFallbackNamespace
+	}
 	for _, wl := range scene.Workloads {
 		if wl.Namespace != "" {
 			return wl.Namespace
