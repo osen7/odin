@@ -59,6 +59,7 @@ import (
 
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/source"
+	"github.com/osen7/odin/pkg/vmexport"
 )
 
 var (
@@ -74,6 +75,12 @@ var (
 			"mount (the DaemonSet mounts the host's at /host/proc)")
 	nodeName = flag.String("node-name", "",
 		"node identity; empty reads NODE_NAME then the hostname")
+	vmURL = flag.String("vm-url", "",
+		"VictoriaMetrics import endpoint; empty disables export. The endpoint "+
+			"is an environment property (which store this cluster runs), so it "+
+			"is a flag rather than a constant")
+	vmInterval = flag.Duration("vm-interval", 15*time.Second,
+		"how often to export the round's bounded aggregates")
 )
 
 func main() {
@@ -103,13 +110,41 @@ func run() error {
 
 	c := newCollection(node, *sysRoot)
 
+	// The metrics store's address is a property of the cluster the agent runs
+	// in, not of the agent: the flag keeps deploy/ from naming one store for
+	// every environment, and leaving it empty keeps export off by default.
+	var vm *vmexport.Exporter
+	if *vmURL != "" {
+		vm = &vmexport.Exporter{URL: *vmURL, Node: node, Interval: *vmInterval}
+		c.vm = vm
+	}
+
 	// One read before serving, so the first scrape after startup returns data
 	// rather than an empty set. Counter-derived metrics still need a second
 	// read to produce a delta; that is inherent to a counter, not to this.
 	c.refresh()
 
 	go c.loop(ctx, *interval)
-	return serve(ctx, *listenAddr, c)
+
+	if vm == nil {
+		return serve(ctx, *listenAddr, c)
+	}
+
+	// The export loop is its own goroutine so a slow or dead metrics store
+	// never delays a /proc read. Shutdown cancels it and waits, but the wait is
+	// bounded by Export's 5s request timeout, not by the store's health.
+	log.Printf("exporting aggregates to %s every %s", *vmURL, vm.Interval)
+	vmCtx, vmCancel := context.WithCancel(ctx)
+	vmDone := make(chan struct{})
+	go func() {
+		defer close(vmDone)
+		c.vmLoop(vmCtx, vm)
+	}()
+
+	err := serve(ctx, *listenAddr, c)
+	vmCancel()
+	<-vmDone
+	return err
 }
 
 // nodeIdentity resolves which machine this is. The downward API is preferred
@@ -139,12 +174,23 @@ type collection struct {
 	proc  *source.ProcSource
 	facts *factSource
 
+	// vm is the metrics exporter, nil when -vm-url is empty. It is assigned
+	// once before serving and never reassigned, so /healthz can read its
+	// atomic counters without the collection lock.
+	vm *vmexport.Exporter
+
 	mu     sync.RWMutex
 	events []*event.Event
 	// stats is the last round's accounting for the rank and peer facts. It
 	// sits under the same lock as the events it describes, so a scrape cannot
 	// pair this round's counters with last round's payload.
-	stats  factStats
+	stats factStats
+	// vmSnap is the bounded aggregate view of the last completed round and
+	// vmGen counts the rounds that produced one. They sit under the same lock
+	// as stats for the same reason: an export must never pair this round's
+	// counters with last round's payload.
+	vmSnap vmexport.Snapshot
+	vmGen  uint64
 	readAt time.Time
 	// reads counts completed reads, so a caller can tell a fresh agent that
 	// has no deltas yet from a stuck one.
@@ -175,10 +221,26 @@ func (c *collection) refresh() {
 	events := append(c.rdma.Collect(), c.proc.Collect()...)
 	events = append(events, facts...)
 
+	// The exporter's input is assembled from the same round, under the same
+	// timestamp, so a point in VictoriaMetrics and an event in the Hub describe
+	// one observation. Unattributed is left nil: the agent has no framebuffer
+	// byte source, and no series is defined for it.
+	snap := vmexport.Snapshot{
+		TS:            int64(ts),
+		AccelProcs:    stats.GPUProcs,
+		RankFacts:     stats.RankEvents,
+		PeerEdges:     stats.PeerEvents,
+		CFGReadOK:     stats.Config.ReadOK,
+		Users:         c.facts.vm.users,
+		DeviceHolders: c.facts.vm.devices,
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.events = events
 	c.stats = stats
+	c.vmSnap = snap
+	c.vmGen++
 	c.readAt = time.Now()
 	c.reads++
 }
@@ -320,5 +382,13 @@ func (c *collection) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
-	fmt.Fprintf(w, "ok\n%s\n", stats)
+	// The export counters are always present, zero when export is disabled, so
+	// a dashboard parses the same keys on every node. A failing store is a
+	// counter here and not a non-200: the agent is alive whether or not
+	// VictoriaMetrics is.
+	var vmOK, vmFail uint64
+	if c.vm != nil {
+		vmOK, vmFail = c.vm.Stats()
+	}
+	fmt.Fprintf(w, "ok\n%s\nvm_export_ok=%d vm_export_fail=%d\n", stats, vmOK, vmFail)
 }
