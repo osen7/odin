@@ -24,6 +24,15 @@
 // uid's /proc/<pid>/environ is gated by the kernel's ptrace access check, so the
 // capability is what makes the read legal. The agent never calls ptrace itself;
 // the DaemonSet grants the capability for file access, not for tracing.
+//
+// Two of the facts it publishes come from the same /proc walk. A rank binding
+// comes from pkg/rankinfo: RANK and CUDA_VISIBLE_DEVICES exist only in the
+// training process's environment, and the cgroup path is the only place the
+// kernel states which pod that process belongs to. A TCP peer set comes from
+// pkg/flow: socket inodes out of /proc/<pid>/fd joined against /proc/net/tcp{,6}
+// answer "who is this rank talking to" without attaching to it. Both are wired
+// in rankflow.go, and both belong here rather than in the Hub for the same
+// reason as /sys: they describe only the machine that is read.
 package main
 
 import (
@@ -52,7 +61,9 @@ var (
 	interval   = flag.Duration("interval", 15*time.Second,
 		"how often to read /sys and /proc")
 	sysRoot = flag.String("sys-root", "",
-		"root for /sys and /proc reads; empty means the live host")
+		"root for /sys and /proc reads; empty means the live host. The rank "+
+			"and peer facts read <sys-root>/proc, which must be a procfs mount "+
+			"(the DaemonSet mounts the host's at /host/proc)")
 	nodeName = flag.String("node-name", "",
 		"node identity; empty reads NODE_NAME then the hostname")
 )
@@ -115,12 +126,17 @@ func nodeIdentity() string {
 // whatever interval the caller happened to use, making a byte-rate depend on
 // scrape timing rather than on the hardware.
 type collection struct {
-	node string
-	rdma *source.RDMASource
-	proc *source.ProcSource
+	node  string
+	rdma  *source.RDMASource
+	proc  *source.ProcSource
+	facts *factSource
 
 	mu     sync.RWMutex
 	events []*event.Event
+	// stats is the last round's accounting for the rank and peer facts. It
+	// sits under the same lock as the events it describes, so a scrape cannot
+	// pair this round's counters with last round's payload.
+	stats  factStats
 	readAt time.Time
 	// reads counts completed reads, so a caller can tell a fresh agent that
 	// has no deltas yet from a stuck one.
@@ -129,9 +145,10 @@ type collection struct {
 
 func newCollection(node, root string) *collection {
 	return &collection{
-		node: node,
-		rdma: source.NewRDMASourceAt(root, node),
-		proc: source.NewProcSourceAt(root, node),
+		node:  node,
+		rdma:  source.NewRDMASourceAt(root, node),
+		proc:  source.NewProcSourceAt(root, node),
+		facts: newFactSource(node, root),
 	}
 }
 
@@ -141,11 +158,19 @@ func newCollection(node, root string) *collection {
 // 8 RDMA ports never blocks a scrape, and a scrape never sees a half-built
 // set: it gets the previous complete read instead.
 func (c *collection) refresh() {
+	// One timestamp for the rank and peer facts: they are produced from the
+	// same /proc walk and describe the same processes, so dating them
+	// separately would suggest an ordering that does not exist.
+	ts := uint64(time.Now().UnixMilli())
+	facts, stats := c.facts.collect(ts)
+
 	events := append(c.rdma.Collect(), c.proc.Collect()...)
+	events = append(events, facts...)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.events = events
+	c.stats = stats
 	c.readAt = time.Now()
 	c.reads++
 }
@@ -168,10 +193,10 @@ func (c *collection) loop(ctx context.Context, every time.Duration) {
 // Sharing the pointers is safe because a source builds fresh Events on every
 // read and never mutates one it has already returned, so a handler marshalling
 // the previous set cannot see it change underneath.
-func (c *collection) snapshot() ([]*event.Event, time.Time, uint64) {
+func (c *collection) snapshot() ([]*event.Event, time.Time, uint64, factStats) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.events, c.readAt, c.reads
+	return c.events, c.readAt, c.reads, c.stats
 }
 
 // payload is the wire format: the events plus enough about the read to tell a
@@ -184,6 +209,13 @@ type payload struct {
 	Reads  uint64         `json:"reads"`
 	Count  int            `json:"count"`
 	Events []*event.Event `json:"events"`
+
+	// Stats is what the rank and peer read had to skip to produce its part of
+	// Events. It is here rather than only in /healthz because the Hub sees
+	// this and not the liveness endpoint: "no rank bindings on a node with
+	// 400 training processes" is a fact the Hub cannot otherwise distinguish
+	// from "a node with no training running".
+	Stats factStats `json:"stats"`
 }
 
 // serve publishes the events over HTTP and blocks until the context is done.
@@ -197,13 +229,9 @@ type payload struct {
 // posture changes, the fix is a NetworkPolicy restricting the port to the Hub,
 // not an auth scheme here.
 func serve(ctx context.Context, addr string, c *collection) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/events", c.handleEvents)
-	mux.HandleFunc("/healthz", c.handleHealthz)
-
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           c.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -231,7 +259,7 @@ func serve(ctx context.Context, addr string, c *collection) error {
 }
 
 func (c *collection) handleEvents(w http.ResponseWriter, r *http.Request) {
-	events, readAt, reads := c.snapshot()
+	events, readAt, reads, stats := c.snapshot()
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(payload{
@@ -239,11 +267,24 @@ func (c *collection) handleEvents(w http.ResponseWriter, r *http.Request) {
 		ReadAt: readAt,
 		Reads:  reads,
 		Count:  len(events),
+		Stats:  stats,
 		Events: events,
 	}); err != nil {
 		// The status is already sent by now, so this can only be logged.
 		log.Printf("encode events: %v", err)
 	}
+}
+
+// routes wires the two endpoints onto a mux.
+//
+// A method rather than four lines inside serve so a test can drive the real
+// routing through httptest instead of calling the handlers directly and leaving
+// the paths untested.
+func (c *collection) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/events", c.handleEvents)
+	mux.HandleFunc("/healthz", c.handleHealthz)
+	return mux
 }
 
 // handleHealthz reports whether the read loop is still running.
@@ -252,8 +293,13 @@ func (c *collection) handleEvents(w http.ResponseWriter, r *http.Request) {
 // a healthy CPU-only node has no RDMA ports and no training processes, so
 // treating an empty set as unhealthy would restart the agent forever on every
 // node that has nothing to report.
+//
+// The body is "ok" on the first line, which is what a probe or an operator
+// greps, followed by the rank and peer counters. They are counters and not a
+// verdict for the same reason: a node whose ranks could not be read is still a
+// live agent, and the numbers are what says so.
 func (c *collection) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	_, readAt, reads := c.snapshot()
+	_, readAt, reads, stats := c.snapshot()
 
 	if reads == 0 {
 		http.Error(w, "no read completed yet", http.StatusServiceUnavailable)
@@ -266,5 +312,5 @@ func (c *collection) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
-	fmt.Fprintln(w, "ok")
+	fmt.Fprintf(w, "ok\n%s\n", stats)
 }

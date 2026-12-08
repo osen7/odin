@@ -1,0 +1,324 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/flow"
+	"github.com/osen7/odin/pkg/rankinfo"
+)
+
+const (
+	// maxFactProcsPerRound bounds how many training processes one round reads.
+	//
+	// Each one costs a walk of its file descriptors, so this is the number that
+	// decides what a scrape can cost the node; rankinfo.Scan has its own
+	// 4096-PID ceiling above this, so the two together bound the whole round.
+	// A node with more training processes than this reads the lowest PIDs
+	// (rankinfo returns them in ascending order, which makes the selection
+	// stable across rounds instead of flapping) and counts the rest.
+	maxFactProcsPerRound = 256
+
+	// maxPeersPerProc bounds how many peer facts one process can produce.
+	//
+	// pkg/flow already caps Aggregate at 64 addresses per process. This is a
+	// tighter, agent-level bound, and it is deliberately below flow's: a
+	// truncation here lands in the counters and is visible in /healthz, while
+	// one inside flow's own cap would be invisible to the caller.
+	maxPeersPerProc = 32
+)
+
+// factSource reads the two facts the agent publishes beyond process state:
+// which rank a training process runs, and which TCP peers it is talking to.
+//
+// Both packages already existed and neither was reachable from the agent, so
+// the node that could see the facts was the one binary that never produced
+// them. This type is the wiring: one scan of /proc per round, one rank binding
+// and one peer read per training process, all of it bounded and all of it
+// counted.
+//
+// The split of work follows the packages. rankinfo owns the chain
+// pid -> environ -> rank/gpus -> cgroup -> pod UID and does its own per-process
+// error handling; flow owns pid -> fd -> socket inode -> TCP tables -> peers and
+// does its own bounding. Nothing here re-parses either one's files, and nothing
+// here mutates them: this is a caller, not a second implementation.
+//
+// It is separate from source.ProcSource even though both walk /proc: ProcSource
+// answers "is this process running", this answers "which rank is it and who is
+// it talking to". The Kinds differ, the read paths differ, and folding them
+// together would give one source two unrelated permissions to get wrong.
+type factSource struct {
+	procRoot string
+	nodeName string
+	maxProcs int
+	maxPeers int
+}
+
+// newFactSource roots the reads at the host's procfs, derived from -sys-root.
+//
+// The two packages take the proc root itself, not the host root the flag names:
+// rankinfo joins its root with "<pid>/environ" and flow with "<pid>/fd", so
+// handing them /host would look for /host/4242/environ and find nothing. The
+// DaemonSet mounts the host's procfs at /host/proc, so the value is
+// <sys-root>/proc; with no flag it is the live /proc.
+func newFactSource(node, sysRoot string) *factSource {
+	return &factSource{
+		procRoot: procRootFor(sysRoot),
+		nodeName: node,
+		maxProcs: maxFactProcsPerRound,
+		maxPeers: maxPeersPerProc,
+	}
+}
+
+// procRootFor maps the host root onto the procfs root the /proc packages read.
+//
+// An absolute host root keeps the result absolute, and an empty one means the
+// live /proc rather than the relative "proc" filepath.Join would otherwise
+// produce.
+func procRootFor(sysRoot string) string {
+	if sysRoot == "" {
+		return "/proc"
+	}
+	return filepath.Join(sysRoot, "proc")
+}
+
+// factStats is one round's accounting.
+//
+// Each way of producing nothing has its own counter because they mean different
+// things: no process table at all (scan_error), a node with no pod processes
+// (not_in_pod), a pod process whose environment carries no RANK (no_rank), more
+// ranks than one round will read (over_cap), and a process that exited or
+// refused access between the scan and the read (peer_procs_gone,
+// peer_procs_failed). A single "zero facts" reading would conflate all five,
+// and the one that matters most — a node full of ranks the agent cannot read —
+// would be indistinguishable from an idle node.
+type factStats struct {
+	// From rankinfo.ScanWithStats: process directories seen, processes whose
+	// environ, cgroup or comm could not be read, and processes not attempted
+	// because of the package's own PID ceiling.
+	PIDs       int    `json:"pids"`
+	Unreadable int    `json:"unreadable"`
+	Truncated  int    `json:"truncated"`
+	ScanError  string `json:"scan_error,omitempty"`
+
+	// NotInPod is host processes: readable, but no pod to attribute a rank to.
+	NotInPod int `json:"not_in_pod"`
+
+	// NoRank is pod processes whose RANK was absent, empty or not an integer.
+	// They are not rank 0, and they produce neither a rank event nor a peer
+	// read.
+	NoRank int `json:"no_rank"`
+
+	// OverCap is training processes past maxProcs that this round skipped.
+	OverCap int `json:"over_cap"`
+
+	// RankEvents is the rank bindings published.
+	RankEvents int `json:"rank_events"`
+
+	// PeerReads counts processes whose sockets were read successfully; having
+	// no peer is an answer and counts here. PeerGone and PeerFailed are the
+	// ones flow.Read could not answer for.
+	PeerReads  int `json:"peer_reads"`
+	PeerGone   int `json:"peer_procs_gone"`
+	PeerFailed int `json:"peer_procs_failed"`
+
+	// PeerEvents is the peer facts published; PeerDropped is the number of
+	// remote addresses past maxPeers for their process.
+	PeerEvents  int `json:"peer_events"`
+	PeerDropped int `json:"peer_dropped"`
+}
+
+// String renders the counters on one line for /healthz.
+//
+// Ordered the way a round produces them: how many processes were seen, how many
+// were skipped and why, and what came out. The body of /healthz is a human's
+// view; the same numbers go to the Hub in the /events payload.
+func (s factStats) String() string {
+	line := fmt.Sprintf("pids=%d unreadable=%d truncated=%d not_in_pod=%d no_rank=%d "+
+		"over_cap=%d rank_events=%d peer_reads=%d peer_procs_gone=%d "+
+		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
+		s.PIDs, s.Unreadable, s.Truncated, s.NotInPod, s.NoRank, s.OverCap,
+		s.RankEvents, s.PeerReads, s.PeerGone, s.PeerFailed, s.PeerEvents,
+		s.PeerDropped)
+	if s.ScanError != "" {
+		// The proc table itself was unreadable. Say why here rather than
+		// logging it every interval on a node where that is permanent.
+		line += " scan_error=" + strconv.Quote(s.ScanError)
+	}
+	return line
+}
+
+// collect runs one round.
+//
+// It publishes a rank binding for every training process inside a pod, and one
+// peer fact per remote address that process holds a TCP connection to. Every
+// per-process failure is a skip with a counter and never an error: a rank that
+// exits between the scan and the read, or one the agent cannot open, must not
+// void the round for the other ranks on the node.
+func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
+	var stats factStats
+
+	bindings, scan, err := rankinfo.ScanWithStats(f.procRoot)
+	if err != nil {
+		// The proc table itself is unreadable — a missing mount, not a
+		// per-process race. No facts this round, and the reason travels with
+		// the counters.
+		stats.ScanError = err.Error()
+		return nil, stats
+	}
+	stats.PIDs = scan.PIDs
+	stats.Unreadable = scan.Skipped
+	stats.Truncated = scan.Truncated
+
+	var out []*event.Event
+	seen := 0
+	for _, b := range bindings {
+		switch {
+		case b.PodUID == "":
+			// A host process. Its environment is none of Odin's business and
+			// it has no pod to attribute a rank to.
+			stats.NotInPod++
+			continue
+		case b.Rank < 0:
+			// RANK was absent or unparsable, which is not rank 0. Publishing
+			// it would invent a rank; publishing nothing without a counter
+			// would read like an idle node.
+			stats.NoRank++
+			continue
+		}
+
+		seen++
+		if seen > f.maxProcs {
+			// The cap applies before any per-process read, so a node with
+			// thousands of ranks costs the same as one with maxProcs.
+			stats.OverCap++
+			continue
+		}
+
+		out = append(out, f.rankEvent(ts, b))
+		stats.RankEvents++
+		out = append(out, f.peerEvents(ts, b, &stats)...)
+	}
+	return out, stats
+}
+
+// rankEvent is one training process's rank.
+//
+// KindConfigFact because a rank is an identity rather than a measurement: it is
+// fixed for the life of the process and means the same thing on every node in
+// the cluster. The value is the rank itself, and rank 0 is published like any
+// other — the "not readable" sentinel lives upstream as -1 and is dropped
+// before it reaches an event.
+func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindConfigFact,
+		Source:   "procfs",
+		EntityID: factEntity(b),
+		Metric:   "rank",
+		NodeID:   f.nodeName,
+		PodName:  b.PodName,
+		PodUID:   b.PodUID,
+		PID:      b.PID,
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: float64(b.Rank)},
+	}
+}
+
+// peerEvents publishes one event per remote address the process is connected
+// to, carrying the number of connections to it.
+//
+// flow.Read joins the process's socket inodes against the kernel's TCP tables
+// and touches nothing else: no socket of our own, no attach to the process, no
+// signal. It is called only for processes that already produced a rank binding,
+// so every peer fact belongs to a process whose rank is in the same payload —
+// "rank 3 is talking to 10.0.0.2" is the question this exists to answer, and a
+// peer set with no rank attached is a weaker fact for the same read cost.
+//
+// The two failure modes are counted apart, because they are different
+// operational events: a process that exited between the scan and the read is a
+// rank restarting and should not look like a scrape that failed.
+func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, stats *factStats) []*event.Event {
+	peers, err := flow.Read(f.procRoot, b.PID)
+	if err != nil {
+		if errors.Is(err, flow.ErrProcessGone) {
+			stats.PeerGone++
+			return nil
+		}
+		stats.PeerFailed++
+		return nil
+	}
+	stats.PeerReads++
+
+	summaries := flow.Aggregate(peers)
+	if len(summaries) > f.maxPeers {
+		// Aggregate orders by connection count, so the kept peers are the
+		// busiest and the dropped ones are the quiet tail.
+		stats.PeerDropped += len(summaries) - f.maxPeers
+		summaries = summaries[:f.maxPeers]
+	}
+
+	entity := factEntity(b)
+	out := make([]*event.Event, 0, len(summaries))
+	for _, peer := range summaries {
+		out = append(out, &event.Event{
+			TS:       ts,
+			Kind:     event.KindTransportBW,
+			Source:   "procfs",
+			EntityID: entity,
+			Metric:   peerCountMetric(peer.RemoteIP),
+			NodeID:   f.nodeName,
+			PodName:  b.PodName,
+			PodUID:   b.PodUID,
+			PID:      b.PID,
+			Value: event.Value{
+				Kind:    event.ValueNumeric,
+				Numeric: float64(peer.Peers),
+			},
+		})
+		stats.PeerEvents++
+	}
+	return out
+}
+
+// factEntity names the subject of a rank or peer fact.
+//
+// The pod name when the process's cgroup path carries one, and the process when
+// it does not. The standard kubelet layouts carry only the pod UID, so on this
+// cluster the pid is the usual answer; the prefix keeps an all-digit pod name
+// from being read as a pid. PodUID travels on the event either way — the entity
+// is what a human reads, the UID is the key the Hub joins to the API.
+func factEntity(b rankinfo.Binding) string {
+	if b.PodName != "" {
+		return b.PodName
+	}
+	return "pid-" + strconv.FormatUint(uint64(b.PID), 10)
+}
+
+// peerCountMetric names one peer fact: "peer_count/<ip>".
+//
+// Value carries one quantity, and for a peer fact that quantity has to be the
+// connection count: the count is the measurement, the address is what it is a
+// measurement of. So the address has to live somewhere else, and there were two
+// candidates:
+//
+//   - a second event per peer, KindConfigFact with Metric "peer" and the address
+//     as text. Rejected: it splits one fact across two events whose only link is
+//     the order they were emitted in, and it files a per-scrape runtime
+//     observation under the Kind config drift compares as a baseline — a rank
+//     that opens one new connection would look like a changed configuration.
+//   - the address in the metric name, which keeps one fact in one event and
+//     keeps the value numeric. Chosen.
+//
+// "/" is the separator because no IPv4 or IPv6 address contains one, so the
+// first "/" splits quantity from address with no escaping; ":" would collide
+// with the colons inside every IPv6 peer. A consumer that needs the address
+// back splits on the first "/". What this costs is that a rule table keyed on
+// exact metric names (pkg/detector's peerRules) cannot enumerate addresses, so a
+// peer-count rule would have to match the prefix — cheaper than making every
+// consumer of a rank's peers correlate two events.
+func peerCountMetric(ip string) string {
+	return "peer_count/" + ip
+}

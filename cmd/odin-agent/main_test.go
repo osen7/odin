@@ -92,6 +92,18 @@ func TestCollection_ServesBothSources(t *testing.T) {
 	if !kinds["process.state"] {
 		t.Error("no process events: ProcSource did not run")
 	}
+
+	// The fake process has no environ, so the rank read skips it. That must be
+	// a counter and not a failed round: one unreadable process cannot void the
+	// other sources' output, and the count is what keeps "no ranks here" from
+	// looking like "ranks ran".
+	if got.Stats.PIDs != 1 || got.Stats.Unreadable != 1 {
+		t.Errorf("Stats = %s, want pids=1 unreadable=1", got.Stats)
+	}
+	if got.Stats.RankEvents != 0 {
+		t.Errorf("Stats.RankEvents = %d, want 0 for a process with no environ",
+			got.Stats.RankEvents)
+	}
 }
 
 // A CPU-only node has no RDMA ports and no training processes. Reporting zero
@@ -113,6 +125,12 @@ func TestCollection_EmptyNodeIsHealthy(t *testing.T) {
 	}
 	if got.Reads != 1 {
 		t.Errorf("Reads = %d, want 1 — an empty read is still a read", got.Reads)
+	}
+	// The temp tree has no proc directory at all, so the rank read cannot even
+	// list it. That is a counter, not a failed round: the agent keeps serving
+	// and says why on the stats.
+	if got.Stats.ScanError == "" {
+		t.Error("Stats.ScanError is empty for a node with no proc tree")
 	}
 
 	// Liveness is "the loop is turning", so an empty node is healthy. Treating
@@ -159,7 +177,7 @@ func TestCollection_DeltasAppearOnSecondRead(t *testing.T) {
 	c := newCollection("node-a", root)
 
 	c.refresh()
-	first, _, _ := c.snapshot()
+	first, _, _, _ := c.snapshot()
 	if hasMetric(first, "rcv_bytes_delta") {
 		t.Error("derived a delta from one read")
 	}
@@ -170,7 +188,7 @@ func TestCollection_DeltasAppearOnSecondRead(t *testing.T) {
 	c.refresh()
 	c.refresh()
 
-	second, _, reads := c.snapshot()
+	second, _, reads, _ := c.snapshot()
 	if reads != 3 {
 		t.Errorf("Reads = %d, want 3", reads)
 	}
