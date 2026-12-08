@@ -23,6 +23,12 @@ const (
 	// the Kubernetes API accepts.
 	testPodUID        = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b"
 	testPodUIDSystemd = "3f2a1b4c_5d6e_7f80_9a1b_2c3d4e5f6a7b"
+
+	// The measured host job: a relative script under an output cwd, and an
+	// absolute --runtime that is the stable root. The cwd is deliberately not
+	// the code checkout, which is why dirname(entry) alone would be wrong.
+	testHostRuntime = "/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b"
+	testHostCwd     = "/xj-home/pretraininfra/danliu/code/rsi/spark-x26-loop-bench/self-distill-scale-sft-20261207"
 )
 
 // podCgroup is the cgroup v2 path the kubelet's systemd driver writes for a
@@ -72,6 +78,25 @@ func addSocket(t *testing.T, pidDir string, fd int, inode uint64) {
 	}
 }
 
+// addHostProc writes the files a host job's identity is derived from, on top of
+// the ones every process has: status (uid), cmdline (the job's paths) and a cwd
+// symlink (what a relative path is resolved against). An empty cwd writes no
+// symlink, which is how a process whose cwd is gone looks.
+func addHostProc(t *testing.T, procRoot string, pid uint32, uid int,
+	env, cgroup, comm, cwd string, args ...string) string {
+	t.Helper()
+	dir := addProc(t, procRoot, pid, env, cgroup, comm)
+	writeFile(t, filepath.Join(dir, "status"), fmt.Sprintf(
+		"Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n", strings.TrimSuffix(comm, "\n"), uid, uid, uid, uid))
+	writeFile(t, filepath.Join(dir, "cmdline"), strings.Join(args, "\x00")+"\x00")
+	if cwd != "" {
+		if err := os.Symlink(cwd, filepath.Join(dir, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
 // tcpHeader is the first line of /proc/net/tcp. flow's parser has to ignore it,
 // so it is in the fixture rather than assumed absent.
 const tcpHeader = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
@@ -97,7 +122,7 @@ func writeTCPTable(t *testing.T, procRoot string, rows ...string) {
 
 // fakeRanksNode is a host tree with the four shapes a node actually has: a rank
 // with peers, rank 0 with a socket the TCP table does not know, a pod process
-// with no RANK, and a host process whose environment happens to carry one.
+// with no RANK, and a host process with no command line to identify it by.
 func fakeRanksNode(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -129,8 +154,9 @@ func fakeRanksNode(t *testing.T) string {
 	// peer read, and the stats count it.
 	addProc(t, proc, 300, envBlock("PATH=/usr/bin"), podCgroup(testPodUIDSystemd), "python3\n")
 
-	// pid 400: a host process carrying RANK. Out of scope: no pod to attribute
-	// it to, and it is not a training process.
+	// pid 400: a host process carrying RANK but with no cmdline or cwd, so no
+	// hostjob rule can name it. It is skipped and counted as unidentified, not
+	// as a generic "not in pod".
 	addProc(t, proc, 400, envBlock("RANK=1"), "0::/system.slice/ssh.service\n", "sshd\n")
 
 	writeTCPTable(t, proc,
@@ -259,22 +285,22 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 		}
 	}
 
-	// The pod process with no RANK and the host process produce nothing, and
-	// both are counted rather than silently absent.
+	// The pod process with no RANK and the unidentified host process produce
+	// nothing, and both are counted rather than silently absent.
 	if got := len(eventsWithPID(events, 300)); got != 0 {
 		t.Errorf("emitted %d facts for a pod process with no rank", got)
 	}
 	if got := len(eventsWithPID(events, 400)); got != 0 {
-		t.Errorf("emitted %d facts for a host process", got)
+		t.Errorf("emitted %d facts for an unidentifiable host process", got)
 	}
 
 	wantStats := factStats{
-		PIDs:       4,
-		NotInPod:   1,
-		NoRank:     1,
-		RankEvents: 2,
-		PeerReads:  2,
-		PeerEvents: 2,
+		PIDs:             4,
+		HostUnidentified: 1,
+		NoRank:           1,
+		RankEvents:       2,
+		PeerReads:        2,
+		PeerEvents:       2,
 		// Three pod processes share one pod UID and none has a cmdline in
 		// this fixture: one pod, three gone command lines, no config read.
 		Config: jobconfig.DiscoverStats{
@@ -316,6 +342,182 @@ func TestFactSource_PodNameIsTheEntity(t *testing.T) {
 
 // "RANK absent" must produce nothing while "RANK=0" produces rank 0. A node
 // where every process is unreadable must not look like a node full of rank 0s.
+// hostCgroup is the cgroup a directly launched job runs under: a systemd user
+// slice and a session scope, with no kubepods segment anywhere.
+func hostCgroup(uid int) string {
+	return fmt.Sprintf("0::/user.slice/user-%d.slice/session-500925.scope\n", uid)
+}
+
+// A host job produces the same rank and peer facts a pod job does, under the
+// stable hostjob entity. This is the measured command line: a relative script,
+// an absolute --runtime, and --rank on the command line rather than in the
+// environment.
+func TestFactSource_HostJobFacts(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "python\n", testHostCwd,
+		"/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
+		"code/train_self_distill.py",
+		"--runtime", testHostRuntime,
+		"--mode", "loop2_only_copied",
+		"--rank", "16",
+		"--seed", "42",
+	)
+	addSocket(t, dir, 3, 5001)
+	writeTCPTable(t, proc,
+		tcpRow("0100000A", "C350", "0200000A", "1F90", 5001), // -> 10.0.0.2:8080
+	)
+
+	events, stats := newFactSource("node-a", root).collect(1)
+
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 1 {
+		t.Fatalf("rank events = %d, want 1: %v", len(ranks), ranks)
+	}
+	rank := ranks[0]
+	wantEntity := "host:10010:" + testHostRuntime
+	if rank.EntityID != wantEntity {
+		t.Errorf("EntityID = %q, want %q", rank.EntityID, wantEntity)
+	}
+	if rank.PodUID != "" || rank.PodName != "" {
+		t.Errorf("host rank carries pod identity %q/%q", rank.PodName, rank.PodUID)
+	}
+	if rank.PID != 500 || rank.Value.Numeric != 16 {
+		t.Errorf("rank fact = pid %d value %+v", rank.PID, rank.Value)
+	}
+
+	peers := eventsWithKind(events, event.KindTransportBW)
+	if len(peers) != 1 {
+		t.Fatalf("peer events = %d, want 1", len(peers))
+	}
+	if peers[0].EntityID != wantEntity || peers[0].Metric != "peer_count/10.0.0.2" {
+		t.Errorf("peer fact = entity %q metric %q", peers[0].EntityID, peers[0].Metric)
+	}
+
+	if stats.HostIdentified != 1 || stats.HostUnidentified != 0 {
+		t.Errorf("host counters = %d/%d, want 1/0",
+			stats.HostIdentified, stats.HostUnidentified)
+	}
+	if stats.RankEvents != 1 || stats.PeerReads != 1 || stats.PeerEvents != 1 {
+		t.Errorf("stats = %s", stats)
+	}
+}
+
+// A host job identified by its command line but with no RANK publishes no rank
+// fact, exactly like a pod process with no RANK, and is counted in no_rank.
+func TestFactSource_HostJobWithoutRankEmitsNothing(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	addHostProc(t, proc, 501, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "python\n", testHostCwd,
+		"python", "code/train.py")
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	if len(events) != 0 {
+		t.Fatalf("emitted %d facts for a host job with no rank", len(events))
+	}
+	if stats.HostIdentified != 1 || stats.NoRank != 1 || stats.RankEvents != 0 {
+		t.Errorf("stats = %s, want host_identified=1 no_rank=1 rank_events=0", stats)
+	}
+	if stats.PeerReads != 0 {
+		t.Errorf("read peers for a host job with no rank: %s", stats)
+	}
+}
+
+// A Ray worker has RANK in its environment but its argv was overwritten with
+// "ray::WorkerDict", so no path exists to identify it by. It must be counted as
+// unidentified, not silently promoted to a rank fact under a useless entity.
+func TestFactSource_RayWorkerIsUnidentified(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	addHostProc(t, proc, 600, 10010,
+		envBlock("RANK=3", "LOCAL_RANK=3", "WORLD_SIZE=8"),
+		hostCgroup(10010), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	if len(events) != 0 {
+		t.Fatalf("emitted %d facts for an unidentifiable Ray worker", len(events))
+	}
+	if stats.HostUnidentified != 1 || stats.HostIdentified != 0 {
+		t.Errorf("stats = %s, want host_unidentified=1", stats)
+	}
+	if stats.NoRank != 0 {
+		t.Errorf("counted an unidentified process as a job with no rank: %s", stats)
+	}
+}
+
+// The same script run by two users is two jobs. The uid is in the entity, and
+// both ranks are published instead of overwriting each other.
+func TestFactSource_HostJobsSeparatedByUID(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, p := range []struct {
+		pid uint32
+		uid int
+	}{
+		{610, 10010},
+		{611, 10011},
+	} {
+		addHostProc(t, proc, p.pid, p.uid, envBlock("PATH=/usr/bin"),
+			hostCgroup(p.uid), "python\n", testHostCwd,
+			"python", "code/train.py", "--rank", "0")
+	}
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 2 {
+		t.Fatalf("rank events = %d, want 2", len(ranks))
+	}
+	entities := make(map[string]bool)
+	for _, e := range ranks {
+		entities[e.EntityID] = true
+	}
+	if len(entities) != 2 {
+		t.Errorf("entities = %v, want one per uid", keysOf(entities))
+	}
+	if !entities["host:10010:"+testHostCwd+"/code/train.py"] ||
+		!entities["host:10011:"+testHostCwd+"/code/train.py"] {
+		t.Errorf("entities = %v", keysOf(entities))
+	}
+	if stats.HostIdentified != 2 || stats.RankEvents != 2 {
+		t.Errorf("stats = %s", stats)
+	}
+}
+
+// A pod process and a host process on one node must produce facts side by side:
+// the pod keeps its pid entity and PodUID, the host gets its stable entity and
+// no pod fields, and neither suppresses the other.
+func TestFactSource_PodAndHostCoexist(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	addProc(t, proc, 100, envBlock("RANK=3"),
+		podCgroup(testPodUIDSystemd), "python3\n")
+	addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "python\n", testHostCwd,
+		"python", "code/train.py", "--rank", "16")
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 2 {
+		t.Fatalf("rank events = %d, want 2", len(ranks))
+	}
+	byEntity := make(map[string]*event.Event)
+	for _, e := range ranks {
+		byEntity[e.EntityID] = e
+	}
+	if e := byEntity["pid-100"]; e == nil || e.PodUID != testPodUID || e.Value.Numeric != 3 {
+		t.Errorf("pod rank = %+v", e)
+	}
+	wantHost := "host:10010:" + testHostCwd + "/code/train.py"
+	if e := byEntity[wantHost]; e == nil || e.PodUID != "" || e.Value.Numeric != 16 {
+		t.Errorf("host rank = %+v, want entity %q", e, wantHost)
+	}
+	if stats.HostIdentified != 1 || stats.RankEvents != 2 {
+		t.Errorf("stats = %s", stats)
+	}
+}
+
 func TestFactSource_MissingRankEmitsNothing(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
@@ -507,7 +709,10 @@ func TestEvents_ServesRankAndPeerFacts(t *testing.T) {
 	if !strings.HasPrefix(string(body), "ok") {
 		t.Errorf("healthz body = %q, want it to start with ok", body)
 	}
-	for _, want := range []string{"rank_events=2", "peer_events=2", "no_rank=1"} {
+	for _, want := range []string{
+		"rank_events=2", "peer_events=2", "no_rank=1",
+		"host_identified=0", "host_unidentified=1",
+	} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("healthz body %q does not carry %s", body, want)
 		}

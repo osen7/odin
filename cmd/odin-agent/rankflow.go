@@ -3,11 +3,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/flow"
+	"github.com/osen7/odin/pkg/hostjob"
 	"github.com/osen7/odin/pkg/jobconfig"
 	"github.com/osen7/odin/pkg/rankinfo"
 )
@@ -98,10 +101,10 @@ func procRootFor(sysRoot string) string {
 // factStats is one round's accounting.
 //
 // Each way of producing nothing has its own counter because they mean different
-// things: no process table at all (scan_error), a node with no pod processes
-// (not_in_pod), a pod process whose environment carries no RANK (no_rank), more
-// ranks than one round will read (over_cap), and a process that exited or
-// refused access between the scan and the read (peer_procs_gone,
+// things: no process table at all (scan_error), a host process no identity rule
+// could name (host_unidentified), a host job identified but carrying no RANK
+// (no_rank), more ranks than one round will read (over_cap), and a process that
+// exited or refused access between the scan and the read (peer_procs_gone,
 // peer_procs_failed). A single "zero facts" reading would conflate all five,
 // and the one that matters most — a node full of ranks the agent cannot read —
 // would be indistinguishable from an idle node.
@@ -114,12 +117,21 @@ type factStats struct {
 	Truncated  int    `json:"truncated"`
 	ScanError  string `json:"scan_error,omitempty"`
 
-	// NotInPod is host processes: readable, but no pod to attribute a rank to.
-	NotInPod int `json:"not_in_pod"`
+	// HostIdentified and HostUnidentified split the processes without a pod
+	// UID. Identified ones produced a hostjob.Identity and are eligible for
+	// rank and peer facts; unidentified ones are skipped.
+	//
+	// They are separate counters because "a node full of host jobs Odin
+	// understands" and "a node full of processes that are not jobs" are
+	// different operational states. The old single not_in_pod counter
+	// conflated them, and on a node where 1403 of 3793 processes are host
+	// processes it read as a failure even after host jobs were covered.
+	HostIdentified   int `json:"host_identified"`
+	HostUnidentified int `json:"host_unidentified"`
 
-	// NoRank is pod processes whose RANK was absent, empty or not an integer.
-	// They are not rank 0, and they produce neither a rank event nor a peer
-	// read.
+	// NoRank is processes — pod or host — whose RANK was absent, empty or not
+	// an integer. They are not rank 0, and they produce neither a rank event
+	// nor a peer read.
 	NoRank int `json:"no_rank"`
 
 	// OverCap is training processes past maxProcs that this round skipped.
@@ -154,12 +166,13 @@ type factStats struct {
 // were skipped and why, and what came out. The body of /healthz is a human's
 // view; the same numbers go to the Hub in the /events payload.
 func (s factStats) String() string {
-	line := fmt.Sprintf("pids=%d unreadable=%d truncated=%d not_in_pod=%d no_rank=%d "+
+	line := fmt.Sprintf("pids=%d unreadable=%d truncated=%d host_identified=%d "+
+		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d peer_reads=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
-		s.PIDs, s.Unreadable, s.Truncated, s.NotInPod, s.NoRank, s.OverCap,
-		s.RankEvents, s.PeerReads, s.PeerGone, s.PeerFailed, s.PeerEvents,
-		s.PeerDropped)
+		s.PIDs, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
+		s.NoRank, s.OverCap, s.RankEvents, s.PeerReads, s.PeerGone, s.PeerFailed,
+		s.PeerEvents, s.PeerDropped)
 	if s.ScanError != "" {
 		// The proc table itself was unreadable. Say why here rather than
 		// logging it every interval on a node where that is permanent.
@@ -173,11 +186,12 @@ func (s factStats) String() string {
 
 // collect runs one round.
 //
-// It publishes a rank binding for every training process inside a pod, and one
-// peer fact per remote address that process holds a TCP connection to. Every
-// per-process failure is a skip with a counter and never an error: a rank that
-// exits between the scan and the read, or one the agent cannot open, must not
-// void the round for the other ranks on the node.
+// It publishes a rank binding for every training process inside a pod and for
+// every host process hostjob can name, and one peer fact per remote address
+// that process holds a TCP connection to. Every per-process failure is a skip
+// with a counter and never an error: a rank that exits between the scan and the
+// read, or one the agent cannot open, must not void the round for the other
+// ranks on the node.
 func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	var stats factStats
 
@@ -196,16 +210,31 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	var out []*event.Event
 	seen := 0
 	for _, b := range bindings {
-		switch {
-		case b.PodUID == "":
-			// A host process. Its environment is none of Odin's business and
-			// it has no pod to attribute a rank to.
-			stats.NotInPod++
-			continue
-		case b.Rank < 0:
+		// entity is the identity the facts will carry. A pod process keeps
+		// the old pod-name-or-pid entity; a host process gets the stable
+		// hostjob entity, and is skipped when no rule can name it.
+		entity := ""
+		if b.PodUID == "" {
+			id, ok := f.hostIdentity(b)
+			if !ok {
+				// Not a host job Odin can name: a Ray worker whose argv was
+				// overwritten, a daemon, a kernel thread. Its own counter
+				// keeps a node full of real host jobs from looking broken.
+				stats.HostUnidentified++
+				continue
+			}
+			stats.HostIdentified++
+			entity = id.Entity()
+		} else {
+			entity = factEntity(b)
+		}
+
+		if b.Rank < 0 {
 			// RANK was absent or unparsable, which is not rank 0. Publishing
 			// it would invent a rank; publishing nothing without a counter
-			// would read like an idle node.
+			// would read like an idle node. A host job identified by its
+			// command line but with no rank is counted here too: the identity
+			// is useful in the counters, but a rank fact needs a rank.
 			stats.NoRank++
 			continue
 		}
@@ -218,9 +247,9 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			continue
 		}
 
-		out = append(out, f.rankEvent(ts, b))
+		out = append(out, f.rankEvent(ts, b, entity))
 		stats.RankEvents++
-		out = append(out, f.peerEvents(ts, b, &stats)...)
+		out = append(out, f.peerEvents(ts, b, entity, &stats)...)
 	}
 
 	// The same bindings are the config read's input: the walk has already said
@@ -234,6 +263,45 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	return out, stats
 }
 
+// hostIdentity names one process that runs outside a pod.
+//
+// It reads the two files rankinfo does not already carry: the command line,
+// because hostjob derives the job from it, and the cwd, because a relative
+// script argument is only meaningful against it. Both are read here rather than
+// in rankinfo because only host processes need them; a pod process's identity
+// is its cgroup, and reading two more files for every process on the node would
+// buy nothing.
+//
+// A missing cwd is not fatal by itself: hostjob still identifies a job whose
+// script or --runtime path is absolute. A missing cmdline is fatal, because
+// there is nothing left to identify from.
+func (f *factSource) hostIdentity(b rankinfo.Binding) (hostjob.Identity, bool) {
+	dir := filepath.Join(f.procRoot, strconv.FormatUint(uint64(b.PID), 10))
+	raw, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err != nil {
+		return hostjob.Identity{}, false
+	}
+	// Best effort: an unreadable or deleted cwd leaves this empty, and
+	// hostjob decides whether the paths in the command line still suffice.
+	cwd, _ := os.Readlink(filepath.Join(dir, "cwd"))
+	return hostjob.Identify(b.UID, splitCmdline(raw), cwd)
+}
+
+// splitCmdline splits a /proc/<pid>/cmdline block into arguments. Arguments are
+// NUL-separated and the file normally ends with a NUL, which produces one empty
+// trailing element; an empty argument is dropped because the kernel cannot
+// represent one in this file.
+func splitCmdline(raw []byte) []string {
+	parts := strings.Split(string(raw), "\x00")
+	out := parts[:0]
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // rankEvent is one training process's rank.
 //
 // KindConfigFact because a rank is an identity rather than a measurement: it is
@@ -241,12 +309,15 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 // the cluster. The value is the rank itself, and rank 0 is published like any
 // other — the "not readable" sentinel lives upstream as -1 and is dropped
 // before it reaches an event.
-func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding) *event.Event {
+//
+// entity is supplied by collect because a pod process and a host process name
+// themselves differently; the event itself only carries the result.
+func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding, entity string) *event.Event {
 	return &event.Event{
 		TS:       ts,
 		Kind:     event.KindConfigFact,
 		Source:   "procfs",
-		EntityID: factEntity(b),
+		EntityID: entity,
 		Metric:   "rank",
 		NodeID:   f.nodeName,
 		PodName:  b.PodName,
@@ -269,7 +340,7 @@ func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding) *event.Event {
 // The two failure modes are counted apart, because they are different
 // operational events: a process that exited between the scan and the read is a
 // rank restarting and should not look like a scrape that failed.
-func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, stats *factStats) []*event.Event {
+func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, entity string, stats *factStats) []*event.Event {
 	peers, err := flow.Read(f.procRoot, b.PID)
 	if err != nil {
 		if errors.Is(err, flow.ErrProcessGone) {
@@ -289,7 +360,6 @@ func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, stats *factStats)
 		summaries = summaries[:f.maxPeers]
 	}
 
-	entity := factEntity(b)
 	out := make([]*event.Event, 0, len(summaries))
 	for _, peer := range summaries {
 		out = append(out, &event.Event{

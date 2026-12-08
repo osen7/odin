@@ -28,14 +28,17 @@
 // Three of the facts it publishes come from the same /proc walk. A rank binding
 // comes from pkg/rankinfo: RANK and CUDA_VISIBLE_DEVICES exist only in the
 // training process's environment, and the cgroup path is the only place the
-// kernel states which pod that process belongs to. A TCP peer set comes from
-// pkg/flow: socket inodes out of /proc/<pid>/fd joined against /proc/net/tcp{,6}
-// answer "who is this rank talking to" without attaching to it. A pod's Hydra
-// config comes from pkg/jobconfig through /proc/<pid>/root, the container's own
-// filesystem: parallelism, step budget and sequence limits are readable without
-// an NFS mount and without the platform database. All are wired in rankflow.go
-// and configfact.go, and all belong here rather than in the Hub for the same
-// reason as /sys: they describe only the machine that is read.
+// kernel states which pod that process belongs to. A process with no pod — a
+// job started directly from a login session — is identified by pkg/hostjob from
+// its command line and cwd instead, so the same walk covers both launch styles.
+// A TCP peer set comes from pkg/flow: socket inodes out of /proc/<pid>/fd joined
+// against /proc/net/tcp{,6} answer "who is this rank talking to" without
+// attaching to it. A pod's Hydra config comes from pkg/jobconfig through
+// /proc/<pid>/root, the container's own filesystem: parallelism, step budget
+// and sequence limits are readable without an NFS mount and without the platform
+// database. All are wired in rankflow.go and configfact.go, and all belong here
+// rather than in the Hub for the same reason as /sys: they describe only the
+// machine that is read.
 package main
 
 import (
