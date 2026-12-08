@@ -1,4 +1,8 @@
-// Package source implements KDE-based kernel duration compression (ARGUS §5.2).
+// Package source extracts Events from node-local telemetry: RDMA port state
+// from /sys, training-process state from /proc, kernel traces and training
+// logs. It also holds the kernel-duration compression used by the detector
+// and the delta cache shared with pkg/cluster. Cluster-scoped scraping lives
+// in pkg/cluster.
 package source
 
 import (

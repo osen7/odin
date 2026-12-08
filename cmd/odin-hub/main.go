@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/osen7/odin/api/v1alpha1"
+	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
-	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,7 +97,7 @@ func run(ctx context.Context) error {
 	// in the log line was computing cAdvisor's share by subtracting the others,
 	// and a disabled source needed its own nil check at the call site. A table
 	// makes "scrape each source, keep what worked" one loop.
-	dcgmSrc := source.NewDCGMSource(k8s, *dcgmNamespace, *dcgmAppLabel, *dcgmPort)
+	dcgmSrc := cluster.NewDCGMSource(k8s, *dcgmNamespace, *dcgmAppLabel, *dcgmPort)
 
 	scrapers := []scraper{
 		// DCGM takes topo because it resolves device→pod from the exporter's own
@@ -105,15 +105,15 @@ func run(ctx context.Context) error {
 		{"dcgm", func(ctx context.Context, topo *topology.Index) ([]*event.Event, error) {
 			return dcgmSrc.Scrape(ctx, topo)
 		}},
-		{"node-exporter", ignoreTopo(source.NewNodeExporterSource(k8s, *nodeExporterPort).Scrape)},
+		{"node-exporter", ignoreTopo(cluster.NewNodeExporterSource(k8s, *nodeExporterPort).Scrape)},
 		// odin-agent carries what only a node-local process can read: RDMA port
 		// state from /sys and training-process state from /proc. Without this the
 		// agent has no reader and those two sources reach nothing.
-		{"agent", ignoreTopo(source.NewAgentSource(k8s, *agentPort).Scrape)},
+		{"agent", ignoreTopo(cluster.NewAgentSource(k8s, *agentPort).Scrape)},
 	}
 
 	if *cadvisorViaProxy {
-		cadvisorSrc, err := source.NewCAdvisorSource(k8s, config)
+		cadvisorSrc, err := cluster.NewCAdvisorSource(k8s, config)
 		if err != nil {
 			return fmt.Errorf("create cAdvisor source: %w (needs RBAC: get on nodes/proxy)", err)
 		}

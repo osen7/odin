@@ -37,11 +37,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
 	"github.com/osen7/odin/pkg/logpipe"
-	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/steplog"
 )
 
@@ -371,7 +371,7 @@ func e2eString(v any) string {
 func e2eRun(t *testing.T, srv *httptest.Server, from, to time.Time) ([]*event.Event, []*detector.Scene) {
 	t.Helper()
 
-	pipe := logpipe.New(&source.ESLogClient{
+	pipe := logpipe.New(&cluster.ESLogClient{
 		BaseURL:  srv.URL,
 		Index:    e2eIndex,
 		PageSize: e2ePageSize,

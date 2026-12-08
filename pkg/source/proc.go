@@ -38,7 +38,7 @@ import (
 type ProcSource struct {
 	fs       sysFS
 	nodeName string
-	counters *counterCache
+	counters *CounterCache
 }
 
 // NewProcSource reads the live /proc of the machine it runs on.
@@ -51,7 +51,7 @@ func NewProcSourceAt(root, nodeName string) *ProcSource {
 	return &ProcSource{
 		fs:       newSysFS(root),
 		nodeName: nodeName,
-		counters: newCounterCache(),
+		counters: NewCounterCache(),
 	}
 }
 

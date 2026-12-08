@@ -2,7 +2,7 @@ package source
 
 import "sync"
 
-// counterCache turns monotonic counters into per-scrape deltas.
+// CounterCache turns monotonic counters into per-scrape deltas.
 //
 // Two cases must produce no delta, and both are easy to get wrong:
 //
@@ -12,18 +12,19 @@ import "sync"
 //   - Decrease. A counter only goes backwards when it was reset (reboot, or the
 //     exporter/container restarting). The pre-reset total is unknowable, so the
 //     only honest answer is to re-baseline and report nothing.
-type counterCache struct {
+type CounterCache struct {
 	mu   sync.Mutex
 	last map[string]float64
 }
 
-func newCounterCache() *counterCache {
-	return &counterCache{last: make(map[string]float64)}
+// NewCounterCache returns an empty cache.
+func NewCounterCache() *CounterCache {
+	return &CounterCache{last: make(map[string]float64)}
 }
 
 // Delta records value for key and returns how much it advanced. The second
 // result is false when no delta can be derived (first sight, or a reset).
-func (c *counterCache) Delta(key string, value float64) (float64, bool) {
+func (c *CounterCache) Delta(key string, value float64) (float64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -38,14 +39,14 @@ func (c *counterCache) Delta(key string, value float64) (float64, bool) {
 
 // Forget drops a key so a vanished entity (deleted pod, replaced node) does not
 // leak memory or produce a bogus delta if its name is ever reused.
-func (c *counterCache) Forget(key string) {
+func (c *CounterCache) Forget(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.last, key)
 }
 
 // Len reports how many counters are tracked. Used by tests and /debug output.
-func (c *counterCache) Len() int {
+func (c *CounterCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.last)

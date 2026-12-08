@@ -69,9 +69,9 @@ import (
 	"log"
 	"time"
 
+	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/metrics"
-	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/steplog"
 	"github.com/osen7/odin/pkg/stepmark"
 )
@@ -118,7 +118,7 @@ func DefaultMatchPhrases() []string {
 // It holds no per-run state: Run allocates its own steplog.Builder, so the same
 // Pipe can serve concurrent callers, each with its own window.
 type Pipe struct {
-	es       *source.ESLogClient
+	es       *cluster.ESLogClient
 	provider steplog.Provider
 
 	// MaxDocs bounds how many log documents one Run processes. Zero means
@@ -145,7 +145,7 @@ type Pipe struct {
 // step event, and silent loss of steps is exactly the failure this package
 // exists to make visible. Callers that truly want metrics only can pass a
 // provider whose Line always returns false.
-func New(es *source.ESLogClient, provider steplog.Provider) *Pipe {
+func New(es *cluster.ESLogClient, provider steplog.Provider) *Pipe {
 	if provider == nil {
 		provider = steplog.Verl{}
 	}
@@ -204,7 +204,7 @@ func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time
 	}
 	documentCap := client.MaxDocs
 
-	hits, err := client.Search(ctx, source.ESLogQuery{
+	hits, err := client.Search(ctx, cluster.ESLogQuery{
 		SIDs:               sids,
 		From:               from,
 		To:                 to,
