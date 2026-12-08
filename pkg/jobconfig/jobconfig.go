@@ -20,7 +20,8 @@
 // instead of a production filesystem and a caller can hand it bytes from
 // anywhere. For the node-local agent that caller is Discoverer in discover.go,
 // which finds the file through /proc/<pid>/root -- the training container's own
-// root filesystem -- rather than through an NFS mount or the platform database.
+// root filesystem, or the host's own when the job runs directly on the node --
+// rather than through an NFS mount or the platform database.
 //
 // # Values, not an evaluated config
 //

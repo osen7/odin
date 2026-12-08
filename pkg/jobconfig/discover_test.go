@@ -258,6 +258,138 @@ func TestDiscoverer_ReadsHydraConfig(t *testing.T) {
 	}
 }
 
+// A host job is read through the same /proc/<pid>/root mechanism, but its key
+// is the hostjob entity rather than a pod UID and its events carry that entity
+// with no pod attribution. Both of the job's processes are offered; only the
+// launcher's command line names the entry script, and the job is read once.
+func TestDiscoverer_HostJobReadsHydraConfig(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+
+	worker := filepath.Join(proc, "100")
+	writeTestFile(t, filepath.Join(worker, "cmdline"),
+		"/usr/bin/python3\x00code/train.py\x00--rank\x0016\x00")
+	launcher := filepath.Join(proc, "101")
+	writeTestFile(t, filepath.Join(launcher, "cmdline"), entryCmdline("/xj-home/user/job-1"))
+	writeTestFile(t, filepath.Join(launcher, "root", "xj-home", "user", "job-1",
+		"run", ".hydra", "config.yaml"), hydraConfig)
+
+	entity := "host:10010:/xj-home/user/job-1/entry.sh"
+	d := NewDiscoverer(proc)
+	d.NodeID = "node-a"
+	targets := []Target{
+		{PID: 100, HostEntity: entity},
+		{PID: 101, HostEntity: entity},
+	}
+
+	events, stats := d.Collect(1234, targets)
+	if got := len(configValues(events)); got != 10 {
+		t.Fatalf("config facts = %d, want 10: %v", got, events)
+	}
+	for _, e := range events {
+		if e.EntityID != entity {
+			t.Errorf("%s entity = %q, want the host entity", e.Metric, e.EntityID)
+		}
+		if e.PodUID != "" || e.PodName != "" {
+			t.Errorf("%s carries pod identity %q/%q", e.Metric, e.PodName, e.PodUID)
+		}
+		if e.PID != 101 || e.NodeID != "node-a" || e.TS != 1234 {
+			t.Errorf("%s attribution = pid %d node %q ts %d",
+				e.Metric, e.PID, e.NodeID, e.TS)
+		}
+	}
+
+	wantStats := DiscoverStats{Pods: 1, Reads: 1, ReadOK: 1, Events: len(events)}
+	if stats != wantStats {
+		t.Errorf("stats = %+v\nwant    %+v", stats, wantStats)
+	}
+
+	// The cache key is the entity: the second round re-publishes from cache
+	// and opens nothing.
+	events, stats = d.Collect(2000, targets)
+	if got := len(configValues(events)); got != 10 {
+		t.Errorf("second round config facts = %d, want 10", got)
+	}
+	if stats.Cached != 1 || stats.Reads != 0 {
+		t.Errorf("second round stats = %+v, want a cache hit", stats)
+	}
+}
+
+// A pod job and a host job on one node are read side by side under their own
+// keys: the pod keeps its UID and name, the host keeps its entity and no pod
+// fields, and neither shadows the other in the shared cache.
+func TestDiscoverer_PodAndHostCoexist(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+
+	pod := filepath.Join(proc, "100")
+	writeTestFile(t, filepath.Join(pod, "cmdline"), entryCmdline("/work/pod-1"))
+	writeTestFile(t, filepath.Join(pod, "root", "work", "pod-1",
+		"run", ".hydra", "config.yaml"), hydraWithTP(2))
+
+	host := filepath.Join(proc, "200")
+	writeTestFile(t, filepath.Join(host, "cmdline"), entryCmdline("/xj-home/host-1"))
+	writeTestFile(t, filepath.Join(host, "root", "xj-home", "host-1",
+		"run", ".hydra", "config.yaml"), hydraWithTP(4))
+
+	hostEntity := "host:10010:/xj-home/host-1/entry.sh"
+	d := NewDiscoverer(proc)
+	d.NodeID = "node-a"
+	events, stats := d.Collect(1, []Target{
+		{PID: 100, PodUID: "uid-pod", PodName: "train-0"},
+		{PID: 200, HostEntity: hostEntity},
+	})
+
+	if len(events) != 2 {
+		t.Fatalf("config facts = %d, want one per job: %v", len(events), events)
+	}
+	byEntity := make(map[string]*event.Event, len(events))
+	for _, e := range events {
+		byEntity[e.EntityID] = e
+	}
+	podFact := byEntity["train-0"]
+	if podFact == nil || podFact.PodUID != "uid-pod" || podFact.Value.Numeric != 2 {
+		t.Errorf("pod fact = %+v", podFact)
+	}
+	hostFact := byEntity[hostEntity]
+	if hostFact == nil || hostFact.PodUID != "" || hostFact.Value.Numeric != 4 {
+		t.Errorf("host fact = %+v", hostFact)
+	}
+
+	if stats.Pods != 2 || stats.ReadOK != 2 || stats.Events != 2 {
+		t.Errorf("stats = %+v, want two jobs read", stats)
+	}
+}
+
+// A host job that names a run root but has no config there produces no events
+// and is counted, exactly like a pod job. Being a host job must not turn an
+// unreadable path into a silent skip or a fabricated fact.
+func TestDiscoverer_HostJobUnreadableCountsNoEvent(t *testing.T) {
+	proc := fakeProc(t, 100, entryCmdline("/xj-home/job-1"), nil)
+	d := NewDiscoverer(proc)
+	entity := "host:10010:/xj-home/job-1/entry.sh"
+	targets := []Target{{PID: 100, HostEntity: entity}}
+
+	events, stats := d.Collect(1, targets)
+	if len(events) != 0 {
+		t.Fatalf("emitted %d events for a host job with no config", len(events))
+	}
+	want := DiscoverStats{Pods: 1, Reads: len(configPaths), NotFound: len(configPaths)}
+	if stats != want {
+		t.Errorf("stats = %+v, want %+v", stats, want)
+	}
+
+	// And it enters the same retry window as a pod job.
+	events, stats = d.Collect(2, targets)
+	if len(events) != 0 {
+		t.Errorf("emitted %d events on retry", len(events))
+	}
+	want = DiscoverStats{Pods: 1, RetryWait: 1}
+	if stats != want {
+		t.Errorf("second round stats = %+v, want %+v", stats, want)
+	}
+}
+
 // The fallbacks exist because the run root is not always the directory Hydra
 // wrote to. The order is part of the contract: a hit stops the walk, and the
 // reads counted are the ones actually attempted.
@@ -644,18 +776,19 @@ func TestDiscoverer_RejectsPathTraversal(t *testing.T) {
 	}
 }
 
-// Host processes are not candidates: a config is a pod's, and a process with no
-// pod UID has no pod to attribute one to.
-func TestDiscoverer_IgnoresHostProcesses(t *testing.T) {
+// A target that names neither a pod nor a host job has no config subject to
+// attribute a file to, and is not a candidate. (A host process whose hostjob
+// identity is known does name one; see TestDiscoverer_HostJobReadsHydraConfig.)
+func TestDiscoverer_IgnoresUnnamedTargets(t *testing.T) {
 	proc := fakeProc(t, 100, entryCmdline("/work/job-1"), map[string]string{
 		"/work/job-1/run/.hydra/config.yaml": hydraConfig,
 	})
 	events, stats := NewDiscoverer(proc).Collect(1, []Target{
-		{PID: 100, PodUID: ""},
+		{PID: 100},
 		{PID: 0, PodUID: "uid-1"},
 	})
 	if len(events) != 0 {
-		t.Fatalf("emitted %d events for a host process", len(events))
+		t.Fatalf("emitted %d events for an unnamed target", len(events))
 	}
 	if stats != (DiscoverStats{}) {
 		t.Errorf("stats = %+v, want all zero", stats)

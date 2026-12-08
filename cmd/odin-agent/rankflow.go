@@ -140,11 +140,14 @@ type factStats struct {
 	HostUnidentified int `json:"host_unidentified"`
 
 	// NoRank is processes — pod or host — whose RANK was absent, empty or not
-	// an integer. They are not rank 0, and they produce neither a rank event
-	// nor a peer read.
+	// an integer. They are not rank 0, and they produce no rank event. Their
+	// peers are still read: a peer fact does not need a rank to name the
+	// process it belongs to, and a launcher that exports no RANK can still be
+	// the process holding the connections.
 	NoRank int `json:"no_rank"`
 
-	// OverCap is training processes past maxProcs that this round skipped.
+	// OverCap is processes past maxProcs whose rank fact or peer read this
+	// round skipped.
 	OverCap int `json:"over_cap"`
 
 	// RankEvents is the rank bindings published.
@@ -164,7 +167,14 @@ type factStats struct {
 	// PeerReads counts processes whose sockets were read successfully; having
 	// no peer is an answer and counts here. PeerGone and PeerFailed are the
 	// ones flow.Read could not answer for.
+	//
+	// PeerRanked and PeerOnly split PeerReads by whether the process also
+	// published a rank, so PeerReads == PeerRanked + PeerOnly. The split is
+	// the point of the decoupling: a node whose ranks are sparse but whose
+	// peer_only is not is a node the peer source still covers.
 	PeerReads  int `json:"peer_reads"`
+	PeerRanked int `json:"peer_ranked"`
+	PeerOnly   int `json:"peer_only"`
 	PeerGone   int `json:"peer_procs_gone"`
 	PeerFailed int `json:"peer_procs_failed"`
 
@@ -190,11 +200,11 @@ func (s factStats) String() string {
 	line := fmt.Sprintf("pids=%d gone=%d unreadable=%d truncated=%d host_identified=%d "+
 		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
-		"peer_reads=%d peer_procs_gone=%d "+
+		"peer_reads=%d peer_ranked=%d peer_only=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
 		s.PIDs, s.Gone, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
 		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
-		s.PeerReads, s.PeerGone, s.PeerFailed,
+		s.PeerReads, s.PeerRanked, s.PeerOnly, s.PeerGone, s.PeerFailed,
 		s.PeerEvents, s.PeerDropped)
 	if s.ScanError != "" {
 		// The proc table itself was unreadable. Say why here rather than
@@ -232,17 +242,19 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 
 	var out []*event.Event
 
-	// First pass: name every process, and give every process that reports a
-	// rank a candidate claim. Nothing is emitted yet because one (entity, rank)
-	// pair is one fact, and which process represents the pair is only known
-	// after the whole table has been read.
+	// First pass: name every process, give every process that reports a rank
+	// a candidate claim, and give every identified process -- ranked or not --
+	// a config target and, later, a peer read.
 	candidates := make([]rankCandidate, 0, len(bindings))
+	unranked := make([]rankCandidate, 0, len(bindings))
+	cfgTargets := make([]jobconfig.Target, 0, len(bindings))
 	for _, b := range bindings {
 		// entity is the identity the facts will carry. A pod process keeps
 		// the old pod-name-or-pid entity; a host process gets the stable
 		// hostjob entity, and is skipped when no rule can name it.
 		entity := ""
-		if b.PodUID == "" {
+		host := b.PodUID == ""
+		if host {
 			id, ok := f.hostIdentity(b)
 			if !ok {
 				// Not a host job Odin can name: a daemon or kernel thread with
@@ -253,17 +265,24 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			}
 			stats.HostIdentified++
 			entity = id.Entity()
+			cfgTargets = append(cfgTargets, jobconfig.Target{PID: b.PID, HostEntity: entity})
 		} else {
 			entity = factEntity(b)
+			cfgTargets = append(cfgTargets, jobconfig.Target{
+				PID:     b.PID,
+				PodUID:  b.PodUID,
+				PodName: b.PodName,
+			})
 		}
 
 		if b.Rank < 0 {
 			// RANK was absent or unparsable, which is not rank 0. Publishing
 			// it would invent a rank; publishing nothing without a counter
-			// would read like an idle node. A host job identified by its
-			// command line but with no rank is counted here too: the identity
-			// is useful in the counters, but a rank fact needs a rank.
+			// would read like an idle node. It stays a peer candidate: the
+			// process was identified, and who it talks to is a fact whether or
+			// not the launcher exported a rank.
 			stats.NoRank++
+			unranked = append(unranked, rankCandidate{binding: b, entity: entity})
 			continue
 		}
 
@@ -282,7 +301,10 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		last[entityRank{entity: c.entity, rank: c.binding.Rank}] = i
 	}
 
-	seen := 0
+	// procsLeft is the one process budget the round has, shared by the ranked
+	// and the unranked peer reads. Ranked processes spend it first, so adding
+	// the unranked source cannot cost a rank fact its slot.
+	procsLeft := f.maxProcs
 	for i, c := range candidates {
 		if joblessScheduler(c.binding) {
 			stats.RankNoJob++
@@ -292,35 +314,54 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			stats.RankDeduped++
 			continue
 		}
-		seen++
-		if seen > f.maxProcs {
+		if procsLeft <= 0 {
 			// The cap applies before any per-process read, so a node with
 			// thousands of ranks costs the same as one with maxProcs. It
-			// counts facts, not processes: a wrapper and its child were one
+			// counts processes, not facts: a wrapper and its child were one
 			// fact above and must not consume two slots.
 			stats.OverCap++
 			continue
 		}
+		procsLeft--
 
 		out = append(out, f.rankEvent(ts, c.binding, c.entity))
 		stats.RankEvents++
-		out = append(out, f.peerEvents(ts, c.binding, c.entity, &stats)...)
+		out = append(out, f.peerEvents(ts, c.binding, c.entity, true, &stats)...)
+	}
+
+	// The unranked processes are where the peer source used to go blind: a
+	// pod or host process whose RANK never reached its environment produced
+	// nothing at all. It is read now, with the same per-peer cap, from the
+	// budget the ranked processes did not spend.
+	for _, c := range unranked {
+		if joblessScheduler(c.binding) {
+			// Ray's idle pool is not a job even when a worker has no RANK.
+			stats.RankNoJob++
+			continue
+		}
+		if procsLeft <= 0 {
+			stats.OverCap++
+			continue
+		}
+		procsLeft--
+		out = append(out, f.peerEvents(ts, c.binding, c.entity, false, &stats)...)
 	}
 
 	// The same bindings are the config read's input: the walk has already said
-	// which process is in which pod, so no second scan is needed. The read is
-	// per pod and cached, and outlives a rank that exits while its workers keep
-	// running.
-	cfgEvents, cfgStats := f.config.collect(ts, bindings)
+	// which process is in which pod and which hostjob entity names a host
+	// process, so no second scan is needed. The read is per job and cached,
+	// and outlives a rank that exits while its workers keep running.
+	cfgEvents, cfgStats := f.config.collect(ts, cfgTargets)
 	stats.Config = cfgStats
 	out = append(out, cfgEvents...)
 
 	return out, stats
 }
 
-// rankCandidate is one process that reported a rank, with the entity it was
-// named by. It is a candidate because a later process may hold the same
-// (entity, rank) pair and replace it.
+// rankCandidate is one identified process with the entity it was named by. It
+// is a rank candidate when it reports a rank, and an unranked peer candidate
+// when it does not; a ranked candidate may be replaced by a later process
+// holding the same (entity, rank) pair.
 type rankCandidate struct {
 	binding rankinfo.Binding
 	entity  string
@@ -438,15 +479,18 @@ func (f *factSource) rankEvent(ts uint64, b rankinfo.Binding, entity string) *ev
 //
 // flow.Read joins the process's socket inodes against the kernel's TCP tables
 // and touches nothing else: no socket of our own, no attach to the process, no
-// signal. It is called only for processes that already produced a rank binding,
-// so every peer fact belongs to a process whose rank is in the same payload —
-// "rank 3 is talking to 10.0.0.2" is the question this exists to answer, and a
-// peer set with no rank attached is a weaker fact for the same read cost.
+// signal. It is called for every ranked process this round publishes and for
+// every identified process that reports no rank; a launcher that exports no
+// RANK still owns connections, and on a node where ranks are sparse the peer
+// set was previously empty for that reason alone. (A rank de-duplicated onto
+// another process is represented by that process's read; a scheduler's idle
+// pool is not a job.) ranked only decides which counter the read lands in, so
+// PeerReads can be read as PeerRanked + PeerOnly.
 //
 // The two failure modes are counted apart, because they are different
 // operational events: a process that exited between the scan and the read is a
 // rank restarting and should not look like a scrape that failed.
-func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, entity string, stats *factStats) []*event.Event {
+func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, entity string, ranked bool, stats *factStats) []*event.Event {
 	peers, err := flow.Read(f.procRoot, b.PID)
 	if err != nil {
 		if errors.Is(err, flow.ErrProcessGone) {
@@ -457,6 +501,11 @@ func (f *factSource) peerEvents(ts uint64, b rankinfo.Binding, entity string, st
 		return nil
 	}
 	stats.PeerReads++
+	if ranked {
+		stats.PeerRanked++
+	} else {
+		stats.PeerOnly++
+	}
 
 	summaries := flow.Aggregate(peers)
 	if len(summaries) > f.maxPeers {
