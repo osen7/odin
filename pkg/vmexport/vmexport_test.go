@@ -19,6 +19,7 @@ func TestRender_ExactBody(t *testing.T) {
 	s := Snapshot{
 		TS:            1700000000000,
 		AccelProcs:    3,
+		EnvAccelProcs: 5,
 		RankFacts:     4,
 		PeerEdges:     5,
 		CFGReadOK:     2,
@@ -29,6 +30,7 @@ func TestRender_ExactBody(t *testing.T) {
 
 	want := "" +
 		"odin_node_accel_processes{node=\"node-a\"} 3 1700000000000\n" +
+		"odin_node_accel_env_processes{node=\"node-a\"} 5 1700000000000\n" +
 		"odin_node_rank_facts{node=\"node-a\"} 4 1700000000000\n" +
 		"odin_node_peer_edges{node=\"node-a\"} 5 1700000000000\n" +
 		"odin_node_config_read_ok{node=\"node-a\"} 2 1700000000000\n" +
@@ -39,8 +41,8 @@ func TestRender_ExactBody(t *testing.T) {
 	if string(body) != want {
 		t.Fatalf("body:\n%s\nwant:\n%s", body, want)
 	}
-	if rep.Samples != 8 || rep.Bytes != len(body) || rep.Truncated {
-		t.Errorf("report = %+v, want 8 samples, %d bytes, no truncation", rep, len(body))
+	if rep.Samples != 9 || rep.Bytes != len(body) || rep.Truncated {
+		t.Errorf("report = %+v, want 9 samples, %d bytes, no truncation", rep, len(body))
 	}
 
 	// Determinism: map iteration must not leak into the output.
@@ -95,6 +97,7 @@ func TestRender_EscapesLabelValues(t *testing.T) {
 	s := Snapshot{
 		TS:            1,
 		AccelProcs:    1,
+		EnvAccelProcs: 1,
 		DeviceHolders: map[string]int{"nv\"3\\": 1},
 	}
 	body, _ := Render("node\"a\\b\nc", s)
@@ -108,8 +111,8 @@ func TestRender_EscapesLabelValues(t *testing.T) {
 	}
 	// The newline in the node name must not create a second exposition line:
 	// eight lines worth of data is four gauges plus one holder here.
-	if lines := strings.Count(got, "\n"); lines != 5 {
-		t.Errorf("body has %d lines, want 5 (a raw newline escaped into the label):\n%s", lines, got)
+	if lines := strings.Count(got, "\n"); lines != 6 {
+		t.Errorf("body has %d lines, want 6 (a raw newline escaped into the label):\n%s", lines, got)
 	}
 }
 
@@ -245,7 +248,7 @@ func TestRender_TruncatesBodyAtLineBoundary(t *testing.T) {
 	if !bytes.HasSuffix(body, []byte("\n")) {
 		t.Fatal("truncated body does not end at a line boundary")
 	}
-	if got := rep.Samples + rep.DroppedSamples; got != 4+len(devices) {
+	if got := rep.Samples + rep.DroppedSamples; got != 5+len(devices) {
 		t.Errorf("samples+dropped = %d, want %d", got, 4+len(devices))
 	}
 	for _, line := range strings.Split(strings.TrimSuffix(string(body), "\n"), "\n") {
@@ -376,7 +379,7 @@ func TestRender_DoesNotExportUnattributed(t *testing.T) {
 	if strings.Contains(got, "unattributed") || strings.Contains(got, "bytes") {
 		t.Errorf("unattributed bytes leaked into the series set:\n%s", got)
 	}
-	if strings.Count(got, "\n") != 4 {
-		t.Errorf("want only the four node gauges:\n%s", got)
+	if strings.Count(got, "\n") != 5 {
+		t.Errorf("want only the five node gauges:\n%s", got)
 	}
 }

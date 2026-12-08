@@ -336,8 +336,22 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 	// Called even when there are no scenes: an empty snapshot over real data
 	// is how a fault ending is observed, and skipping the call on len==0 would
 	// mean the last fault before a recovery never resolved.
+	var dropped int
 	for _, ch := range tracker.Reconcile(allScenes) {
+		// A detector that goes noisy must not turn into a write amplifier: 57
+		// incidents in the first five minutes of production were enough to
+		// make the output unreadable, and every one of them is an API write.
+		// Throttling keeps the evidence and defers the rest -- a change that
+		// is not applied is still pending in the tracker, so the next tick
+		// retries it.
+		if ch.Action == incident.Create && !throttle.allow(time.Now()) {
+			dropped++
+			continue
+		}
 		applyChange(ctx, k8s, tracker, ch)
+	}
+	if dropped > 0 {
+		log.Printf("throttled %d new incident(s) this cycle; they stay pending and retry next tick", dropped)
 	}
 
 	if n := tracker.Live(); n > 0 {
@@ -391,6 +405,50 @@ func adoptExisting(ctx context.Context, k8s client.Client, tracker *incident.Tra
 		log.Printf("Adopted %d live incidents from a previous process", adopted)
 	}
 	return nil
+}
+
+// maxNewIncidentsPerCycle and maxNewIncidentsPerMinute bound how fast the hub
+// can create objects. They are deliberately low: an incident is supposed to be
+// something a person reads, and a detector that fires on every entity turns the
+// output into a log with extra steps.
+const (
+	maxNewIncidentsPerCycle  = 8
+	maxNewIncidentsPerMinute = 20
+)
+
+// throttle is the create budget. A single hub process owns it, which is enough
+// because only one replica runs (Recreate strategy, replicas: 1).
+type throttleState struct {
+	opened     []time.Time
+	cycleStart time.Time
+	cycleN     int
+}
+
+var throttle = &throttleState{}
+
+// allow reports whether one more incident may be created now.
+func (t *throttleState) allow(now time.Time) bool {
+	if t.cycleN != 0 && now.Sub(t.cycleStart) > 30*time.Second {
+		t.cycleN = 0
+	}
+	if t.cycleN >= maxNewIncidentsPerCycle {
+		return false
+	}
+	cut := now.Add(-time.Minute)
+	kept := t.opened[:0]
+	for _, ts := range t.opened {
+		if ts.After(cut) {
+			kept = append(kept, ts)
+		}
+	}
+	t.opened = kept
+	if len(t.opened) >= maxNewIncidentsPerMinute {
+		return false
+	}
+	t.opened = append(t.opened, now)
+	t.cycleN++
+	t.cycleStart = now
+	return true
 }
 
 // applyChange makes the API server match one tracker decision.

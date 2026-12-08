@@ -319,20 +319,21 @@ func TestPeerDeviation_PerGPUNotPerNode(t *testing.T) {
 	}
 }
 
-// A GPU reading zero PCIe bytes while its peers move megabytes is a rank that
-// stopped participating in the collective. This is the reading the old DCGM
-// parser discarded, because it dropped every zero value.
-func TestPeerDeviation_ZeroThroughputIsTheSignal(t *testing.T) {
+// A GPU drawing idle power while its peers pull full watts is a rank that
+// stopped doing work. Power was chosen over the PCIe byte counters for this:
+// those vary by an order of magnitude between healthy ranks and produced 30
+// incidents in the first five minutes of production.
+func TestPeerDeviation_ZeroWorkIsTheSignal(t *testing.T) {
 	topo := jobTopo(t, testJob, "node-a", "node-b", "node-c", "node-d")
 
 	var events []*event.Event
 	for i, n := range []string{"node-a", "node-b", "node-c", "node-d"} {
-		v := 18753244.0 // measured on this cluster under load
+		v := 420.0 // measured on this cluster under load
 		if i == 2 {
-			v = 0
+			v = 78 // idle
 		}
 		events = append(events, gpuEvent(1000, n, "gpu-0@"+n,
-			event.KindTransportBW, "pcie_tx_bytes", v))
+			event.KindComputeUtil, "power_watts", v))
 	}
 
 	scenes := (&PeerDeviationDetector{}).Detect(events, topo)

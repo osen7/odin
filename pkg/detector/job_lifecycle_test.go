@@ -69,8 +69,8 @@ func TestJobUnschedulableNeedsThreeRounds(t *testing.T) {
 		if s.ID != SceneJobUnschedulable {
 			t.Errorf("scene ID = %q, want %q", s.ID, SceneJobUnschedulable)
 		}
-		if s.Subject != "sid-a" {
-			t.Errorf("subject = %q, want sid-a", s.Subject)
+		if s.Subject != "cluster" {
+			t.Errorf("subject = %q, want cluster", s.Subject)
 		}
 		if s.Severity != event.SeverityWarning {
 			t.Errorf("severity = %q, want warning", s.Severity)
@@ -107,8 +107,8 @@ func TestJobUnschedulableAggregatesPodsUnderOneSID(t *testing.T) {
 		if round < 2 {
 			continue
 		}
-		if len(scenes) != 1 || scenes[0].Subject != "sid-a" {
-			t.Fatalf("scenes = %+v, want one for sid-a", scenes)
+		if len(scenes) != 1 || scenes[0].Subject != "cluster" {
+			t.Fatalf("scenes = %+v, want one for the cluster", scenes)
 		}
 		if !strings.Contains(strings.Join(scenes[0].Detail, "\n"), "untolerated taint") {
 			t.Errorf("detail = %v, want the FailedScheduling message", scenes[0].Detail)

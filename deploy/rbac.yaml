@@ -10,8 +10,10 @@
 # - PyTorchJob/RayJob(list) - 作业归属，范围内只有这两种
 # - incidents(create)  - Hub 唯一的输出路径
 #
-# 下面的 patch/delete/eviction 是给处置能力预留的，当前阶段 observe only，
-# 代码里没有任何调用点。保留但集中注明，比散落在各处无人知道能不能删要好。
+# 写权限只有 incidents 一条。早期版本还给过 nodes(patch)、pods(delete)、
+# pods/eviction(create) 作为处置能力的预留，但代码里没有任何调用点——一个
+# 能删 pod 的诊断工具，在它自己的 bug 面前就是风险。要上处置能力时再加回来，
+# 并且那时应该有对应的控制器和审计。
 
 apiVersion: v1
 kind: ServiceAccount
@@ -35,7 +37,7 @@ rules:
   # 抓取都要解析上千行 exposition。
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get", "list", "patch"]
+    verbs: ["get", "list"]
 
   # nodes/proxy：经 API server 访问 kubelet 的 cAdvisor。这样做是为了不给
   # Odin 直连 kubelet 的权限、也不用固定 kubelet 的服务端证书——API server
@@ -48,7 +50,7 @@ rules:
   # 生命周期采集要读的 phase/conditions/containerStatuses。
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["get", "list"]
 
   # Event：调度器与 kubelet 把"为什么起不来"写在这里。FailedScheduling 的
   # "Insufficient nvidia.com/gpu"、ImagePullBackOff、OOMKilling、Evicted 都
@@ -69,9 +71,6 @@ rules:
 
 
   # Pod Eviction 权限：仅自动驱逐时需要（尊重 PDB）
-  - apiGroups: ["policy"]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
   
   # 可选：如果需要查询 Pod 的详细信息（如 ownerReferences）
   - apiGroups: [""]

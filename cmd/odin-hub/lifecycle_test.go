@@ -94,8 +94,13 @@ func TestK8sStatusFeedsJobUnschedulableDetector(t *testing.T) {
 		if s.ID != detector.SceneJobUnschedulable {
 			t.Errorf("scene = %q, want %q", s.ID, detector.SceneJobUnschedulable)
 		}
-		if s.Subject != "sid-a" {
-			t.Errorf("subject = %q, want sid-a", s.Subject)
+		// One shortage is one condition: the subject is the cluster and the
+		// affected job is named in Detail.
+		if s.Subject != "cluster" {
+			t.Errorf("subject = %q, want cluster", s.Subject)
+		}
+		if !strings.Contains(strings.Join(s.Detail, "\n"), "sid-a") {
+			t.Errorf("detail = %v, want the affected job named", s.Detail)
 		}
 		if !strings.Contains(strings.Join(s.Detail, "\n"), "Insufficient nvidia.com/gpu") {
 			t.Errorf("detail = %v, want the FailedScheduling message", s.Detail)

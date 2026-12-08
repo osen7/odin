@@ -135,16 +135,24 @@ func (d *JobUnschedulableDetector) judge(id string, job *lifecycleJob) *Scene {
 		message = "no FailedScheduling message was observed in the last 5 minutes"
 	}
 
+	// Subject is the cluster, not the job. One shortage -- "Gpu resource not
+	// enough" -- affects every queued job at once, and reporting it once per
+	// job turned a single condition into 17 incidents in five minutes. The
+	// jobs are named in Detail instead, which is where a reader looks for
+	// scope.
 	s := &Scene{
 		ID:       SceneJobUnschedulable,
 		Severity: event.SeverityWarning,
-		Subject:  id,
+		Subject:  "cluster",
 		RootCause: fmt.Sprintf(
 			"job %s has a pod unschedulable for %d consecutive rounds: %s",
 			id, st.streak, message),
 		Pods: lifecyclePods(unscheduled),
 	}
+	// The subject is the cluster now, so the job has to be named here or the
+	// reader loses the one piece of scope they need.
 	s.Detail = append(s.Detail,
+		fmt.Sprintf("affected job: %s", id),
 		fmt.Sprintf("latest FailedScheduling message: %s", message),
 	)
 	for _, pod := range unscheduled {

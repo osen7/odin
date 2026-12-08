@@ -95,10 +95,14 @@ var peerRules = map[event.Kind]map[string]peerRule{
 	// Interconnect. This is the collective-communication signal on this
 	// cluster, since jobs set NCCL_IB_DISABLE=1 and the traffic runs over PCIe
 	// rather than NVLink.
-	event.KindTransportBW: {
-		"pcie_tx_bytes": {highIsBad: false, ratio: 0.5, minDelta: 1 << 20, unit: "B/s"},
-		"pcie_rx_bytes": {highIsBad: false, ratio: 0.5, minDelta: 1 << 20, unit: "B/s"},
-	},
+	// PCIe byte counters used to be compared here, on the theory that the
+	// collective traffic runs over PCIe on this cluster. It produced 30
+	// incidents in the first five minutes of production: a rank doing
+	// checkpoint IO and a rank doing compute legitimately differ by an order of
+	// magnitude, and the counter says nothing about whether the job is
+	// progressing. A metric that varies this much between peers that are both
+	// healthy is not a straggler signal.
+	event.KindTransportBW: {},
 }
 
 // median returns the middle value of vs, which it sorts in place.
