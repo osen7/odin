@@ -80,9 +80,19 @@
 // /proc/<pid>/net/tcp; this package does not read that yet, so for such a
 // target Read returns no peers rather than wrong ones.
 //
+// # The same walk answers a second question
+//
+// A descriptor that is not a socket can still be an accelerator device node: a
+// training rank that has initialised CUDA holds /dev/nvidia3 open, and that
+// readlink is the only kernel-side statement of which process owns which card.
+// fdScan classifies every target as both, so the ownership fact costs one string
+// comparison on a walk the peer read already does. The rules for what counts as
+// a device are in device.go, and ReadManyDetailed is how a caller that needs both
+// facts takes them from one walk instead of two.
+//
 // # Bounds
 //
-// Descriptor inspection is capped at maxFDs per process and Aggregate at
+// Descriptor inspection is capped at MaxFDs per process and Aggregate at
 // maxSummaryIPs remote addresses, so a process with a million descriptors or a
 // peer with ten thousand ports cannot turn one scrape into an unbounded one.
 package flow
@@ -91,7 +101,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -106,11 +115,12 @@ const (
 	// so tests can point at a fake tree; the empty string means this.
 	defaultProcRoot = "/proc"
 
-	// maxFDs bounds the descriptors examined for one process. A training rank
+	// MaxFDs bounds the descriptors examined for one process. A training rank
 	// normally holds a few hundred, so this leaves room for growth while still
 	// bounding the readlink syscalls a single scrape can issue. Descriptors
-	// past the cap are not examined; that is a truncation, not an error.
-	maxFDs = 4096
+	// past the cap are not examined; that is a truncation, not an error, and
+	// FDScan.Truncated says so for a caller whose fact the cap can hide.
+	MaxFDs = 4096
 
 	// fdReadBatch is how many directory entries are fetched per getdents call.
 	// It keeps the bounded scan from listing a huge fd directory in one
@@ -221,15 +231,41 @@ func Read(procRoot string, pid uint32) ([]Peer, error) {
 // round. Callers decide which errors are normal (ErrProcessGone) and which are
 // not (fs.ErrPermission, a broken procfs).
 func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
+	peers, _, errs := ReadManyDetailed(procRoot, pids)
+	return peers, errs
+}
+
+// ReadManyDetailed is ReadMany plus the descriptor scan each process's socket
+// inodes came from.
+//
+// It exists for one reason: the descriptor walk is the expensive half of the
+// read, and a caller that needs a second per-descriptor fact -- the node agent,
+// which reports which accelerator device a process holds open -- would otherwise
+// walk /proc/<pid>/fd twice for the same process. Both facts are classified in
+// the same pass, so the scan is returned rather than recomputed.
+//
+// fds holds an entry for every pid that could be read, including the ones with
+// no socket at all: a process holding a GPU and no TCP connection is exactly the
+// case the device fact is for. A pid whose descriptor directory could not be
+// read has no entry, which is how a caller tells "holds no device" from "could
+// not look".
+//
+// Everything else is ReadMany's contract: peers and errs mean what they mean
+// there, errs is parallel to pids, and one unreadable process does not affect
+// the rest of the batch. The scan does not depend on /proc/net/tcp{,6}, so fds is
+// complete even when the tables are unreadable and every socket holder gets that
+// error.
+func ReadManyDetailed(procRoot string, pids []uint32) (map[uint32][]Peer, map[uint32]FDScan, []error) {
 	root := procRoot
 	if root == "" {
 		root = defaultProcRoot
 	}
 
 	out := make(map[uint32][]Peer, len(pids))
+	fds := make(map[uint32]FDScan, len(pids))
 	errs := make([]error, len(pids))
 	if len(pids) == 0 {
-		return out, errs
+		return out, fds, errs
 	}
 
 	// scan is one process whose descriptors have been read and whose socket
@@ -242,7 +278,7 @@ func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
 	scans := make([]scan, 0, len(pids))
 	for i, pid := range pids {
 		fdDir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10), "fd")
-		inodes, err := socketInodes(fdDir)
+		fd, err := fdScan(fdDir)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				errs[i] = fmt.Errorf("%w: pid %d: %w", ErrProcessGone, pid, err)
@@ -251,16 +287,19 @@ func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
 			}
 			continue
 		}
+		// Kept before the socket check: a process that holds no socket can
+		// still hold a device, and that is the answer its caller wants.
+		fds[pid] = fd
 		// No socket descriptors means there is nothing to join. Skipping the
 		// scan here is also what lets a batch of only socket-less processes
 		// avoid the table read entirely, as Read does for one.
-		if len(inodes) == 0 {
+		if len(fd.Sockets) == 0 {
 			continue
 		}
-		scans = append(scans, scan{pos: i, pid: pid, inodes: inodes})
+		scans = append(scans, scan{pos: i, pid: pid, inodes: fd.Sockets})
 	}
 	if len(scans) == 0 {
-		return out, errs
+		return out, fds, errs
 	}
 
 	conns, err := readTCPTables(root)
@@ -268,7 +307,7 @@ func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
 		for _, s := range scans {
 			errs[s.pos] = err
 		}
-		return out, errs
+		return out, fds, errs
 	}
 
 	for _, s := range scans {
@@ -276,7 +315,7 @@ func ReadMany(procRoot string, pids []uint32) (map[uint32][]Peer, []error) {
 			out[s.pid] = peers
 		}
 	}
-	return out, errs
+	return out, fds, errs
 }
 
 // peersFor joins one process's socket inodes against the already-parsed table.
@@ -307,58 +346,18 @@ func peersFor(inodes map[uint64]struct{}, conns map[uint64]conn) []Peer {
 	return peers
 }
 
-// socketInodes collects the socket inodes behind a process's descriptors.
+// socketInode extracts the inode from an fd symlink target, reporting whether
+// the target is a socket at all.
 //
 // The target of an fd symlink says what kind of file it is: "socket:[...]",
 // "pipe:[...]", "anon_inode:...", or a path. Pipes, epoll sets, eventfds and
-// regular files are dropped here. Unix, netlink and packet sockets also read
-// "socket:[...]" and are dropped later, by not appearing in a TCP table. That
-// second filter is why an inode missing from both tables is skipped rather
-// than reported as an error.
+// regular files fail here. Unix, netlink and packet sockets pass -- they read
+// "socket:[...]" too -- and are dropped later, by not appearing in a TCP table.
+// That second filter is why an inode missing from both tables is skipped rather
+// than reported as an error, and why this function cannot be the only filter.
 //
-// Only the first maxFDs descriptors are examined. A process with more is
-// truncated rather than allowed to make a scrape unbounded.
-func socketInodes(fdDir string) (map[uint64]struct{}, error) {
-	dir, err := os.Open(fdDir)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-
-	inodes := make(map[uint64]struct{})
-	// The directory path is the same for every descriptor, and filepath.Join
-	// would re-clean it per entry. Concatenating the fixed prefix is both
-	// cheaper and exact: entry names never contain a separator.
-	prefix := fdDir + "/"
-	for seen := 0; seen < maxFDs; {
-		want := min(maxFDs-seen, fdReadBatch)
-		entries, readErr := dir.ReadDir(want)
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, readErr
-		}
-		for _, entry := range entries {
-			seen++
-			// A descriptor can close between the directory read and this
-			// readlink. That is a race with the process, not a failure.
-			target, err := os.Readlink(prefix + entry.Name())
-			if err != nil {
-				continue
-			}
-			if inode, ok := socketInode(target); ok {
-				inodes[inode] = struct{}{}
-			}
-		}
-		if errors.Is(readErr, io.EOF) || len(entries) == 0 {
-			break
-		}
-	}
-	return inodes, nil
-}
-
-// socketInode extracts the inode from an fd symlink target, reporting whether
-// the target is a socket at all. Inode 0 is not a socket a process can hold;
-// the kernel prints it for sockets no descriptor owns (see the package
-// comment).
+// Inode 0 is not a socket a process can hold; the kernel prints it for sockets
+// no descriptor owns (see the package comment).
 func socketInode(target string) (uint64, bool) {
 	const prefix = "socket:["
 	if !strings.HasPrefix(target, prefix) || !strings.HasSuffix(target, "]") {

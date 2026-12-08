@@ -306,7 +306,7 @@ func TestReadFDNotDirectory(t *testing.T) {
 }
 
 // TestReadBoundsFDScan proves the cap is real: a process with more descriptors
-// than maxFDs is truncated instead of walking all of them.
+// than MaxFDs is truncated instead of walking all of them.
 func TestReadBoundsFDScan(t *testing.T) {
 	const pid = "77"
 	root := t.TempDir()
@@ -317,7 +317,7 @@ func TestReadBoundsFDScan(t *testing.T) {
 
 	var table strings.Builder
 	table.WriteString(tcpHeader + "\n")
-	for i := 0; i < maxFDs+37; i++ {
+	for i := 0; i < MaxFDs+37; i++ {
 		inode := uint64(1_000_000 + i)
 		if err := os.Symlink(fmt.Sprintf("socket:[%d]", inode), filepath.Join(fdDir, strconv.Itoa(i))); err != nil {
 			t.Fatalf("symlink fd %d: %v", i, err)
@@ -333,8 +333,8 @@ func TestReadBoundsFDScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if len(got) != maxFDs {
-		t.Fatalf("Read examined %d descriptors, want the cap of %d", len(got), maxFDs)
+	if len(got) != MaxFDs {
+		t.Fatalf("Read examined %d descriptors, want the cap of %d", len(got), MaxFDs)
 	}
 }
 

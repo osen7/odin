@@ -105,9 +105,9 @@ func procRootFor(sysRoot string) string {
 // could name (host_unidentified), a host job identified but carrying no RANK
 // (no_rank), more ranks than one round will read (over_cap), and a process that
 // exited or refused access between the scan and the read (peer_procs_gone,
-// peer_procs_failed). A single "zero facts" reading would conflate all five,
-// and the one that matters most — a node full of ranks the agent cannot read —
-// would be indistinguishable from an idle node.
+// peer_procs_failed, gpu_fd_failed). A single "zero facts" reading would conflate
+// all five, and the one that matters most — a node full of ranks the agent cannot
+// read — would be indistinguishable from an idle node.
 type factStats struct {
 	// From rankinfo.ScanWithStats: process directories seen, processes whose
 	// environ, cgroup or comm could not be read, and processes not attempted
@@ -190,6 +190,44 @@ type factStats struct {
 	PeerEvents  int `json:"peer_events"`
 	PeerDropped int `json:"peer_dropped"`
 
+	// Device ownership: which accelerator device nodes the round found open in
+	// an identified process. It is the other half of the same descriptor walk
+	// the peer read does (see readFDs), so these counters describe the same
+	// read, and they are what makes "this process holds no card" separable
+	// from "this process was not looked at".
+	//
+	// GPUOwnerProcs is how many processes published at least one device fact;
+	// GPUOwnerEvents is how many device facts were published. The two differ by
+	// the number of cards a process holds: a rank that can see all eight
+	// contributes eight events, so a node running one eight-card job has
+	// gpu_owner_procs=8 and gpu_owner_events=64.
+	GPUOwnerProcs  int `json:"gpu_owner_procs"`
+	GPUOwnerEvents int `json:"gpu_owner_events"`
+
+	// GPUOwnerTruncated counts what a bound kept out of the device picture, so
+	// that a held card the round could not report is visible. Three bounds feed
+	// it, one per kind of loss:
+	//
+	//   - a process holding more devices than maxDevicesPerProc: one per device
+	//     not published;
+	//   - a process whose descriptor walk stopped at flow.MaxFDs: one, because
+	//     its device count is then unknown;
+	//   - an identified accelerator process past maxDevProcsPerRound: one, for
+	//     the same reason.
+	//
+	// They share one counter because they mean one operational thing -- the
+	// device picture on this node is incomplete -- and all three are rare enough
+	// that a per-cause split would be three counters that are almost always
+	// zero. The per-process device cap is the one that is reachable in practice.
+	GPUOwnerTruncated int `json:"gpu_owner_truncated"`
+
+	// GPUFDFailed is processes whose descriptor directory could not be read for
+	// a reason other than the process having exited: a permission denial, a
+	// broken procfs. A process that exited is not counted here. That is churn,
+	// it is what the rank scan's Gone already measures, and folding it into a
+	// read-failure counter is the mistake the peer counters exist to avoid.
+	GPUFDFailed int `json:"gpu_fd_failed"`
+
 	// Config is the Hydra-config read, which is pod-scoped rather than
 	// process-scoped. It sits in this struct rather than beside it because
 	// /healthz and the Hub payload carry one accounting line: "a node whose
@@ -208,11 +246,13 @@ func (s factStats) String() string {
 		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
 		"peer_reads=%d peer_ranked=%d peer_only=%d peer_procs_gone=%d "+
-		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
+		"peer_procs_failed=%d peer_events=%d peer_dropped=%d "+
+		"gpu_owner_procs=%d gpu_owner_events=%d gpu_owner_truncated=%d gpu_fd_failed=%d",
 		s.PIDs, s.GPUProcs, s.NonGPU, s.Gone, s.KThreads, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
 		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
 		s.PeerReads, s.PeerRanked, s.PeerOnly, s.PeerGone, s.PeerFailed,
-		s.PeerEvents, s.PeerDropped)
+		s.PeerEvents, s.PeerDropped,
+		s.GPUOwnerProcs, s.GPUOwnerEvents, s.GPUOwnerTruncated, s.GPUFDFailed)
 	if s.ScanError != "" {
 		// The proc table itself was unreadable. Say why here rather than
 		// logging it every interval on a node where that is permanent.
@@ -256,6 +296,11 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	candidates := make([]rankCandidate, 0, len(bindings))
 	unranked := make([]rankCandidate, 0, len(bindings))
 	cfgTargets := make([]jobconfig.Target, 0, len(bindings))
+	// devTargets is every process this round will ask "which cards are you
+	// holding". It is collected here, where the identity was just computed, so
+	// the device read never has to name a process a second time and cannot
+	// disagree with the rank fact about who the process is.
+	devTargets := make([]devTarget, 0, len(bindings))
 	for _, b := range bindings {
 		// Only processes started in an accelerator context are training jobs.
 		// A node carries a few thousand other processes -- pytest runs, shells,
@@ -290,6 +335,21 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 				PodUID:  b.PodUID,
 				PodName: b.PodName,
 			})
+		}
+
+		// The process is identified, so it is a device target whether or not
+		// it reports a rank: a launcher that exports no RANK still holds the
+		// cards its children inherited. A rank de-duplicated onto another
+		// process stays a target too, because the wrapper may be the one that
+		// opened the device before it spawned the child.
+		if len(devTargets) < maxDevProcsPerRound {
+			devTargets = append(devTargets, devTarget{binding: b, entity: entity})
+		} else {
+			// Past the round's descriptor budget. The process is not read, so
+			// its device count is unknown; the truncation counter says the
+			// node's device picture is partial rather than that this process
+			// holds nothing.
+			stats.GPUOwnerTruncated++
 		}
 
 		if b.Rank < 0 {
@@ -373,9 +433,19 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		peerTargets = append(peerTargets, peerTarget{binding: c.binding, entity: c.entity})
 	}
 
+	// One descriptor walk per process for the whole round. The peer join needs
+	// the socket inodes and the device fact needs the device nodes, and both
+	// come out of the same readlink of the same /proc/<pid>/fd entries, so the
+	// two target sets are walked together: a process that is both -- the
+	// ordinary training rank -- is read once, not twice.
+	fds := f.readFDs(peerTargets, devTargets)
+
 	// One table parse for the whole round, after every per-process fd walk has
 	// said which inodes each process holds.
-	out = append(out, f.peerEvents(ts, peerTargets, &stats)...)
+	out = append(out, f.peerEvents(ts, peerTargets, fds, &stats)...)
+
+	// Which card each identified process holds, from the same scan.
+	out = append(out, f.deviceEvents(ts, devTargets, fds, &stats)...)
 
 	// The same bindings are the config read's input: the walk has already said
 	// which process is in which pod and which hostjob entity names a host
@@ -516,12 +586,13 @@ type peerTarget struct {
 // peerEvents publishes one event per remote address a target process is
 // connected to, carrying the number of connections to it.
 //
-// The round's targets are read in one flow.ReadMany call. That still walks each
-// process's descriptors -- there is no way to learn which descriptors are
-// sockets without readlinking them -- but it joins all of them against a single
-// parse of /proc/net/tcp{,6}. Calling flow.Read per process made the table, not
-// the descriptors, the dominant cost of a scrape: every process re-read and
-// re-parsed thousands of node-wide rows it shared with every other process.
+// The descriptors were walked once for the whole round by readFDs, which hands
+// the peers in. That still readlinks every descriptor -- there is no way to
+// learn which ones are sockets without doing so -- but it joins all of them
+// against a single parse of /proc/net/tcp{,6}. Calling flow.Read per process
+// made the table, not the descriptors, the dominant cost of a scrape: every
+// process re-read and re-parsed thousands of node-wide rows it shared with
+// every other process.
 //
 // The read touches nothing: no socket of our own, no attach to the process, no
 // signal. Targets are every ranked process this round publishes and every
@@ -534,16 +605,10 @@ type peerTarget struct {
 // The two failure modes are counted apart, because they are different
 // operational events: a process that exited between the scan and the read is a
 // rank restarting and should not look like a scrape that failed.
-func (f *factSource) peerEvents(ts uint64, targets []peerTarget, stats *factStats) []*event.Event {
-	pids := make([]uint32, len(targets))
-	for i, t := range targets {
-		pids[i] = t.binding.PID
-	}
-	peersByPID, errs := flow.ReadMany(f.procRoot, pids)
-
+func (f *factSource) peerEvents(ts uint64, targets []peerTarget, fds fdRead, stats *factStats) []*event.Event {
 	var out []*event.Event
-	for i, t := range targets {
-		if err := errs[i]; err != nil {
+	for _, t := range targets {
+		if err := fds.errs[t.binding.PID]; err != nil {
 			if errors.Is(err, flow.ErrProcessGone) {
 				stats.PeerGone++
 				continue
@@ -558,7 +623,7 @@ func (f *factSource) peerEvents(ts uint64, targets []peerTarget, stats *factStat
 			stats.PeerOnly++
 		}
 
-		summaries := flow.Aggregate(peersByPID[t.binding.PID])
+		summaries := flow.Aggregate(fds.peers[t.binding.PID])
 		if len(summaries) > f.maxPeers {
 			// Aggregate orders by connection count, so the kept peers are the
 			// busiest and the dropped ones are the quiet tail.
