@@ -507,9 +507,9 @@ func gpuUnattributedScene(node, pool string, hits []gpuUnattributedHit, holders 
 	switch {
 	case pool == "":
 	case isUserFacingPool(pool):
-		poolLine = fmt.Sprintf("node pool %s is user-facing: interactive inference runs here beside the scheduler, so this is expected and is not a fault on its own", pool)
+		poolLine = fmt.Sprintf("node pool %s is the debug pool: interactive work here is expected and is not a fault on its own", pool)
 	default:
-		poolLine = fmt.Sprintf("node pool %s is scheduler-managed: a job placed here will find these cards full", pool)
+		poolLine = fmt.Sprintf("node pool %s runs training jobs: this framebuffer is competing with the scheduler, not idling on an unassigned machine", pool)
 	}
 	s.Detail = append(s.Detail,
 		poolLine,
@@ -622,12 +622,13 @@ func nodePools(events []*event.Event) map[string]string {
 	return out
 }
 
-// isUserFacingPool reports whether a pool is one people work in directly.
+// isUserFacingPool reports whether a pool is a debug pool.
 //
-// On this platform "coding" and "agent" are the user pools: interactive
-// sessions, docker inference servers, notebooks. "infra" and "cog1" are
-// scheduler-managed. An unknown pool is treated as managed, because the
-// expensive mistake is silence on a card the scheduler is about to use.
+// Exactly one pool on this platform is: "cog1", five nodes kept for interactive
+// work and debugging. Every other pool runs training jobs, so a Docker inference
+// server holding a card there is competing with the scheduler, not using a
+// machine that belongs to it. An unknown pool counts as training for the same
+// reason -- the expensive mistake is silence about a card a job is about to use.
 func isUserFacingPool(pool string) bool {
-	return strings.Contains(pool, "coding") || strings.Contains(pool, "agent")
+	return strings.Contains(pool, "cog1")
 }
