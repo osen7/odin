@@ -46,8 +46,9 @@ func (c *configSource) collect(ts uint64, bindings []rankinfo.Binding) ([]*event
 	targets := make([]jobconfig.Target, 0, len(bindings))
 	for _, b := range bindings {
 		if b.PodUID == "" {
-			// A host process: no pod to attribute a config to, and not a
-			// training process either.
+			// A host process: no pod to attribute a config to. Host jobs are
+			// covered by the rank and peer facts in rankflow.go; the Hydra
+			// config read is pod-scoped and has no key to group them by.
 			continue
 		}
 		targets = append(targets, jobconfig.Target{

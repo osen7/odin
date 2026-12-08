@@ -1,11 +1,13 @@
 // Package rankinfo binds a training process to the rank it runs, the GPUs it
-// sees and the pod that owns it, using three files under /proc and nothing
-// else.
+// sees, the user that owns it and the pod (when there is one) that owns it,
+// using the kernel's own files under /proc and nothing else.
 //
 // The chain this builds is
 //
-//	pid -> environ -> rank, local rank, world size, CUDA_VISIBLE_DEVICES
-//	    -> cgroup  -> pod UID, and a pod name when the cgroup path carries one
+//	pid -> status  -> uid
+//	    -> environ -> rank, local rank, world size, CUDA_VISIBLE_DEVICES
+//	    -> cgroup  -> pod UID, a pod name when the cgroup path carries one, and
+//	                  the user slice as a fallback uid
 //	    -> comm    -> the executable name, for the caller's own filtering
 //
 // Why /proc and not the Kubernetes API: the pod spec on this cluster carries
@@ -56,6 +58,17 @@ const (
 // zero.
 type Binding struct {
 	PID uint32
+
+	// UID is the process's real user id: field 1 of the "Uid:" line in
+	// /proc/<pid>/status. When status cannot be read it is recovered from the
+	// user-<uid>.slice segment of the cgroup path; when neither says it, UID
+	// is -1.
+	//
+	// It is the real uid rather than the effective one because the question a
+	// caller asks is whose job this is: a setuid helper's effective uid is
+	// root, while the session that launched it belongs to the user. This is
+	// also the uid that names the cgroup's user slice, so the two agree.
+	UID int
 
 	// Rank, LocalRank and WorldSize come from RANK, LOCAL_RANK and
 	// WORLD_SIZE in the process environment. They are -1 when the variable is
@@ -125,8 +138,11 @@ type ScanStats struct {
 	Truncated int
 }
 
-// Read reads one process's environment, cgroup and comm. Those are the only
-// three files it opens, and it opens each exactly once.
+// Read reads one process's environment, cgroup, comm and uid. The first three
+// are part of the binding's identity and a failure to read any of them is an
+// error. status is read too, but its failure is not: uid has a second, weaker
+// source in the cgroup path, and losing a rank binding because a kernel does
+// not expose status would be worse than reporting uid -1.
 //
 // procRoot is the proc filesystem root: "/proc" in production, a fake tree in
 // tests. An empty procRoot means "/proc". A read failure is returned as an
@@ -135,7 +151,7 @@ type ScanStats struct {
 //
 // On error the returned Binding is zero apart from PID and the -1 sentinels.
 func Read(procRoot string, pid uint32) (Binding, error) {
-	b := Binding{PID: pid, Rank: -1, LocalRank: -1, WorldSize: -1}
+	b := Binding{PID: pid, UID: -1, Rank: -1, LocalRank: -1, WorldSize: -1}
 	dir := filepath.Join(procRootOr(procRoot), strconv.FormatUint(uint64(pid), 10))
 
 	rawEnv, err := os.ReadFile(filepath.Join(dir, "environ"))
@@ -150,6 +166,10 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 	if err != nil {
 		return b, fmt.Errorf("rankinfo: pid %d: read comm: %w", pid, err)
 	}
+	// status is optional. On a kernel that hides it, or for a process that
+	// exited between the comm read and this one, the cgroup fallback below
+	// still recovers the uid for a host job.
+	rawStatus, _ := os.ReadFile(filepath.Join(dir, "status"))
 
 	env := parseEnviron(rawEnv)
 	b.Rank = envInt(env, "RANK")
@@ -175,6 +195,10 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 
 	cg := parseCgroup(string(rawCgroup))
 	b.PodUID, b.PodName = cg.PodUID, cg.PodName
+	b.UID = uidFromStatus(rawStatus)
+	if b.UID < 0 {
+		b.UID = cg.UID
+	}
 
 	// /proc/<pid>/comm is one line terminated by '\n'. Trim only that
 	// terminator: the name itself may contain spaces and parentheses, and a
@@ -394,10 +418,17 @@ func gpuIndex(tok string) (int, bool) {
 	return n, true
 }
 
-// cgroupInfo is the pod identity recoverable from one /proc/<pid>/cgroup.
+// cgroupInfo is the identity recoverable from one /proc/<pid>/cgroup: the pod
+// when there is one, and the uid the cgroup path names either way.
 type cgroupInfo struct {
 	PodUID  string
 	PodName string
+
+	// UID is the user-<uid>.slice id, or -1 when the path names no user
+	// slice. It is a fallback for /proc/<pid>/status, which is the primary
+	// source, and it exists because a host job's cgroup is usually just
+	// user.slice/user-<uid>.slice/session-*.scope.
+	UID int
 }
 
 // cgroupPodPrefixes are the pod segment spellings the kubelet's two cgroup
@@ -427,13 +458,16 @@ var cgroupPodPrefixes = []string{
 // only on a runtime that actually writes one. That is the "do not guess" rule
 // in practice.
 func parseCgroup(raw string) cgroupInfo {
-	var out cgroupInfo
+	out := cgroupInfo{UID: -1}
 	for _, line := range strings.Split(raw, "\n") {
 		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 {
 			continue
 		}
 		path := parts[2]
+		if out.UID < 0 {
+			out.UID = userUIDFromPath(path)
+		}
 		if !strings.Contains(path, "kubepods") {
 			continue
 		}
@@ -459,6 +493,59 @@ func parseCgroup(raw string) cgroupInfo {
 		}
 	}
 	return out
+}
+
+// userUIDFromPath pulls the uid out of the user-<uid>.slice segment systemd
+// writes for a login session, which is the cgroup path a host job runs under:
+//
+//	0::/user.slice/user-10010.slice/session-500925.scope
+//
+// The segment is matched exactly rather than by substring: "user-10010-extra"
+// and "my-user-10010" are not user slices. A path without the segment yields
+// -1, because 0 is a valid uid and cannot double as "absent".
+func userUIDFromPath(path string) int {
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool {
+		return r == '/' || r == ':'
+	}) {
+		seg = strings.TrimSuffix(seg, ".slice")
+		rest, ok := strings.CutPrefix(seg, "user-")
+		if !ok || !isDecimal(rest) {
+			continue
+		}
+		uid, err := strconv.Atoi(rest)
+		if err != nil {
+			continue
+		}
+		return uid
+	}
+	return -1
+}
+
+// uidFromStatus reads the real uid from a /proc/<pid>/status block. The line
+// is
+//
+//	Uid:	10010	10010	10010	10010
+//
+// with real, effective, saved-set and filesystem uids in that order. Only the
+// real uid is returned: that is the user whose session owns the process, which
+// is what a host job's identity needs. Anything malformed yields -1, not 0.
+func uidFromStatus(raw []byte) int {
+	for _, line := range strings.Split(string(raw), "\n") {
+		rest, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 || !isDecimal(fields[0]) {
+			return -1
+		}
+		uid, err := strconv.Atoi(fields[0])
+		if err != nil {
+			return -1
+		}
+		return uid
+	}
+	return -1
 }
 
 // podUIDFromSegment extracts the UID from one cgroup path segment, accepting

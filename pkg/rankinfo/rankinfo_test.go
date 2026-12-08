@@ -54,14 +54,13 @@ func TestReadFull(t *testing.T) {
 		"CUDA_VISIBLE_DEVICES=0,1,2",
 	), testCgroup, "python3\n")
 
-	// Read must not touch these. Making them directories rather than files
-	// means an accidental read would fail loudly.
+	// stat is not read: the uid comes from status, and making stat a
+	// directory means an accidental read would fail loudly.
 	if err := os.MkdirAll(filepath.Join(dir, "stat"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "status"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(dir, "status"),
+		[]byte("Name:\tpython3\nUid:\t10010\t10010\t10010\t10010\n"))
 
 	got, err := Read(root, 4242)
 	if err != nil {
@@ -69,6 +68,9 @@ func TestReadFull(t *testing.T) {
 	}
 	if got.PID != 4242 {
 		t.Errorf("PID = %d, want 4242", got.PID)
+	}
+	if got.UID != 10010 {
+		t.Errorf("UID = %d, want 10010", got.UID)
 	}
 	if got.Rank != 3 || got.LocalRank != 2 || got.WorldSize != 8 {
 		t.Errorf("rank/local/world = %d/%d/%d, want 3/2/8",
@@ -182,7 +184,8 @@ func TestReadCommKeepsSpacesAndParens(t *testing.T) {
 
 func TestReadHostProcess(t *testing.T) {
 	root := t.TempDir()
-	writeProc(t, root, 12, envBlock("RANK=0"), "0::/system.slice/docker.service\n", "dockerd\n")
+	writeProc(t, root, 12, envBlock("RANK=0"),
+		"0::/user.slice/user-10010.slice/session-500925.scope\n", "python3\n")
 
 	got, err := Read(root, 12)
 	if err != nil {
@@ -190,6 +193,84 @@ func TestReadHostProcess(t *testing.T) {
 	}
 	if got.PodUID != "" || got.PodName != "" {
 		t.Errorf("PodUID/PodName = %q/%q, want empty for a host process", got.PodUID, got.PodName)
+	}
+	// No status in this fake process: the uid has to come from the cgroup
+	// path, which is the fallback a host job relies on.
+	if got.UID != 10010 {
+		t.Errorf("UID = %d, want 10010 from user-10010.slice", got.UID)
+	}
+}
+
+// status is the primary uid source; the cgroup fallback is second. A setuid
+// binary reports different real and effective uids, and it is the real one
+// that says whose session this is.
+func TestReadUID(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  string
+		cgroup  string
+		wantUID int
+	}{
+		{
+			name:    "status real uid wins",
+			status:  "Name:\tpython3\nUid:\t10010\t0\t0\t0\n",
+			cgroup:  "0::/user.slice/user-99999.slice/session-1.scope\n",
+			wantUID: 10010,
+		},
+		{
+			name:    "cgroup fallback when status is missing",
+			cgroup:  "0::/user.slice/user-10010.slice/session-500925.scope\n",
+			wantUID: 10010,
+		},
+		{
+			name:    "status malformed falls back to cgroup",
+			status:  "Uid:\tnot-a-uid\n",
+			cgroup:  "0::/user.slice/user-10010.slice/session-500925.scope\n",
+			wantUID: 10010,
+		},
+		{
+			name:    "neither source",
+			cgroup:  "0::/system.slice/ssh.service\n",
+			wantUID: -1,
+		},
+		{
+			name:    "uid zero is a uid",
+			status:  "Uid:\t0\t0\t0\t0\n",
+			cgroup:  "0::/system.slice/ssh.service\n",
+			wantUID: 0,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := writeProc(t, root, 42, envBlock("RANK=0"), c.cgroup, "python3\n")
+			if c.status != "" {
+				writeFile(t, filepath.Join(dir, "status"), []byte(c.status))
+			}
+			got, err := Read(root, 42)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if got.UID != c.wantUID {
+				t.Errorf("UID = %d, want %d", got.UID, c.wantUID)
+			}
+		})
+	}
+}
+
+func TestParseCgroupUserUID(t *testing.T) {
+	cases := map[string]int{
+		"0::/user.slice/user-10010.slice/session-500925.scope\n":  10010,
+		"0::/user.slice/user-0.slice/session-1.scope\n":           0,
+		"0::/user.slice/user-10010-extra.slice/session-1.scope\n": -1,
+		"0::/kubepods.slice/kubepods-podabc.slice/cri.scope\n":    -1,
+		"0::/system.slice/ssh.service\n":                          -1,
+		"":                                                        -1,
+	}
+	for raw, want := range cases {
+		if got := parseCgroup(raw).UID; got != want {
+			t.Errorf("parseCgroup(%q).UID = %d, want %d", raw, got, want)
+		}
 	}
 }
 
