@@ -9,11 +9,18 @@
 | 约束 | 含义 | 因此**不做** |
 |---|---|---|
 | **通用** | 框架无关（PyTorch/TF/JAX/Megatron/DeepSpeed）、硬件无关（NVIDIA/昇腾）、调度无关（K8s/Slurm/裸机） | 不依赖某个框架的内部 API；不假设集群一定是 K8s |
-| **零侵入** | 不 ptrace、不注入、不改用户进程、不 ioctl、不写设备 | 不用 `LD_PRELOAD`、不用 CUPTI 注入、不用 py-spy、不做 ABFT |
+| **零侵入** | 不调用 ptrace、不注入、不改用户进程、不 ioctl、不写设备 | 不用 `LD_PRELOAD`、不用 CUPTI 注入、不用 py-spy、不做 ABFT |
 | **零改动** | 用户不改代码、不改启动命令、不装 SDK、不改日志格式 | 不要求 `NCCL_DEBUG` 之类的环境变量；不要求训练脚本加载 hook |
 | **低开销** | 常开采集 <1% CPU/节点；kernel 级信号必须压缩后才能落盘 | 不常开全量 kernel trace（按 ARGUS 的量级，裸 trace 是 10MB/rank/step） |
 
-现有 agent 已经按这套写：`cmd/odin-agent/main.go:19` 明确「no ioctl, no ptrace, no device reset, no write path」，DaemonSet 里 `privileged: false`、非 root、只要 `hostPID`。这条线不能破。
+「不调用 ptrace」和「不需要 CAP_SYS_PTRACE」是两件事，别混。代码里没有一次 ptrace 调用，但读 `/proc/<pid>/environ` 受内核的 ptrace 访问检查管辖——同 uid 或持有 `CAP_SYS_PTRACE` 才能读。训练进程跑在各自 uid 下，实测同一扫描程序 root 读到 4004 个进程、nobody 只读到 4 个。所以 agent 以 root 运行并只加三个能力：
+
+```
+BPF + PERFMON   eBPF 加载与 perf_event_open（宿主 unprivileged_bpf_disabled=2）
+SYS_PTRACE      读其它 uid 的 /proc/<pid>/environ，不是用来 ptrace
+```
+
+`privileged: false`、`drop: ALL` 后逐个加回、只读根文件系统、禁止提权、`/host` 只读挂载。不扰动任务的约束没有被放松，放松的只是"能读到多少"。
 
 ## 1. 分层
 
@@ -115,7 +122,7 @@ type Coverage struct {
 
 同一份 agent，三种装法，不改代码：
 
-- **K8s**：DaemonSet，`hostPID: true`，`privileged: false`，非 root，只读挂载 `/sys`、`/proc`。
+- **K8s**：DaemonSet，`hostPID: true`，`privileged: false`，root + `BPF`/`PERFMON`/`SYS_PTRACE`（理由见 §0），只读挂载 `/sys`、`/proc`。
 - **Slurm**：systemd 单元，每节点一个，参数与 DaemonSet 一致。
 - **裸机**：直接跑二进制，`-sys-root /`。
 

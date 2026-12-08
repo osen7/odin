@@ -1,15 +1,28 @@
 # odin-agent:每个节点一个,只读 /sys 和 /proc,在主机端口上提供事件给 Hub 抓取。
 #
-# 权限是按实测收紧的,不是按"数据面大概需要什么"猜的。agent 读的文件
-# (/sys/class/infiniband/*/ports/*/{state,hw_counters/*}、/proc/<pid>/{stat,status,cgroup})
-# 在目标机器上全部是 r--r--r--,用 uid 65534 实测可读。所以这里没有
-# privileged、没有 SYS_ADMIN/BPF/NET_ADMIN、没有 hostIPC,也不以 root 运行。
-# 代码路径里没有 ioctl、没有 ptrace、没有设备 reset、没有任何写操作——
-# 一个会扰动被测训练任务的诊断工具,比没有诊断更糟。
+# 权限拆成两个独立问题,不混在一起:
 #
-# 仍然需要的只有两样:hostPID(否则容器只看得见自己的进程,而要观测的是
-# 节点上训练进程的状态)和 hostNetwork(Hub 按节点 IP + 固定端口抓取,
-# 与 node-exporter、dcgm-exporter 同一套路)。
+# 1. 会不会扰动被测任务 —— 这是硬约束。代码路径里没有 ioctl、没有 ptrace
+#    系统调用、没有设备 reset、没有任何写操作;挂载的 /host/sys 和
+#    /host/proc 都是 readOnly。一个会扰动训练任务的诊断工具,比没有诊断更糟。
+#
+# 2. 能不能读到 —— 读得越多越好,这正是这个 agent 存在的理由。所以它以
+#    root 运行(非 root 进程拿不到 effective capabilities),只加三个能力:
+#
+#      BPF + PERFMON  加载 eBPF 程序、perf_event_open。宿主
+#                     kernel.unprivileged_bpf_disabled=2,不给就是永久 disabled。
+#      SYS_PTRACE     读 /host/proc/<pid>/environ。这个文件受 ptrace 访问检查
+#                     管辖(同 uid 或 CAP_SYS_PTRACE),而训练进程跑在各自的
+#                     uid 下:实测同一扫描程序 root 读到 4004 个进程,nobody
+#                     只读到 4 个。没有它,rank↔pid↔GPU 的绑定会静默为空。
+#
+#    注意 SYS_PTRACE 是为了"读文件",不是为了 ptrace:代码里没有 ptrace 调用。
+#
+# 不要的东西:privileged、SYS_ADMIN、DAC_OVERRIDE、hostIPC。capabilities 先
+# drop 全部再逐个加回,根文件系统只读,禁止提权。
+#
+# 另外两样仍然需要:hostPID(否则容器只看得见自己的进程)和 hostNetwork
+# (Hub 按节点 IP + 固定端口抓取,与 node-exporter、dcgm-exporter 同一套路)。
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -44,9 +57,11 @@ spec:
       # 节点本身出状况时——恰好是最需要数据的时刻。
       priorityClassName: system-node-critical
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 65534
-        runAsGroup: 65534
+        runAsNonRoot: false
+        # root 是拿 capabilities 的前提:非 root 进程的 effective 集是空的,
+        # 加了 CAP_BPF 也用不了。这里靠"drop 全部再逐个加回"约束,而不是靠 uid。
+        runAsUser: 0
+        runAsGroup: 0
       containers:
       - name: odin-agent
         # 与 hub 分开的镜像名(hub 是 odin-hub:latest):两个二进制、两个
@@ -65,6 +80,13 @@ spec:
           privileged: false
           capabilities:
             drop: ["ALL"]
+            add:
+              # eBPF 程序加载与 perf_event_open;宿主已关闭非特权 BPF。
+              - BPF
+              - PERFMON
+              # 读其它 uid 的 /proc/<pid>/environ(受 ptrace 访问检查管辖)。
+              # 不是为了调用 ptrace——代码里没有 ptrace。
+              - SYS_PTRACE
         env:
         # 节点身份用 downward API,而不是 hostname:集群其余部分用
         # Node 对象的名字称呼这台机器,hostname 不一定与之一致,而

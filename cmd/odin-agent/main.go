@@ -16,9 +16,14 @@
 // deliver later as though it were current.
 //
 // Read-only by construction. The sources it runs open kernel-generated files
-// and nothing else: no ioctl, no ptrace, no device reset, no write path. It
-// cannot perturb a training job, which is the point — a diagnostic that
-// disturbs what it measures is worse than no diagnostic.
+// and nothing else: no ioctl, no ptrace syscall, no device reset, no write
+// path. It cannot perturb a training job, which is the point — a diagnostic
+// that disturbs what it measures is worse than no diagnostic.
+//
+// It does hold CAP_SYS_PTRACE, and that is not a contradiction: reading another
+// uid's /proc/<pid>/environ is gated by the kernel's ptrace access check, so the
+// capability is what makes the read legal. The agent never calls ptrace itself;
+// the DaemonSet grants the capability for file access, not for tracing.
 package main
 
 import (
