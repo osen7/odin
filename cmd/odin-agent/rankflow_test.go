@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/jobconfig"
 )
 
 const (
@@ -274,6 +275,12 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 		RankEvents: 2,
 		PeerReads:  2,
 		PeerEvents: 2,
+		// Three pod processes share one pod UID and none has a cmdline in
+		// this fixture: one pod, three gone command lines, no config read.
+		Config: jobconfig.DiscoverStats{
+			Pods:        1,
+			CmdlineGone: 3,
+		},
 	}
 	if stats != wantStats {
 		t.Errorf("stats = %s\nwant    %s", stats, wantStats)
@@ -422,6 +429,10 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 		RankEvents: 2,
 		PeerFailed: 1,
 		PeerGone:   1,
+		Config: jobconfig.DiscoverStats{
+			Pods:        1,
+			CmdlineGone: 2,
+		},
 	}
 	if stats != want {
 		t.Errorf("stats = %s\nwant    %s", stats, want)

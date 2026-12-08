@@ -25,13 +25,16 @@
 // capability is what makes the read legal. The agent never calls ptrace itself;
 // the DaemonSet grants the capability for file access, not for tracing.
 //
-// Two of the facts it publishes come from the same /proc walk. A rank binding
+// Three of the facts it publishes come from the same /proc walk. A rank binding
 // comes from pkg/rankinfo: RANK and CUDA_VISIBLE_DEVICES exist only in the
 // training process's environment, and the cgroup path is the only place the
 // kernel states which pod that process belongs to. A TCP peer set comes from
 // pkg/flow: socket inodes out of /proc/<pid>/fd joined against /proc/net/tcp{,6}
-// answer "who is this rank talking to" without attaching to it. Both are wired
-// in rankflow.go, and both belong here rather than in the Hub for the same
+// answer "who is this rank talking to" without attaching to it. A pod's Hydra
+// config comes from pkg/jobconfig through /proc/<pid>/root, the container's own
+// filesystem: parallelism, step budget and sequence limits are readable without
+// an NFS mount and without the platform database. All are wired in rankflow.go
+// and configfact.go, and all belong here rather than in the Hub for the same
 // reason as /sys: they describe only the machine that is read.
 package main
 
@@ -61,9 +64,9 @@ var (
 	interval   = flag.Duration("interval", 15*time.Second,
 		"how often to read /sys and /proc")
 	sysRoot = flag.String("sys-root", "",
-		"root for /sys and /proc reads; empty means the live host. The rank "+
-			"and peer facts read <sys-root>/proc, which must be a procfs mount "+
-			"(the DaemonSet mounts the host's at /host/proc)")
+		"root for /sys and /proc reads; empty means the live host. The rank, "+
+			"peer and config facts read <sys-root>/proc, which must be a procfs "+
+			"mount (the DaemonSet mounts the host's at /host/proc)")
 	nodeName = flag.String("node-name", "",
 		"node identity; empty reads NODE_NAME then the hostname")
 )
@@ -158,8 +161,8 @@ func newCollection(node, root string) *collection {
 // 8 RDMA ports never blocks a scrape, and a scrape never sees a half-built
 // set: it gets the previous complete read instead.
 func (c *collection) refresh() {
-	// One timestamp for the rank and peer facts: they are produced from the
-	// same /proc walk and describe the same processes, so dating them
+	// One timestamp for the rank, peer and config facts: they are produced
+	// from the same /proc walk and describe the same processes, so dating them
 	// separately would suggest an ordering that does not exist.
 	ts := uint64(time.Now().UnixMilli())
 	facts, stats := c.facts.collect(ts)
