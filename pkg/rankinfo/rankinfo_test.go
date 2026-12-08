@@ -938,3 +938,51 @@ func TestValidSchedulerID(t *testing.T) {
 		}
 	}
 }
+
+func TestIsKernelThread(t *testing.T) {
+	root := t.TempDir()
+	// flags is field 9, i.e. index 6 after the comm field.
+	kthread := filepath.Join(root, "2")
+	writeFile(t, filepath.Join(kthread, "stat"), []byte("2 (kthreadd) S 0 0 0 0 0 2097152 0 0 0\n"))
+	if !isKernelThread(kthread) {
+		t.Error("a stat with PF_KTHREAD set must be reported as a kernel thread")
+	}
+
+	normal := filepath.Join(root, "42")
+	writeFile(t, filepath.Join(normal, "stat"), []byte("42 (python) S 1 42 42 0 -1 4194304 100 0 0\n"))
+	if isKernelThread(normal) {
+		t.Error("a user process must not be reported as a kernel thread")
+	}
+
+	// A comm containing spaces and parentheses must not shift the fields.
+	tricky := filepath.Join(root, "43")
+	writeFile(t, filepath.Join(tricky, "stat"), []byte("43 (pt_main (worker 3)) S 1 43 43 0 -1 2097152 0\n"))
+	if !isKernelThread(tricky) {
+		t.Error("comm with spaces and parentheses must still parse flags correctly")
+	}
+
+	missing := filepath.Join(root, "44")
+	if isKernelThread(missing) {
+		t.Error("a missing stat must not be treated as a kernel thread")
+	}
+}
+
+func TestScanCountsKernelThreadsSeparately(t *testing.T) {
+	root := t.TempDir()
+	// The kernel thread's environ is present here (a fixture cannot produce
+	// EACCES as root), so this asserts the counter exists and is zero, and that
+	// a readable process still lands in Bindings rather than in any error bin.
+	dir := writeProc(t, root, 2, envBlock(), "0::/../../..\n", "kthreadd")
+	writeFile(t, filepath.Join(dir, "stat"), []byte("2 (kthreadd) S 0 0 0 0 0 2097152 0\n"))
+
+	bindings, stats, err := ScanWithStats(root)
+	if err != nil {
+		t.Fatalf("ScanWithStats: %v", err)
+	}
+	if stats.KernelThreads != 0 {
+		t.Errorf("KernelThreads = %d, want 0: a readable process is not counted there", stats.KernelThreads)
+	}
+	if len(bindings) != 1 {
+		t.Errorf("bindings = %d, want 1", len(bindings))
+	}
+}

@@ -120,6 +120,7 @@ type factStats struct {
 	// normal churn number look like a permission problem.
 	Unreadable int    `json:"unreadable"`
 	Gone       int    `json:"gone"`
+	KThreads   int    `json:"kthread"`
 	Truncated  int    `json:"truncated"`
 	ScanError  string `json:"scan_error,omitempty"`
 
@@ -197,12 +198,12 @@ type factStats struct {
 // were skipped and why, and what came out. The body of /healthz is a human's
 // view; the same numbers go to the Hub in the /events payload.
 func (s factStats) String() string {
-	line := fmt.Sprintf("pids=%d gone=%d unreadable=%d truncated=%d host_identified=%d "+
+	line := fmt.Sprintf("pids=%d gone=%d kthread=%d unreadable=%d truncated=%d host_identified=%d "+
 		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
 		"peer_reads=%d peer_ranked=%d peer_only=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
-		s.PIDs, s.Gone, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
+		s.PIDs, s.Gone, s.KThreads, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
 		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
 		s.PeerReads, s.PeerRanked, s.PeerOnly, s.PeerGone, s.PeerFailed,
 		s.PeerEvents, s.PeerDropped)
@@ -238,6 +239,7 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	stats.PIDs = scan.PIDs
 	stats.Unreadable = scan.Skipped
 	stats.Gone = scan.Gone
+	stats.KThreads = scan.KernelThreads
 	stats.Truncated = scan.Truncated
 
 	var out []*event.Event

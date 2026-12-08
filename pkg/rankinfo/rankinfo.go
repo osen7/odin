@@ -197,6 +197,13 @@ type ScanStats struct {
 	Skipped int
 	// Gone is the number of processes that exited while being read.
 	Gone int
+	// KernelThreads is the number of kernel threads seen. They have no mm, so
+	// /proc/<pid>/environ returns EACCES for them even for root with
+	// CAP_SYS_PTRACE. That is not a permission problem and must not be counted
+	// as one: measured inside the cluster, 860 of 3442 processes were kernel
+	// threads, and reporting them as "unreadable" sends an operator to look at
+	// capabilities that are in fact fine.
+	KernelThreads int
 	// Truncated is the number of processes not attempted because of
 	// MaxScanPIDs.
 	Truncated int
@@ -310,7 +317,9 @@ func ScanWithStats(procRoot string) ([]Binding, ScanStats, error) {
 			// Measured on a busy GPU node: 2369 of 3462 PIDs reported ESRCH,
 			// and counting them as "unreadable" made churn look like a
 			// permission failure.
-			if errors.Is(err, syscall.ESRCH) {
+			if isKernelThread(filepath.Join(root, strconv.FormatUint(uint64(pid), 10))) {
+				stats.KernelThreads++
+			} else if errors.Is(err, syscall.ESRCH) {
 				stats.Gone++
 			} else if _, statErr := os.Stat(filepath.Join(root, strconv.FormatUint(uint64(pid), 10))); errors.Is(statErr, fs.ErrNotExist) {
 				stats.Gone++
@@ -892,4 +901,33 @@ func parseRankFromCmdline(args []string) (rank, localRank int) {
 		}
 	}
 	return rank, localRank
+}
+
+// isKernelThread reports whether the process is a kernel thread.
+//
+// It reads the flags field of /proc/<pid>/stat rather than guessing from a
+// missing exe: a zombie also has no exe, and a zombie is a different fact.
+// PF_KTHREAD is 0x00200000.
+//
+// The comm field can contain spaces and parentheses, so parsing starts at the
+// last ')' rather than splitting the line.
+func isKernelThread(dir string) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return false
+	}
+	end := strings.LastIndexByte(string(raw), ')')
+	if end < 0 || end+2 >= len(raw) {
+		return false
+	}
+	fields := strings.Fields(string(raw[end+2:]))
+	// fields[0] is state (field 3 of stat), so flags (field 9) is fields[6].
+	if len(fields) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	if err != nil {
+		return false
+	}
+	return flags&0x00200000 != 0
 }
