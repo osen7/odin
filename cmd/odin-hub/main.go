@@ -226,6 +226,10 @@ func newDetectors() []detector.Detector {
 		// not in a per-cycle construction.
 		&detector.RankIntegrityDetector{},
 		&detector.PeerGraphDetector{},
+		// The first consumer of DCGM's framebuffer gauge: memory in use on a
+		// device the exporter attributed to no pod is memory the scheduler's
+		// pod-based accounting cannot see.
+		&detector.GPUUnattributedDetector{},
 	}
 }
 
