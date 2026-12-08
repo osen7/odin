@@ -4,7 +4,9 @@
 # 写 Incident：
 # - nodes(get/list)       - 拓扑和抓取目标（agent/exporter 按节点 IP 抓）
 # - nodes/proxy(get)      - 经 API server 访问 kubelet 的 cAdvisor
-# - pods(get/list)        - 拓扑：pod→node、rank、UID
+# - pods(get/list)        - 拓扑：pod→node、rank、UID；生命周期状态
+# - events(get/list)      - pod 调度/挂载/拉镜像/被驱逐的原因，pod 状态本身
+#                           只说"卡住了"，事件才说为什么
 # - PyTorchJob/RayJob(list) - 作业归属，范围内只有这两种
 # - incidents(create)  - Hub 唯一的输出路径
 #
@@ -42,10 +44,18 @@ rules:
     resources: ["nodes/proxy"]
     verbs: ["get"]
 
-  # Pod：拓扑的核心。pod→node、rank 标签、UID（进程归属靠它）
+  # Pod：拓扑的核心。pod→node、rank 标签、UID（进程归属靠它），以及
+  # 生命周期采集要读的 phase/conditions/containerStatuses。
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "delete"]
+
+  # Event：调度器与 kubelet 把"为什么起不来"写在这里。FailedScheduling 的
+  # "Insufficient nvidia.com/gpu"、ImagePullBackOff、OOMKilling、Evicted 都
+  # 只存在于 Event，Pod 状态本身无法表达。只读，不 watch：Hub 每轮 list 一次。
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
 
   # 训练作业 CRD。group/version 以集群 api-resources 实测为准：
   # 这个集群是 kubeflow.org/v1alpha1 和 ray.io/v1。多写几个版本是为了

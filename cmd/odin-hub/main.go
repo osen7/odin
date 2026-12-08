@@ -42,6 +42,7 @@ var (
 	agentPort          = flag.Int("agent-port", 9101, "odin-agent events port on each node")
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
+	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 )
 
 // odinFallbackNamespace holds incidents that belong to no workload yet.
@@ -110,6 +111,17 @@ func run(ctx context.Context) error {
 		// state from /sys and training-process state from /proc. Without this the
 		// agent has no reader and those two sources reach nothing.
 		{"agent", ignoreTopo(cluster.NewAgentSource(k8s, *agentPort).Scrape)},
+	}
+
+	// Pod lifecycle: the phases before a job produces telemetry and after it
+	// stops. On by default because it only reads the API server, which the hub
+	// already has a client for; -k8s-status=false is the switch for a cluster
+	// that does not grant pods/events list, where the source would otherwise
+	// log an empty round every interval.
+	if *k8sStatusEnabled {
+		scrapers = append(scrapers, scraper{"k8s-status", ignoreTopo(cluster.NewK8sStatusSource(k8s).Scrape)})
+	} else {
+		log.Println("k8s-status disabled by -k8s-status=false")
 	}
 
 	if *cadvisorViaProxy {
@@ -233,6 +245,14 @@ func newDetectors() []detector.Detector {
 		// device the exporter attributed to no pod is memory the scheduler's
 		// pod-based accounting cannot see.
 		&detector.GPUUnattributedDetector{},
+		// Consumers of pkg/cluster/k8sstatus.go. These cover the phases that
+		// produce no training telemetry at all: a pod the scheduler cannot
+		// place, a container that cannot start, and a terminal failure. All
+		// three keep bounded state across cycles, so they are constructed once
+		// here with the other detectors rather than per tick.
+		&detector.JobUnschedulableDetector{},
+		&detector.JobStartupFailedDetector{},
+		&detector.JobFailedDetector{},
 	}
 }
 
