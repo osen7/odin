@@ -5,7 +5,8 @@
 // The chain this builds is
 //
 //	pid -> status  -> uid
-//	    -> environ -> rank, local rank, world size, CUDA_VISIBLE_DEVICES
+//	    -> environ -> rank, local rank, world size, CUDA_VISIBLE_DEVICES,
+//	                  and the scheduler's job id
 //	    -> cgroup  -> pod UID, a pod name when the cgroup path carries one, and
 //	                  the user slice as a fallback uid
 //	    -> comm    -> the executable name, for the caller's own filtering
@@ -48,6 +49,43 @@ const (
 	// describing hardware that cannot exist. Such a token is kept verbatim in
 	// GPUStrings and contributes no numeric GPUs.
 	maxExpandedGPUs = 256
+)
+
+// The schedulers whose job id this package reads, and the fixed name each one
+// stands for in Binding.SchedulerKind.
+const (
+	// SchedulerRay is a job submitted to Ray. Its workers keep the assigned job
+	// id in RAY_JOB_ID even after Ray overwrites their argv with
+	// "ray::WorkerDict", which is why this is the only identity such a process
+	// has.
+	SchedulerRay = "ray"
+	// SchedulerSlurm is a Slurm batch job. A Ray cluster started from a Slurm
+	// allocation carries both ids; the Ray job is the narrower identity and
+	// wins, see schedulerID.
+	SchedulerSlurm = "slurm"
+	// SchedulerPBS is a PBS/Torque job.
+	SchedulerPBS = "pbs"
+	// SchedulerLSF is an IBM LSF job.
+	SchedulerLSF = "lsf"
+
+	// RayNoJobID is the value Ray writes to RAY_JOB_ID for a worker that is
+	// not running a submitted job: the prestarted idle pool, and workers Ray
+	// spawned but never bound to a lease.
+	//
+	// It is an all-ones job id, which a real submission cannot reach: Ray
+	// allocates job ids from a counter that starts at one, and this value is
+	// 2^32-1. On the measured node two independent Ray clusters shared it for
+	// their idle workers, so it names "no job" rather than a job that happens
+	// to be idle. This package still reports it as a lexically valid id --
+	// deciding that it names no job is the caller's business, and
+	// cmd/odin-agent does that (see joblessScheduler in rankflow.go).
+	RayNoJobID = "ffffffff"
+
+	// MaxSchedulerIDLen bounds a scheduler job id before it is published as
+	// part of an entity. Real ids are short (Ray "02000000", Slurm "12345",
+	// PBS "12345.server"), so a longer value is malformed input rather than a
+	// job.
+	MaxSchedulerIDLen = 128
 )
 
 // Binding is one process's rank identity.
@@ -117,6 +155,22 @@ type Binding struct {
 	// Measured on the debug nodes: the running job passes --rank 16 on the
 	// command line and exports nothing.
 	RankSource string
+
+	// SchedulerID is the job id the batch scheduler assigned to this process,
+	// and SchedulerKind says which scheduler assigned it: SchedulerRay,
+	// SchedulerSlurm, SchedulerPBS or SchedulerLSF. Both are empty when no
+	// scheduler variable is present, or when the value found is unusable.
+	//
+	// This is the job's real identity for a scheduler-dispatched process. A
+	// Ray worker's argv has been rewritten to "ray::WorkerDict", so the path
+	// rules in pkg/hostjob cannot name it; the job id the scheduler itself
+	// assigned is still in its environment.
+	//
+	// One id is reported per process. When a Ray cluster runs inside a Slurm
+	// allocation both variables exist; the Ray id wins because it names the
+	// narrower job (one of the allocation's jobs, not the allocation).
+	SchedulerID   string
+	SchedulerKind string
 }
 
 // ScanStats reports what one Scan did. It exists because Scan skips
@@ -175,6 +229,7 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 	b.Rank = envInt(env, "RANK")
 	b.LocalRank = envInt(env, "LOCAL_RANK")
 	b.WorldSize = envInt(env, "WORLD_SIZE")
+	b.SchedulerKind, b.SchedulerID = schedulerID(env)
 	if b.Rank >= 0 {
 		b.RankSource = "env"
 	} else if rawCmd, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
@@ -347,6 +402,65 @@ func envInt(env map[string]string, key string) int {
 		return -1
 	}
 	return n
+}
+
+// schedulerVars is the lookup order for the scheduler job id, narrowest first.
+//
+// A Ray cluster is often started inside a Slurm allocation, so one process can
+// carry both RAY_JOB_ID and SLURM_JOB_ID. The Ray job is the one that names
+// this process's work; the allocation is its parent. The other schedulers do
+// not nest in practice, so their order only decides a malformed environment.
+var schedulerVars = [...]struct {
+	kind string
+	key  string
+}{
+	{SchedulerRay, "RAY_JOB_ID"},
+	{SchedulerSlurm, "SLURM_JOB_ID"},
+	{SchedulerPBS, "PBS_JOBID"},
+	{SchedulerLSF, "LSB_JOBID"},
+}
+
+// schedulerID finds the scheduler job id in a process environment, or reports
+// that there is none.
+//
+// A value that is present but unusable is treated as absent and the next
+// scheduler is consulted: a malformed RAY_JOB_ID must not hide a valid
+// SLURM_JOB_ID. Nothing is guessed or normalized; an id that fails validation
+// is dropped rather than repaired, because a repaired id could name a
+// different job.
+func schedulerID(env map[string]string) (kind, id string) {
+	for _, v := range schedulerVars {
+		if raw, ok := env[v.key]; ok && validSchedulerID(raw) {
+			return v.kind, raw
+		}
+	}
+	return "", ""
+}
+
+// validSchedulerID reports whether raw can be published as a job id.
+//
+// The character set is the intersection of what the four schedulers actually
+// emit and what is unambiguous in a colon-separated entity: Slurm job ids
+// ("12345", "12345_7"), Ray's hex ids ("02000000") and host-qualified PBS ids
+// ("12345.pbs01") all fit. PBS's array/bundle decorations ("123[]",
+// "123@bundle") do not, and are treated as absent: dropping the id is safer
+// than publishing "pbs:123[]" as though the queue position were part of the
+// job's name. Whitespace is rejected rather than trimmed for the same reason
+// the kernel reports it: " 123" is not the job id 123.
+func validSchedulerID(raw string) bool {
+	if raw == "" || len(raw) > MaxSchedulerIDLen {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '_', c == '.', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // parseCUDAVisibleDevices parses the two spellings CUDA accepts: a comma

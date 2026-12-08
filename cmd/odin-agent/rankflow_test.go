@@ -425,9 +425,11 @@ func TestFactSource_HostJobWithoutRankEmitsNothing(t *testing.T) {
 	}
 }
 
-// A Ray worker has RANK in its environment but its argv was overwritten with
-// "ray::WorkerDict", so no path exists to identify it by. It must be counted as
-// unidentified, not silently promoted to a rank fact under a useless entity.
+// A Ray worker with no scheduler job id has RANK in its environment but its
+// argv was overwritten with "ray::WorkerDict", so no path exists to identify it
+// by. It must be counted as unidentified, not silently promoted to a rank fact
+// under a useless entity. (A worker that does carry RAY_JOB_ID is identified by
+// it; see TestFactSource_RayWorkersShareSchedulerEntity.)
 func TestFactSource_RayWorkerIsUnidentified(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
@@ -726,4 +728,172 @@ func keysOf[V any](m map[string]V) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// A Ray worker's argv is rewritten before it starts, so the scheduler job id
+// is the only name its job still has. Every worker of that job -- whatever
+// container uid it runs under -- must land on one entity.
+func TestFactSource_RayWorkersShareSchedulerEntity(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, p := range []struct {
+		pid  uint32
+		uid  int
+		rank int
+	}{
+		{600, 10010, 0},
+		{601, 10062, 3},
+	} {
+		addHostProc(t, proc, p.pid, p.uid, envBlock(
+			"RAY_JOB_ID=02000000",
+			"RANK="+strconv.Itoa(p.rank),
+			"LOCAL_RANK="+strconv.Itoa(p.rank),
+			"WORLD_SIZE=4",
+		), hostCgroup(p.uid), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
+	}
+
+	events, stats := newFactSource("node-a", root).collect(1)
+
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 2 {
+		t.Fatalf("rank events = %d, want 2: %v", len(ranks), ranks)
+	}
+	byPID := make(map[uint32]*event.Event, len(ranks))
+	for _, e := range ranks {
+		byPID[e.PID] = e
+		if e.EntityID != "ray:02000000" {
+			t.Errorf("pid %d entity = %q, want ray:02000000", e.PID, e.EntityID)
+		}
+		if e.PodUID != "" {
+			t.Errorf("pid %d is not in a pod but carries PodUID %q", e.PID, e.PodUID)
+		}
+	}
+	if byPID[600] == nil || byPID[600].Value.Numeric != 0 {
+		t.Errorf("rank 0 fact = %+v", byPID[600])
+	}
+	if byPID[601] == nil || byPID[601].Value.Numeric != 3 {
+		t.Errorf("rank 3 fact = %+v", byPID[601])
+	}
+
+	// The workers are identified as one job, not left in the unidentified
+	// bucket the way an argv-only identity would leave them.
+	if stats.HostIdentified != 2 || stats.HostUnidentified != 0 {
+		t.Errorf("host counters = %d/%d, want 2/0",
+			stats.HostIdentified, stats.HostUnidentified)
+	}
+	if stats.RankEvents != 2 || stats.RankDeduped != 0 || stats.RankNoJob != 0 {
+		t.Errorf("stats = %s", stats)
+	}
+}
+
+// The measured duplicate: "timeout --kill-after=10s 4500s python ... --rank 16"
+// and the python process it launched both name the same entity and the same
+// rank. One job has one rank fact, and it points at the process that does the
+// work -- the child, which is spawned after the wrapper and holds the sockets.
+func TestFactSource_WrapperAndChildYieldOneRank(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	addHostProc(t, proc, 800, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "timeout\n", testHostCwd,
+		"/usr/bin/timeout", "--kill-after=10s", "4500s",
+		"python", "code/train.py",
+		"--runtime", testHostRuntime,
+		"--rank", "16")
+	child := addHostProc(t, proc, 801, 10010, envBlock("PATH=/usr/bin"),
+		hostCgroup(10010), "python\n", testHostCwd,
+		"python", "code/train.py",
+		"--runtime", testHostRuntime,
+		"--rank", "16")
+	addSocket(t, child, 3, 8001)
+	writeTCPTable(t, proc,
+		tcpRow("0100000A", "C350", "0200000A", "1F90", 8001), // -> 10.0.0.2:8080
+	)
+
+	events, stats := newFactSource("node-a", root).collect(1)
+
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 1 {
+		t.Fatalf("rank events = %d, want 1: %v", len(ranks), ranks)
+	}
+	rank := ranks[0]
+	if rank.EntityID != "host:10010:"+testHostRuntime || rank.Value.Numeric != 16 {
+		t.Errorf("rank fact = entity %q value %+v", rank.EntityID, rank.Value)
+	}
+	if rank.PID != 801 {
+		t.Errorf("rank fact pid = %d, want the child 801", rank.PID)
+	}
+	if stats.RankEvents != 1 || stats.RankDeduped != 1 {
+		t.Errorf("stats = %s, want rank_events=1 rank_deduped=1", stats)
+	}
+
+	// The peer read follows the same process, so the fact pair stays attached
+	// to one pid and the wrapper does not shadow the worker's peers.
+	peers := eventsWithKind(events, event.KindTransportBW)
+	if len(peers) != 1 || peers[0].PID != 801 {
+		t.Errorf("peer events = %+v, want one from pid 801", peers)
+	}
+	if stats.PeerReads != 1 || stats.PeerEvents != 1 {
+		t.Errorf("peer stats = %s", stats)
+	}
+}
+
+// Dedup is per (entity, rank), not per rank: two different jobs on one node may
+// both be rank 0 and both must be published.
+func TestFactSource_DedupIsScopedToEntity(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, p := range []struct {
+		pid uint32
+		job string
+	}{
+		{850, "02000000"},
+		{851, "03000000"},
+	} {
+		addHostProc(t, proc, p.pid, 10010, envBlock(
+			"RAY_JOB_ID="+p.job, "RANK=0", "WORLD_SIZE=1",
+		), hostCgroup(10010), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
+	}
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 2 {
+		t.Fatalf("rank events = %d, want 2 (one per job)", len(ranks))
+	}
+	entities := make(map[string]bool, len(ranks))
+	for _, e := range ranks {
+		entities[e.EntityID] = true
+	}
+	if !entities["ray:02000000"] || !entities["ray:03000000"] {
+		t.Errorf("entities = %v", keysOf(entities))
+	}
+	if stats.RankDeduped != 0 {
+		t.Errorf("stats = %s, want no dedup across entities", stats)
+	}
+}
+
+// Ray's idle pool is not a job: RAY_JOB_ID is the all-ones placeholder and the
+// workers inherit RANK=0/WORLD_SIZE=1 from the Ray head. They keep their
+// identity -- they are Ray workers and the counter says so -- but they publish
+// no rank fact, because a rank 0 there would be a phantom single-card job.
+func TestFactSource_RayIdlePoolPublishesNoRank(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	for _, pid := range []uint32{900, 901} {
+		addHostProc(t, proc, pid, 10010, envBlock(
+			"RAY_JOB_ID=ffffffff",
+			"RANK=0", "LOCAL_RANK=0", "WORLD_SIZE=1",
+		), hostCgroup(10010), "ray::IDLE\n", testHostCwd, "ray::IDLE")
+	}
+
+	events, stats := newFactSource("node-a", root).collect(1)
+	if len(events) != 0 {
+		t.Fatalf("emitted %d facts for an idle pool: %v", len(events), events)
+	}
+	if stats.HostIdentified != 2 || stats.HostUnidentified != 0 {
+		t.Errorf("host counters = %d/%d, want 2/0",
+			stats.HostIdentified, stats.HostUnidentified)
+	}
+	if stats.RankNoJob != 2 || stats.RankEvents != 0 || stats.NoRank != 0 {
+		t.Errorf("stats = %s, want rank_nojob=2 rank_events=0", stats)
+	}
 }

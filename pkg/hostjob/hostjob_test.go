@@ -262,3 +262,118 @@ func TestIdentifyRejectsRootRuntime(t *testing.T) {
 		t.Errorf("Identify = %+v, true; want the filesystem root rejected", id)
 	}
 }
+
+// A scheduler job id outranks every path rule. This is the Ray worker shape:
+// argv is "ray::WorkerDict" and cwd is the Ray session directory, but the job
+// id is still in the environment.
+func TestIdentifySchedulerWinsOverPaths(t *testing.T) {
+	cmdline := []string{
+		"/bin/bash", "entry.sh",
+		"--runtime", "/run/root",
+		"python", "code/train.py",
+	}
+	for _, kind := range []string{"ray", "slurm", "pbs", "lsf"} {
+		id, ok := IdentifyScheduled(10010, cmdline, "/work",
+			Scheduler{Kind: kind, ID: "job-abc123"})
+		if !ok {
+			t.Fatalf("%s: no identity", kind)
+		}
+		if id.Kind != KindScheduler || id.SchedulerKind != kind ||
+			id.SchedulerID != "job-abc123" {
+			t.Errorf("%s: identity = %+v", kind, id)
+		}
+		if id.Entry != "" || id.RunRoot != "" {
+			t.Errorf("%s: scheduler identity carries a path: %+v", kind, id)
+		}
+		want := kind + ":job-abc123"
+		if got := id.Entity(); got != want {
+			t.Errorf("Entity = %q, want %q", got, want)
+		}
+	}
+}
+
+// The job id is the whole identity: no uid, no path. Two workers of one job
+// run in different containers under different uids and are still one job.
+func TestIdentifySchedulerEntityIsSharedAcrossUIDs(t *testing.T) {
+	sched := Scheduler{Kind: "ray", ID: "02000000"}
+	a, ok := IdentifyScheduled(10010, []string{"ray::WorkerDict"}, "/ray/session",
+		sched)
+	if !ok {
+		t.Fatal("uid 10010: no identity")
+	}
+	b, ok := IdentifyScheduled(10062, []string{"ray::WorkerDict"}, "/ray/session",
+		sched)
+	if !ok {
+		t.Fatal("uid 10062: no identity")
+	}
+	if a.Entity() != b.Entity() {
+		t.Errorf("one job, two entities: %q vs %q", a.Entity(), b.Entity())
+	}
+	if got, want := a.Entity(), "ray:02000000"; got != want {
+		t.Errorf("Entity = %q, want %q", got, want)
+	}
+	for _, s := range []string{":10010", ":10062", "/ray/session"} {
+		if strings.Contains(a.Entity(), s) {
+			t.Errorf("entity %q carries %q", a.Entity(), s)
+		}
+	}
+}
+
+// An unusable scheduler id is treated as absent, not as a reason to lose the
+// path identity: a malformed RAY_JOB_ID must not blind the agent to a job whose
+// command line it can read.
+func TestIdentifySchedulerInvalidFallsBackToPaths(t *testing.T) {
+	bad := []Scheduler{
+		{Kind: "ray", ID: ""},
+		{Kind: "", ID: "02000000"},
+		{Kind: "k8s", ID: "02000000"},
+		{Kind: "RAY", ID: "02000000"},
+		{Kind: "ray", ID: "job id"},
+		{Kind: "ray", ID: "job/1"},
+		{Kind: "ray", ID: "job\n1"},
+		{Kind: "ray", ID: "job\x001"},
+		{Kind: "ray", ID: "作业"},
+		{Kind: "ray", ID: strings.Repeat("a", maxSchedulerIDLen+1)},
+	}
+	for _, s := range bad {
+		id, ok := IdentifyScheduled(5, []string{"python", "train.py"}, "/work", s)
+		if !ok {
+			t.Errorf("scheduler %+v: fell through to no identity", s)
+			continue
+		}
+		if id.Kind != KindScript || id.Entity() != "host:5:/work/train.py" {
+			t.Errorf("scheduler %+v: identity = %+v, want the path rule", s, id)
+		}
+	}
+
+	// The same bad values with nothing else to name the job keep it absent
+	// rather than inventing one.
+	for _, s := range bad {
+		if id, ok := IdentifyScheduled(5, []string{"ray::IDLE"}, "", s); ok {
+			t.Errorf("scheduler %+v: identity = %+v, want none", s, id)
+		}
+	}
+}
+
+// A scheduler id is only usable with a known uid; an identity is never
+// published with -1 in it.
+func TestIdentifySchedulerRejectsUnknownUID(t *testing.T) {
+	if id, ok := IdentifyScheduled(-1, []string{"ray::WorkerDict"}, "",
+		Scheduler{Kind: "ray", ID: "02000000"}); ok {
+		t.Errorf("identity = %+v, want none for uid -1", id)
+	}
+}
+
+// The longest accepted job id is the documented cap, and one byte past it is
+// not published.
+func TestIdentifySchedulerIDLength(t *testing.T) {
+	id, ok := IdentifyScheduled(5, nil, "",
+		Scheduler{Kind: "slurm", ID: strings.Repeat("1", maxSchedulerIDLen)})
+	if !ok || id.SchedulerID != strings.Repeat("1", maxSchedulerIDLen) {
+		t.Errorf("identity = %+v, %v; want the id at the cap", id, ok)
+	}
+	if _, ok := IdentifyScheduled(5, nil, "",
+		Scheduler{Kind: "slurm", ID: strings.Repeat("1", maxSchedulerIDLen+1)}); ok {
+		t.Error("accepted a job id past the cap")
+	}
+}

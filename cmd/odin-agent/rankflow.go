@@ -126,6 +126,10 @@ type factStats struct {
 	// different operational states. The old single not_in_pod counter
 	// conflated them, and on a node where 1403 of 3793 processes are host
 	// processes it read as a failure even after host jobs were covered.
+	//
+	// A process named by a scheduler job id counts as identified even when its
+	// command line names nothing: that is the Ray worker case, and the job id
+	// is the stronger identity.
 	HostIdentified   int `json:"host_identified"`
 	HostUnidentified int `json:"host_unidentified"`
 
@@ -139,6 +143,17 @@ type factStats struct {
 
 	// RankEvents is the rank bindings published.
 	RankEvents int `json:"rank_events"`
+
+	// RankDeduped is processes skipped because another process in the same
+	// round already claimed their rank under the same entity: the wrapper and
+	// the child it launched both carry RANK, and one job has one rank fact.
+	//
+	// RankNoJob is processes skipped because their scheduler id is a
+	// placeholder rather than a job -- Ray's idle worker pool, which inherits
+	// RANK=0 and WORLD_SIZE=1 from the Ray head and would otherwise publish a
+	// phantom rank 0. See joblessScheduler.
+	RankDeduped int `json:"rank_deduped"`
+	RankNoJob   int `json:"rank_nojob"`
 
 	// PeerReads counts processes whose sockets were read successfully; having
 	// no peer is an answer and counts here. PeerGone and PeerFailed are the
@@ -168,10 +183,12 @@ type factStats struct {
 func (s factStats) String() string {
 	line := fmt.Sprintf("pids=%d unreadable=%d truncated=%d host_identified=%d "+
 		"host_unidentified=%d no_rank=%d "+
-		"over_cap=%d rank_events=%d peer_reads=%d peer_procs_gone=%d "+
+		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
+		"peer_reads=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
 		s.PIDs, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
-		s.NoRank, s.OverCap, s.RankEvents, s.PeerReads, s.PeerGone, s.PeerFailed,
+		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
+		s.PeerReads, s.PeerGone, s.PeerFailed,
 		s.PeerEvents, s.PeerDropped)
 	if s.ScanError != "" {
 		// The proc table itself was unreadable. Say why here rather than
@@ -186,12 +203,11 @@ func (s factStats) String() string {
 
 // collect runs one round.
 //
-// It publishes a rank binding for every training process inside a pod and for
-// every host process hostjob can name, and one peer fact per remote address
-// that process holds a TCP connection to. Every per-process failure is a skip
-// with a counter and never an error: a rank that exits between the scan and the
-// read, or one the agent cannot open, must not void the round for the other
-// ranks on the node.
+// It publishes one rank binding per (entity, rank) and one peer fact per remote
+// address that process holds a TCP connection to. Every per-process failure is
+// a skip with a counter and never an error: a rank that exits between the scan
+// and the read, or one the agent cannot open, must not void the round for the
+// other ranks on the node.
 func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	var stats factStats
 
@@ -208,7 +224,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	stats.Truncated = scan.Truncated
 
 	var out []*event.Event
-	seen := 0
+
+	// First pass: name every process, and give every process that reports a
+	// rank a candidate claim. Nothing is emitted yet because one (entity, rank)
+	// pair is one fact, and which process represents the pair is only known
+	// after the whole table has been read.
+	candidates := make([]rankCandidate, 0, len(bindings))
 	for _, b := range bindings {
 		// entity is the identity the facts will carry. A pod process keeps
 		// the old pod-name-or-pid entity; a host process gets the stable
@@ -217,9 +238,9 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		if b.PodUID == "" {
 			id, ok := f.hostIdentity(b)
 			if !ok {
-				// Not a host job Odin can name: a Ray worker whose argv was
-				// overwritten, a daemon, a kernel thread. Its own counter
-				// keeps a node full of real host jobs from looking broken.
+				// Not a host job Odin can name: a daemon or kernel thread with
+				// no path and no scheduler id. Its own counter keeps a node
+				// full of real host jobs from looking broken.
 				stats.HostUnidentified++
 				continue
 			}
@@ -239,17 +260,44 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			continue
 		}
 
+		candidates = append(candidates, rankCandidate{binding: b, entity: entity})
+	}
+
+	// One fact per (entity, rank). bindings are in ascending pid order, so the
+	// last process holding a pair is the one spawned after the wrapper: with
+	// "timeout --kill-after=10s 4500s python ... --rank 16" the wrapper has the
+	// lower pid and the training process the higher one. The rank is identical
+	// either way; the later process is the one that owns the sockets the peer
+	// read wants, and pointing one fact at it is what keeps the detector from
+	// reading the pair as two processes fighting over one rank.
+	last := make(map[entityRank]int, len(candidates))
+	for i, c := range candidates {
+		last[entityRank{entity: c.entity, rank: c.binding.Rank}] = i
+	}
+
+	seen := 0
+	for i, c := range candidates {
+		if joblessScheduler(c.binding) {
+			stats.RankNoJob++
+			continue
+		}
+		if last[entityRank{entity: c.entity, rank: c.binding.Rank}] != i {
+			stats.RankDeduped++
+			continue
+		}
 		seen++
 		if seen > f.maxProcs {
 			// The cap applies before any per-process read, so a node with
-			// thousands of ranks costs the same as one with maxProcs.
+			// thousands of ranks costs the same as one with maxProcs. It
+			// counts facts, not processes: a wrapper and its child were one
+			// fact above and must not consume two slots.
 			stats.OverCap++
 			continue
 		}
 
-		out = append(out, f.rankEvent(ts, b, entity))
+		out = append(out, f.rankEvent(ts, c.binding, c.entity))
 		stats.RankEvents++
-		out = append(out, f.peerEvents(ts, b, entity, &stats)...)
+		out = append(out, f.peerEvents(ts, c.binding, c.entity, &stats)...)
 	}
 
 	// The same bindings are the config read's input: the walk has already said
@@ -263,19 +311,70 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	return out, stats
 }
 
+// rankCandidate is one process that reported a rank, with the entity it was
+// named by. It is a candidate because a later process may hold the same
+// (entity, rank) pair and replace it.
+type rankCandidate struct {
+	binding rankinfo.Binding
+	entity  string
+}
+
+// entityRank is the key one rank fact is published under: a rank inside one
+// job. Two processes with this key are a wrapper and the child it launched,
+// not two ranks.
+type entityRank struct {
+	entity string
+	rank   int
+}
+
+// joblessScheduler reports whether b's scheduler id is a placeholder rather
+// than a job.
+//
+// Ray writes RAY_JOB_ID=ffffffff to workers that are not running a submitted
+// job: the prestarted idle pool. Those workers inherit RANK=0 and WORLD_SIZE=1
+// from the Ray head's environment, so without this they publish a rank 0 fact
+// and look exactly like a single-card training job.
+//
+// The two obvious alternatives were rejected:
+//
+//   - A name whitelist ("dashboard", "autoscaler", "IDLE") is brittle because
+//     Ray rewrites argv, and it would skip a real job whose command line
+//     happens to contain one of those names.
+//   - "A scheduler entity with one process and WORLD_SIZE<=1 is
+//     infrastructure" would silently drop every genuine single-card job, the
+//     one false negative this must not produce. On the measured node the shape
+//     does not even match: the idle pool is 306 processes under one entity with
+//     128 rank claims, not one process.
+//
+// The all-ones id is the one thing that provably cannot name a job: Ray
+// allocates job ids from a counter that starts at one, and this value is
+// 2^32-1. Two independent Ray clusters on the measured node both used it for
+// their idle workers, which a real job id cannot do. So the process keeps its
+// identity -- it is a Ray worker, and host_identified counts it -- but
+// publishes no rank fact, and rank_nojob says how many were dropped.
+func joblessScheduler(b rankinfo.Binding) bool {
+	return b.SchedulerKind == rankinfo.SchedulerRay && b.SchedulerID == rankinfo.RayNoJobID
+}
+
 // hostIdentity names one process that runs outside a pod.
 //
-// It reads the two files rankinfo does not already carry: the command line,
-// because hostjob derives the job from it, and the cwd, because a relative
-// script argument is only meaningful against it. Both are read here rather than
-// in rankinfo because only host processes need them; a pod process's identity
-// is its cgroup, and reading two more files for every process on the node would
-// buy nothing.
+// A scheduler job id is used first and needs no file read at all: it is the
+// only name a Ray worker's rewritten argv still has. Without one, it reads the
+// two files rankinfo does not already carry: the command line, because hostjob
+// derives the job from it, and the cwd, because a relative script argument is
+// only meaningful against it. Both are read here rather than in rankinfo
+// because only host processes need them; a pod process's identity is its
+// cgroup, and reading two more files for every process on the node would buy
+// nothing.
 //
 // A missing cwd is not fatal by itself: hostjob still identifies a job whose
-// script or --runtime path is absolute. A missing cmdline is fatal, because
-// there is nothing left to identify from.
+// script or --runtime path is absolute. A missing cmdline is fatal when there
+// is no scheduler id, because there is nothing left to identify from.
 func (f *factSource) hostIdentity(b rankinfo.Binding) (hostjob.Identity, bool) {
+	sched := hostjob.Scheduler{Kind: b.SchedulerKind, ID: b.SchedulerID}
+	if id, ok := hostjob.IdentifyScheduled(b.UID, nil, "", sched); ok {
+		return id, true
+	}
 	dir := filepath.Join(f.procRoot, strconv.FormatUint(uint64(b.PID), 10))
 	raw, err := os.ReadFile(filepath.Join(dir, "cmdline"))
 	if err != nil {
@@ -284,7 +383,7 @@ func (f *factSource) hostIdentity(b rankinfo.Binding) (hostjob.Identity, bool) {
 	// Best effort: an unreadable or deleted cwd leaves this empty, and
 	// hostjob decides whether the paths in the command line still suffice.
 	cwd, _ := os.Readlink(filepath.Join(dir, "cwd"))
-	return hostjob.Identify(b.UID, splitCmdline(raw), cwd)
+	return hostjob.IdentifyScheduled(b.UID, splitCmdline(raw), cwd, sched)
 }
 
 // splitCmdline splits a /proc/<pid>/cmdline block into arguments. Arguments are
