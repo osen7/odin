@@ -78,6 +78,11 @@ spec:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
           privileged: false
+          # containerd 的默认 CRI profile(cri-containerd.apparmor.d)会拒绝对
+          # 容器外进程 /proc/<pid>/environ 的读取。裸机跑没有 AppArmor,所以这个
+          # 问题只在真正部署到集群后出现。
+          appArmorProfile:
+            type: Unconfined
           capabilities:
             drop: ["ALL"]
             add:
@@ -87,6 +92,11 @@ spec:
               # 读其它 uid 的 /proc/<pid>/environ(受 ptrace 访问检查管辖)。
               # 不是为了调用 ptrace——代码里没有 ptrace。
               - SYS_PTRACE
+              # 只加 SYS_PTRACE 是不够的,这一条是实测补上的:/proc/<pid>/environ
+              # 是 -r-------- <目标uid>,属主不是 root 时在 VFS 那一层就被拒,
+              # 根本走不到 ptrace 检查。现场 3442 个进程里有 865 个因此 EACCES。
+              # DAC_READ_SEARCH 正好只授"读/查找",不含写。
+              - DAC_READ_SEARCH
         env:
         # 节点身份用 downward API,而不是 hostname:集群其余部分用
         # Node 对象的名字称呼这台机器,hostname 不一定与之一致,而
