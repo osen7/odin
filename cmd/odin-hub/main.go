@@ -125,24 +125,16 @@ func run(ctx context.Context) error {
 		log.Println("WARNING: cAdvisor disabled (set -cadvisor-via-proxy or -cadvisor-kubelet-url)")
 	}
 
-	// Register detectors
-	detectors := []detector.Detector{
-		&detector.HWFaultDetector{},
-		&detector.ECCBurstDetector{},
-		// The first consumer of the numeric sources. The two above read faults
-		// the hardware reports about itself; this one reads the cases where
-		// nothing is reported and a node is simply off its peers.
-		&detector.PeerDeviationDetector{},
-		// Real-time throughput monitoring inspired by BCCL: while BCCL instruments
-		// NCCL for per-communicator bandwidth, we observe port-level throughput from
-		// sysfs. A port at 25% of peer median is the early warning that training
-		// will degrade before it crashes.
-		&detector.ThroughputMonitor{},
-		// Training progress monitoring: parse training logs for step numbers,
-		// detect hung/slow ranks without NCCL instrumentation (Megatrace-inspired,
-		// but non-invasive: read logs from /var/log/containers, no patching).
-		&detector.LogPatternDetector{},
+	// Training logs from Elasticsearch. Optional, and off unless -es-url names
+	// a cluster: a missing URL is a disabled source, not a startup failure.
+	// The scraper joins the same table as DCGM and the agent, so its events
+	// reach the detectors through allEvents like every other source's.
+	if lp := newTrainingLogPipeline(k8s, trainingLogConfigFromFlags()); lp != nil {
+		scrapers = append(scrapers, scraper{"training-log", lp.scrape})
 	}
+
+	// Register detectors
+	detectors := newDetectors()
 
 	// The state across ticks, seeded from what a previous process already
 	// published. Without the seeding a restart re-opens every live condition
@@ -190,6 +182,43 @@ func run(ctx context.Context) error {
 				log.Printf("detection failed: %v", err)
 			}
 		}
+	}
+}
+
+// newDetectors returns the detectors the hub runs on every cycle.
+//
+// A function rather than an inline literal so the set can be asserted in a
+// test. Writing a detector is not the same as running one: the log-pipeline
+// consumers below were all present in the tree while no binary called them,
+// and the only way that is visible is by looking at the list.
+func newDetectors() []detector.Detector {
+	return []detector.Detector{
+		&detector.HWFaultDetector{},
+		&detector.ECCBurstDetector{},
+		// The first consumer of the numeric sources. The two above read faults
+		// the hardware reports about itself; this one reads the cases where
+		// nothing is reported and a node is simply off its peers.
+		&detector.PeerDeviationDetector{},
+		// Real-time throughput monitoring inspired by BCCL: while BCCL instruments
+		// NCCL for per-communicator bandwidth, we observe port-level throughput from
+		// sysfs. A port at 25% of peer median is the early warning that training
+		// will degrade before it crashes.
+		&detector.ThroughputMonitor{},
+		// Training progress monitoring: parse training logs for step numbers,
+		// detect hung/slow ranks without NCCL instrumentation (Megatrace-inspired,
+		// but non-invasive: read logs from /var/log/containers, no patching).
+		&detector.LogPatternDetector{},
+		// Consumers of the Elasticsearch training-log path. StepTimeDetector
+		// reads the step_duration_ms series logpipe derives from consecutive
+		// step timestamps; the four RL detectors read the rl./perf./pipe./seq.*
+		// metrics parsed from the same lines. With no -es-url they see no
+		// events, which costs nothing and keeps the list independent of how
+		// the hub was configured.
+		&detector.StepTimeDetector{},
+		&detector.RLDivergenceDetector{},
+		&detector.RLRewardSaturationDetector{},
+		&detector.RLPhaseImbalanceDetector{},
+		&detector.RLSeqImbalanceDetector{},
 	}
 }
 
