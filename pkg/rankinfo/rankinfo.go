@@ -148,6 +148,25 @@ type Binding struct {
 	// workers anything.
 	Comm string
 
+	// Accelerator reports whether the process environment names accelerator
+	// devices at all, and AcceleratorKind which stack it is: "cuda" for
+	// CUDA_VISIBLE_DEVICES or NVIDIA_VISIBLE_DEVICES, "rocm" for
+	// ROCR_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES, "ascend" for
+	// ASCEND_RT_VISIBLE_DEVICES or ASCEND_VISIBLE_DEVICES.
+	//
+	// This is a cheap gate, not a measurement: it says the process was started
+	// in an accelerator context, not that it currently holds a device open. The
+	// agent uses it to skip the other few thousand processes on a node -- pytest
+	// runs, shells, daemons -- which are not training jobs and should not
+	// consume the per-round budget.
+	//
+	// A process that opens /dev/nvidia* without any of those variables is
+	// missed. That is rare on this platform (every launcher sets at least one)
+	// and the alternative is an fd scan of every process on the node, which
+	// costs more than the whole rest of the round.
+	Accelerator     bool
+	AcceleratorKind string
+
 	// RankSource says where Rank came from: "env" when RANK was in the
 	// environment, "cmdline" when it was read from an argument, empty when
 	// neither had it.
@@ -264,6 +283,7 @@ func Read(procRoot string, pid uint32) (Binding, error) {
 		}
 	}
 	b.GPUs, b.GPUStrings = parseCUDAVisibleDevices(env["CUDA_VISIBLE_DEVICES"])
+	b.Accelerator, b.AcceleratorKind = acceleratorFromEnv(env)
 
 	cg := parseCgroup(string(rawCgroup))
 	b.PodUID, b.PodName = cg.PodUID, cg.PodName
@@ -930,4 +950,26 @@ func isKernelThread(dir string) bool {
 		return false
 	}
 	return flags&0x00200000 != 0
+}
+
+// acceleratorFromEnv reports whether any accelerator visibility variable is
+// present. Presence is enough: an empty CUDA_VISIBLE_DEVICES means "no devices
+// visible", which is still an accelerator context and still worth reporting.
+func acceleratorFromEnv(env map[string]string) (bool, string) {
+	for _, k := range []string{"CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"} {
+		if _, ok := env[k]; ok {
+			return true, "cuda"
+		}
+	}
+	for _, k := range []string{"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"} {
+		if _, ok := env[k]; ok {
+			return true, "rocm"
+		}
+	}
+	for _, k := range []string{"ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"} {
+		if _, ok := env[k]; ok {
+			return true, "ascend"
+		}
+	}
+	return false, ""
 }

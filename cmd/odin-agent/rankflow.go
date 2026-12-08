@@ -113,6 +113,12 @@ type factStats struct {
 	// environ, cgroup or comm could not be read, and processes not attempted
 	// because of the package's own PID ceiling.
 	PIDs int `json:"pids"`
+	// GPUProcs is how many processes were started in an accelerator context;
+	// NonGPU is how many were skipped for not being one. The second number is
+	// expected to be large and is the reason the per-round budget is no longer
+	// consumed by processes that are not training jobs.
+	GPUProcs int `json:"gpu_procs"`
+	NonGPU   int `json:"non_gpu"`
 	// Unreadable counts processes whose files could not be read for a reason
 	// other than exit -- permission, usually. Gone counts processes that
 	// exited during the walk, which on a busy node is most of them (2290 of
@@ -198,12 +204,12 @@ type factStats struct {
 // were skipped and why, and what came out. The body of /healthz is a human's
 // view; the same numbers go to the Hub in the /events payload.
 func (s factStats) String() string {
-	line := fmt.Sprintf("pids=%d gone=%d kthread=%d unreadable=%d truncated=%d host_identified=%d "+
+	line := fmt.Sprintf("pids=%d gpu=%d nongpu=%d gone=%d kthread=%d unreadable=%d truncated=%d host_identified=%d "+
 		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
 		"peer_reads=%d peer_ranked=%d peer_only=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
-		s.PIDs, s.Gone, s.KThreads, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
+		s.PIDs, s.GPUProcs, s.NonGPU, s.Gone, s.KThreads, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
 		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
 		s.PeerReads, s.PeerRanked, s.PeerOnly, s.PeerGone, s.PeerFailed,
 		s.PeerEvents, s.PeerDropped)
@@ -251,6 +257,15 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	unranked := make([]rankCandidate, 0, len(bindings))
 	cfgTargets := make([]jobconfig.Target, 0, len(bindings))
 	for _, b := range bindings {
+		// Only processes started in an accelerator context are training jobs.
+		// A node carries a few thousand other processes -- pytest runs, shells,
+		// build daemons -- and giving them a share of the per-round budget is
+		// what made a node with 819 accelerator processes drop 594 of them.
+		if !b.Accelerator {
+			stats.NonGPU++
+			continue
+		}
+		stats.GPUProcs++
 		// entity is the identity the facts will carry. A pod process keeps
 		// the old pod-name-or-pid entity; a host process gets the stable
 		// hostjob entity, and is skipped when no rule can name it.

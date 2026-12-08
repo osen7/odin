@@ -48,6 +48,14 @@ func namedPodCgroup(uid, name string) string {
 // envBlock builds a kernel environment block: NUL-separated entries with a
 // trailing NUL, which is what /proc/<pid>/environ returns.
 func envBlock(entries ...string) string {
+	return envBlockRaw(append([]string{"CUDA_VISIBLE_DEVICES=0"}, entries...)...)
+}
+
+// envBlockRaw builds an environment block verbatim. envBlock adds an
+// accelerator variable because a fixture standing in for a training process
+// needs one: the fact source only looks at processes started in an accelerator
+// context. Tests that need a non-accelerator process use this directly.
+func envBlockRaw(entries ...string) string {
 	return strings.Join(entries, "\x00") + "\x00"
 }
 
@@ -147,17 +155,18 @@ func fakeRanksNode(t *testing.T) string {
 		"RANK=0",
 		"LOCAL_RANK=0",
 		"WORLD_SIZE=8",
+		"CUDA_VISIBLE_DEVICES=1",
 	), podCgroup(testPodUIDSystemd), "pt_main_thread\n")
 	addSocket(t, rank0, 2, 2001)
 
 	// pid 300: in a pod, but nothing states a rank. It gets no event and no
 	// peer read, and the stats count it.
-	addProc(t, proc, 300, envBlock("PATH=/usr/bin"), podCgroup(testPodUIDSystemd), "python3\n")
+	addProc(t, proc, 300, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=2"), podCgroup(testPodUIDSystemd), "python3\n")
 
 	// pid 400: a host process carrying RANK but with no cmdline or cwd, so no
 	// hostjob rule can name it. It is skipped and counted as unidentified, not
 	// as a generic "not in pod".
-	addProc(t, proc, 400, envBlock("RANK=1"), "0::/system.slice/ssh.service\n", "sshd\n")
+	addProc(t, proc, 400, envBlock("RANK=1", "CUDA_VISIBLE_DEVICES=3"), "0::/system.slice/ssh.service\n", "sshd\n")
 
 	writeTCPTable(t, proc,
 		tcpRow("0100000A", "C350", "0200000A", "1F90", 1001), // 10.0.0.1:50000 -> 10.0.0.2:8080
@@ -298,6 +307,7 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 
 	wantStats := factStats{
 		PIDs:             4,
+		GPUProcs:         4,
 		HostUnidentified: 1,
 		NoRank:           1,
 		RankEvents:       2,
@@ -322,7 +332,7 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 func TestFactSource_PodNameIsTheEntity(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	addProc(t, proc, 700, envBlock("RANK=5"),
+	addProc(t, proc, 700, envBlock("RANK=5", "CUDA_VISIBLE_DEVICES=0"),
 		namedPodCgroup(testPodUIDSystemd, "train-0"), "python3\n")
 
 	events, stats := newFactSource("node-a", root).collect(1)
@@ -359,7 +369,7 @@ func hostCgroup(uid int) string {
 func TestFactSource_HostJobFacts(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin"),
+	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
 		"/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
 		"code/train_self_distill.py",
@@ -417,7 +427,7 @@ func TestFactSource_HostJobFacts(t *testing.T) {
 func TestFactSource_UnrankedHostJobStillReadsPeers(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	dir := addHostProc(t, proc, 501, 10010, envBlock("PATH=/usr/bin"),
+	dir := addHostProc(t, proc, 501, 10010, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
 		"python", "code/train.py")
 	addSocket(t, dir, 3, 5001)
@@ -728,6 +738,7 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 	}
 	want := factStats{
 		PIDs:       3,
+		GPUProcs:   2,
 		Unreadable: 1,
 		RankEvents: 2,
 		PeerFailed: 1,
@@ -994,5 +1005,34 @@ func TestFactSource_RayIdlePoolPublishesNoRank(t *testing.T) {
 	}
 	if stats.RankNoJob != 2 || stats.RankEvents != 0 || stats.NoRank != 0 {
 		t.Errorf("stats = %s, want rank_nojob=2 rank_events=0", stats)
+	}
+}
+
+func TestFactSource_SkipsProcessesWithoutAccelerators(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	// A shell-like process: a rank is not enough, it is not a training job.
+	addProc(t, proc, 100, envBlockRaw("PATH=/usr/bin", "RANK=7"),
+		podCgroup(testPodUIDSystemd), "bash\n")
+	// A training process in an accelerator context.
+	addProc(t, proc, 200, envBlock("RANK=1", "CUDA_VISIBLE_DEVICES=0"),
+		podCgroup(testPodUIDSystemd), "python3\n")
+
+	events, stats := newFactSource("node-a", root).collect(1000)
+
+	if stats.GPUProcs != 1 || stats.NonGPU != 1 {
+		t.Errorf("gpu=%d nongpu=%d, want 1/1", stats.GPUProcs, stats.NonGPU)
+	}
+	var ranks []*event.Event
+	for _, e := range events {
+		if e.Metric == "rank" {
+			ranks = append(ranks, e)
+		}
+	}
+	if len(ranks) != 1 {
+		t.Fatalf("rank events = %d, want 1 (only the accelerator process)", len(ranks))
+	}
+	if ranks[0].Value.Numeric != 1 {
+		t.Errorf("rank = %v, want 1", ranks[0].Value.Numeric)
 	}
 }

@@ -176,7 +176,7 @@ func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
 func TestFactSource_HostJobConfigFacts(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin"),
+	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
 		"/usr/bin/timeout", "4500s", "bash",
 		"/xj-home/user/job-1/entry.sh")
