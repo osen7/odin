@@ -410,9 +410,21 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// either way; the later process is the one that owns the sockets the peer
 	// read wants, and pointing one fact at it is what keeps the detector from
 	// reading the pair as two processes fighting over one rank.
+	// Group by pod, not by entity. When a cgroup carries no pod name the entity
+	// falls back to "pid-<pid>", so a Ray worker and the training process it
+	// forked -- both carrying RANK=0, both in the same pod -- landed in two
+	// groups and were published as two processes fighting over one rank. That
+	// was the loudest incident type in the first hour of production and every
+	// one of them was this.
+	groupKey := func(c rankCandidate) string {
+		if c.binding.PodUID != "" {
+			return "pod:" + c.binding.PodUID
+		}
+		return c.entity
+	}
 	last := make(map[entityRank]int, len(candidates))
 	for i, c := range candidates {
-		last[entityRank{entity: c.entity, rank: c.binding.Rank}] = i
+		last[entityRank{entity: groupKey(c), rank: c.binding.Rank}] = i
 	}
 
 	// procsLeft is the one process budget the round has, shared by the ranked
@@ -429,7 +441,7 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 			stats.RankNoJob++
 			continue
 		}
-		if last[entityRank{entity: c.entity, rank: c.binding.Rank}] != i {
+		if last[entityRank{entity: groupKey(c), rank: c.binding.Rank}] != i {
 			stats.RankDeduped++
 			continue
 		}
