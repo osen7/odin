@@ -230,9 +230,10 @@ func TestFactSource_ConfigMissingKeepsRankFacts(t *testing.T) {
 	if got := len(eventsWithMetric(events, "rank")); got != 1 {
 		t.Errorf("rank events = %d: a missing config voided the rank read", got)
 	}
-	// Three candidate paths, all absent: the read is counted, not retried
-	// inside the round, and the rank fact above still made it out.
-	if stats.Config.NotFound != 3 || stats.Config.ReadOK != 0 {
+	// Four candidate paths, all absent: the read is counted, not retried
+	// inside the round, and the rank fact above still made it out. The fourth
+	// is effective-config.yaml, which is what a verl run actually writes.
+	if stats.Config.NotFound != 4 || stats.Config.ReadOK != 0 {
 		t.Errorf("config stats = %s, want every candidate missing", stats.Config)
 	}
 }

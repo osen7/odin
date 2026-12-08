@@ -140,6 +140,11 @@ var configPaths = []string{
 	"run/.hydra/config.yaml",
 	"run/config.yaml",
 	".hydra/config.yaml",
+	// verl dumps the fully resolved config next to its output, and on this
+	// platform that file -- not a .hydra directory -- is what a run actually
+	// has. Measured on a Ray job: 45 KiB of nested YAML under the working
+	// directory.
+	"effective-config.yaml",
 }
 
 var (
@@ -514,6 +519,14 @@ func (d *Discoverer) read(key string, targets []Target, now time.Time, deadline 
 		e.entity = key
 	}
 	if runroot == "" {
+		// No launcher script in any command line. A Ray job does not have one:
+		// the pod runs raylet and the workers are forked with a rewritten argv.
+		// What it does have is a working directory, and verl writes the fully
+		// resolved config there. Nothing to configure -- the directory is read
+		// from the process itself.
+		runroot, pid = d.cwdRunRoot(targets, deadline, stats)
+	}
+	if runroot == "" {
 		// Asking again next round costs one cmdline read per process and
 		// cannot succeed before the job's launcher restarts, so the job waits
 		// out the retry window like any other failure.
@@ -840,4 +853,28 @@ func checkSizeAndType(fi os.FileInfo, max int64) error {
 		return errTooLarge
 	}
 	return nil
+}
+
+// cwdRunRoot returns a process's working directory as the place to look for a
+// config, which is where a Ray-launched job keeps it.
+//
+// It requires an absolute path and nothing else: the directory is used as the
+// base for a bounded set of relative candidates, and every candidate still goes
+// through joinUnder, so a cwd of "/" cannot widen the search.
+func (d *Discoverer) cwdRunRoot(targets []Target, deadline time.Time, stats *DiscoverStats) (string, uint32) {
+	for _, t := range targets {
+		dir := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(t.PID), 10))
+		// cwd is a symlink, so it is read with readlink rather than as a file.
+		target, err := os.Readlink(filepath.Join(dir, "cwd"))
+		if err != nil || !strings.HasPrefix(target, "/") {
+			continue
+		}
+		cleaned, err := cleanRunRoot(target)
+		if err != nil {
+			stats.UnsafeRunRoot++
+			continue
+		}
+		return cleaned, t.PID
+	}
+	return "", 0
 }
