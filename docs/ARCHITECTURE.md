@@ -11,7 +11,9 @@
 | **通用** | 框架无关（PyTorch/TF/JAX/Megatron/DeepSpeed）、硬件无关（NVIDIA/昇腾）、调度无关（K8s/Slurm/裸机） | 不依赖某个框架的内部 API；不假设集群一定是 K8s |
 | **零侵入** | 不调用 ptrace、不注入、不改用户进程、不 ioctl、不写设备 | 不用 `LD_PRELOAD`、不用 CUPTI 注入、不用 py-spy、不做 ABFT |
 | **零改动** | 用户不改代码、不改启动命令、不装 SDK、不改日志格式 | 不要求 `NCCL_DEBUG` 之类的环境变量；不要求训练脚本加载 hook |
-| **低开销** | 常开采集 <1% CPU/节点；kernel 级信号必须压缩后才能落盘 | 不常开全量 kernel trace（按 ARGUS 的量级，裸 trace 是 10MB/rank/step） |
+| **低开销** | 常开采集的单核占用按实测记录，不按估计：10s 间隔在一台 3300 进程、68% churn 的 GPU 节点上是 **3.3%**；kernel 级信号必须压缩后才能落盘 | 不常开全量 kernel trace（按 ARGUS 的量级，裸 trace 是 10MB/rank/step） |
+
+低开销这条最初写的是「<1% CPU/节点」，没有测过。49 分钟的实际采样把它纠正为 3.3%（10s 间隔、约 3300 个 PID、68% 的进程在扫描期间退出）；RSS 稳定在 16–18MB，没有增长。单核占用随扫描间隔近似线性变化，所以调间隔比优化扫描更直接。
 
 「不调用 ptrace」和「不需要 CAP_SYS_PTRACE」是两件事，别混。代码里没有一次 ptrace 调用，但读 `/proc/<pid>/environ` 受内核的 ptrace 访问检查管辖——同 uid 或持有 `CAP_SYS_PTRACE` 才能读。训练进程跑在各自 uid 下，实测同一扫描程序 root 读到 4004 个进程、nobody 只读到 4 个。所以 agent 以 root 运行并只加三个能力：
 
