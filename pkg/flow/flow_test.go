@@ -338,6 +338,169 @@ func TestReadBoundsFDScan(t *testing.T) {
 	}
 }
 
+// TestReadManySharesOneTable is the batch case: three processes joined against
+// one pair of tables, each answered from its own descriptors.
+func TestReadManySharesOneTable(t *testing.T) {
+	root := t.TempDir()
+	addFakeProc(t, root, "100", map[string]string{
+		"3": "socket:[1001]", // IPv4 established
+		"4": "pipe:[7]",      // not a socket
+	})
+	addFakeProc(t, root, "200", map[string]string{
+		"3": "socket:[2001]", // IPv6 established
+		"4": "socket:[3001]", // IPv4 listener
+	})
+	addFakeProc(t, root, "300", map[string]string{
+		"3": "socket:[9999]", // Unix socket: no row in either table
+	})
+	writeFile(t, filepath.Join(root, "net", "tcp"), tcpv4Fixture)
+	writeFile(t, filepath.Join(root, "net", "tcp6"), tcpv6Fixture)
+
+	got, errs := ReadMany(root, []uint32{100, 200, 300})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("errs[%d] = %v, want nil", i, err)
+		}
+	}
+
+	want := map[uint32][]Peer{
+		100: {
+			{LocalAddr: "10.0.0.1:50000", RemoteAddr: "10.0.0.2:8080", RemoteIP: "10.0.0.2", RemotePort: 8080, State: "ESTABLISHED", Inode: 1001},
+		},
+		200: {
+			{LocalAddr: "127.0.0.1:8080", RemoteAddr: "0.0.0.0:0", RemoteIP: "0.0.0.0", RemotePort: 0, State: "LISTEN", Inode: 3001},
+			{LocalAddr: "[::1]:3080", RemoteAddr: "[::1]:8080", RemoteIP: "::1", RemotePort: 8080, State: "ESTABLISHED", Inode: 2001},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReadMany() =\n%#v\nwant\n%#v", got, want)
+	}
+	if _, ok := got[300]; ok {
+		t.Errorf("pid 300 has no TCP row but appears in the result: %#v", got[300])
+	}
+}
+
+// TestReadManyProcessGone pins the per-pid error contract: a vanished process
+// gets ErrProcessGone in its own slot and the others in the batch still read.
+func TestReadManyProcessGone(t *testing.T) {
+	root := t.TempDir()
+	addFakeProc(t, root, "100", map[string]string{"3": "socket:[1001]"})
+	writeFile(t, filepath.Join(root, "net", "tcp"), tcpv4Fixture)
+
+	got, errs := ReadMany(root, []uint32{100, 4242})
+	if errs[0] != nil {
+		t.Errorf("errs[0] = %v, want nil for the live process", errs[0])
+	}
+	if !errors.Is(errs[1], ErrProcessGone) {
+		t.Errorf("errs[1] = %v, want ErrProcessGone", errs[1])
+	}
+	if !errors.Is(errs[1], fs.ErrNotExist) {
+		t.Errorf("errs[1] does not match fs.ErrNotExist: %v", errs[1])
+	}
+	if len(got[100]) != 1 || got[100][0].Inode != 1001 {
+		t.Errorf("live process peers = %#v, want the single table row", got[100])
+	}
+	if _, ok := got[4242]; ok {
+		t.Errorf("gone process appears in the result: %#v", got[4242])
+	}
+}
+
+// TestReadManyUnknownInode covers a descriptor naming an inode neither table
+// has: a Unix socket, or a connection that closed mid-scan. It is skipped, not
+// an error, and a process left with no row produces no map entry at all.
+func TestReadManyUnknownInode(t *testing.T) {
+	root := t.TempDir()
+	addFakeProc(t, root, "100", map[string]string{
+		"3": "socket:[1001]",   // present
+		"4": "socket:[123456]", // absent from both tables
+	})
+	addFakeProc(t, root, "200", map[string]string{"3": "socket:[654321]"})
+	writeFile(t, filepath.Join(root, "net", "tcp"), tcpv4Fixture)
+
+	got, errs := ReadMany(root, []uint32{100, 200})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("errs[%d] = %v, want nil: an unknown inode is not an error", i, err)
+		}
+	}
+	if len(got[100]) != 1 || got[100][0].Inode != 1001 {
+		t.Errorf("pid 100 peers = %#v, want only inode 1001", got[100])
+	}
+	if _, ok := got[200]; ok {
+		t.Errorf("pid 200 has no TCP row but appears in the result: %#v", got[200])
+	}
+}
+
+// TestReadManyEmpty pins the empty batch: no processes, no peers, no errors.
+func TestReadManyEmpty(t *testing.T) {
+	got, errs := ReadMany(t.TempDir(), nil)
+	if got == nil {
+		t.Error("ReadMany returned a nil map, want an empty one")
+	}
+	if len(got) != 0 || len(errs) != 0 {
+		t.Fatalf("ReadMany(nil) = (%#v, %v), want (empty, empty)", got, errs)
+	}
+}
+
+// TestReadManyMatchesRead keeps the single-process wrapper honest: Read is
+// ReadMany with one pid, so the two must agree on a real tree.
+func TestReadManyMatchesRead(t *testing.T) {
+	root := fakeProc(t, "42", tcpv4Fixture, tcpv6Fixture, map[string]string{
+		"3": "socket:[1001]",
+		"4": "socket:[2001]",
+		"5": "pipe:[9]",
+	})
+
+	single, err := Read(root, 42)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	batch, errs := ReadMany(root, []uint32{42})
+	if errs[0] != nil {
+		t.Fatalf("ReadMany: %v", errs[0])
+	}
+	if !reflect.DeepEqual(batch[42], single) {
+		t.Fatalf("ReadMany = %#v, Read = %#v", batch[42], single)
+	}
+}
+
+// TestReadManyTableFailureIsPerPID pins what a broken table means for a batch:
+// only the processes that need it fail. A process with no socket descriptors
+// never reads the table, so it stays a clean (absent, nil) answer.
+func TestReadManyTableFailureIsPerPID(t *testing.T) {
+	root := t.TempDir()
+	addFakeProc(t, root, "100", map[string]string{"3": "socket:[1001]"})
+	addFakeProc(t, root, "200", map[string]string{"3": "pipe:[7]"})
+
+	got, errs := ReadMany(root, []uint32{100, 200})
+	if errs[0] == nil {
+		t.Error("errs[0] = nil, want the missing-table error for a socket holder")
+	} else if errors.Is(errs[0], ErrProcessGone) {
+		t.Errorf("a missing table is not a vanished process: %v", errs[0])
+	}
+	if errs[1] != nil {
+		t.Errorf("errs[1] = %v, want nil: the process holds no socket", errs[1])
+	}
+	if len(got) != 0 {
+		t.Errorf("got %#v, want no peers without a table", got)
+	}
+}
+
+// addFakeProc adds one process, with the given descriptors, to an existing fake
+// proc tree so several processes can share one table.
+func addFakeProc(t *testing.T, root, pid string, fds map[string]string) {
+	t.Helper()
+	fdDir := filepath.Join(root, pid, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", fdDir, err)
+	}
+	for name, target := range fds {
+		if err := os.Symlink(target, filepath.Join(fdDir, name)); err != nil {
+			t.Fatalf("symlink fd %s -> %s: %v", name, target, err)
+		}
+	}
+}
+
 // fakeProc builds a proc tree with a single process. Both table contents are
 // literal file bodies; an empty string means the file is absent, which is how
 // a kernel without IPv6 looks and also how a broken tree looks, so each caller
