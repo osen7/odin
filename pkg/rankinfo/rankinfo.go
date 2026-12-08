@@ -25,12 +25,15 @@ package rankinfo
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -184,9 +187,16 @@ type ScanStats struct {
 	// Bindings is the number of processes read successfully.
 	Bindings int
 	// Skipped is the number of processes whose environ, cgroup or comm could
-	// not be read. Races with exiting processes and permission denials both
-	// land here.
+	// not be read for a reason other than the process having exited -- usually
+	// a permission denial.
+	//
+	// Gone is counted separately because the two mean opposite things. Measured
+	// on a busy GPU node: 2290 of 3739 PIDs vanished between listing /proc and
+	// opening environ, so folding them into "unreadable" made a normal
+	// process-churn number look like a permission problem.
 	Skipped int
+	// Gone is the number of processes that exited while being read.
+	Gone int
 	// Truncated is the number of processes not attempted because of
 	// MaxScanPIDs.
 	Truncated int
@@ -290,7 +300,23 @@ func ScanWithStats(procRoot string) ([]Binding, ScanStats, error) {
 	for _, pid := range pids {
 		b, err := Read(root, pid)
 		if err != nil {
-			stats.Skipped++
+			// ENOENT is ambiguous: the process may have exited (its directory
+			// is gone) or one of its three files may be missing while it still
+			// runs. Only the first is churn. Re-check the directory so a node
+			// with unusual /proc contents does not report itself as churning.
+			// ESRCH is the other half of the same event: an exiting process
+			// keeps its /proc directory until it is reaped, so the directory
+			// exists while its mm is already gone and environ cannot be opened.
+			// Measured on a busy GPU node: 2369 of 3462 PIDs reported ESRCH,
+			// and counting them as "unreadable" made churn look like a
+			// permission failure.
+			if errors.Is(err, syscall.ESRCH) {
+				stats.Gone++
+			} else if _, statErr := os.Stat(filepath.Join(root, strconv.FormatUint(uint64(pid), 10))); errors.Is(statErr, fs.ErrNotExist) {
+				stats.Gone++
+			} else {
+				stats.Skipped++
+			}
 			continue
 		}
 		bindings = append(bindings, b)

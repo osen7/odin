@@ -219,6 +219,13 @@ func newDetectors() []detector.Detector {
 		&detector.RLRewardSaturationDetector{},
 		&detector.RLPhaseImbalanceDetector{},
 		&detector.RLSeqImbalanceDetector{},
+		// Consumers of the agent's rank and peer facts. RankIntegrityDetector
+		// catches duplicate/drifting/missing ranks (a job that hangs rather than
+		// slows); PeerGraphDetector catches a pod that kept running but lost its
+		// peers. Both keep bounded state across cycles, so they belong here and
+		// not in a per-cycle construction.
+		&detector.RankIntegrityDetector{},
+		&detector.PeerGraphDetector{},
 	}
 }
 

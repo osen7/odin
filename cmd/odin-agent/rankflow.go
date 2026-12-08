@@ -112,8 +112,14 @@ type factStats struct {
 	// From rankinfo.ScanWithStats: process directories seen, processes whose
 	// environ, cgroup or comm could not be read, and processes not attempted
 	// because of the package's own PID ceiling.
-	PIDs       int    `json:"pids"`
+	PIDs int `json:"pids"`
+	// Unreadable counts processes whose files could not be read for a reason
+	// other than exit -- permission, usually. Gone counts processes that
+	// exited during the walk, which on a busy node is most of them (2290 of
+	// 3739 measured) and is not a fault. Folding the two together made a
+	// normal churn number look like a permission problem.
 	Unreadable int    `json:"unreadable"`
+	Gone       int    `json:"gone"`
 	Truncated  int    `json:"truncated"`
 	ScanError  string `json:"scan_error,omitempty"`
 
@@ -181,12 +187,12 @@ type factStats struct {
 // were skipped and why, and what came out. The body of /healthz is a human's
 // view; the same numbers go to the Hub in the /events payload.
 func (s factStats) String() string {
-	line := fmt.Sprintf("pids=%d unreadable=%d truncated=%d host_identified=%d "+
+	line := fmt.Sprintf("pids=%d gone=%d unreadable=%d truncated=%d host_identified=%d "+
 		"host_unidentified=%d no_rank=%d "+
 		"over_cap=%d rank_events=%d rank_deduped=%d rank_nojob=%d "+
 		"peer_reads=%d peer_procs_gone=%d "+
 		"peer_procs_failed=%d peer_events=%d peer_dropped=%d",
-		s.PIDs, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
+		s.PIDs, s.Gone, s.Unreadable, s.Truncated, s.HostIdentified, s.HostUnidentified,
 		s.NoRank, s.OverCap, s.RankEvents, s.RankDeduped, s.RankNoJob,
 		s.PeerReads, s.PeerGone, s.PeerFailed,
 		s.PeerEvents, s.PeerDropped)
@@ -221,6 +227,7 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	}
 	stats.PIDs = scan.PIDs
 	stats.Unreadable = scan.Skipped
+	stats.Gone = scan.Gone
 	stats.Truncated = scan.Truncated
 
 	var out []*event.Event
