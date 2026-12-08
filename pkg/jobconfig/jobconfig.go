@@ -85,6 +85,7 @@ const (
 	MetricPPOMiniBatch     = "config.ppo_mini_batch"
 	MetricMaxPromptLen     = "config.max_prompt_len"
 	MetricMaxRespLen       = "config.max_resp_len"
+	MetricWorldSize        = "config.world_size"
 	MetricNodes            = "config.nodes"
 	MetricGPUsPerNode      = "config.gpus_per_node"
 )
@@ -423,6 +424,21 @@ func (c Config) Events(sid string, ts uint64) []*event.Event {
 	add(MetricMaxRespLen, float64(c.MaxRespLen))
 	add(MetricNodes, float64(c.Nodes))
 	add(MetricGPUsPerNode, float64(c.GPUsPerNode))
+
+	// World size is what the rank-gap rule needs and nothing else provides:
+	// nodes × gpus_per_node is the number of ranks the config says exist. A
+	// missing factor means unknown, and an unknown world size must not be
+	// published -- a fabricated one produces a fabricated gap.
+	if c.Nodes > 0 && c.GPUsPerNode > 0 {
+		out = append(out, &event.Event{
+			TS:       ts,
+			Kind:     event.KindConfigFact,
+			Source:   "jobconfig",
+			EntityID: sid,
+			Metric:   MetricWorldSize,
+			Value:    event.Value{Kind: event.ValueNumeric, Numeric: float64(c.Nodes * c.GPUsPerNode)},
+		})
+	}
 
 	return out
 }

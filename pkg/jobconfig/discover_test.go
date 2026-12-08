@@ -220,6 +220,7 @@ func TestDiscoverer_ReadsHydraConfig(t *testing.T) {
 		MetricMaxRespLen:       8192,
 		MetricNodes:            2,
 		MetricGPUsPerNode:      8,
+		MetricWorldSize:        16,
 	}
 	got := configValues(events)
 	if len(got) != len(want) {
@@ -283,8 +284,8 @@ func TestDiscoverer_HostJobReadsHydraConfig(t *testing.T) {
 	}
 
 	events, stats := d.Collect(1234, targets)
-	if got := len(configValues(events)); got != 10 {
-		t.Fatalf("config facts = %d, want 10: %v", got, events)
+	if got := len(configValues(events)); got != 11 {
+		t.Fatalf("config facts = %d, want 11: %v", got, events)
 	}
 	for _, e := range events {
 		if e.EntityID != entity {
@@ -307,8 +308,8 @@ func TestDiscoverer_HostJobReadsHydraConfig(t *testing.T) {
 	// The cache key is the entity: the second round re-publishes from cache
 	// and opens nothing.
 	events, stats = d.Collect(2000, targets)
-	if got := len(configValues(events)); got != 10 {
-		t.Errorf("second round config facts = %d, want 10", got)
+	if got := len(configValues(events)); got != 11 {
+		t.Errorf("second round config facts = %d, want 11", got)
 	}
 	if stats.Cached != 1 || stats.Reads != 0 {
 		t.Errorf("second round stats = %+v, want a cache hit", stats)
@@ -462,8 +463,8 @@ func TestDiscoverer_FindsLauncherAmongWorkers(t *testing.T) {
 		{PID: 101, PodUID: "uid-1", PodName: "train-0"},
 	})
 
-	if got := configValues(events); len(got) != 10 {
-		t.Fatalf("config facts = %d, want 10: %v", len(got), got)
+	if got := configValues(events); len(got) != 11 {
+		t.Fatalf("config facts = %d, want 11: %v", len(got), got)
 	}
 	if stats.Pods != 1 || stats.ReadOK != 1 || stats.NoRunRoot != 0 {
 		t.Errorf("stats = %+v, want one pod read, not a pod without a run root", stats)
@@ -511,8 +512,8 @@ func TestDiscoverer_ProcessGone(t *testing.T) {
 		{PID: 100, PodUID: "uid-1"},
 		{PID: 101, PodUID: "uid-1"},
 	})
-	if len(configValues(events)) != 10 {
-		t.Errorf("config facts = %d, want the launcher's 10", len(configValues(events)))
+	if len(configValues(events)) != 11 {
+		t.Errorf("config facts = %d, want the launcher's 11", len(configValues(events)))
 	}
 	if stats.CmdlineGone != 1 || stats.ReadOK != 1 {
 		t.Errorf("stats = %+v, want cmdline_gone=1 read_ok=1", stats)
@@ -577,7 +578,7 @@ func TestDiscoverer_FileAtTheCap(t *testing.T) {
 	d := NewDiscoverer(proc)
 	d.MaxBytes = int64(len(cfg))
 	events, stats := d.Collect(1, []Target{{PID: 100, PodUID: "uid-1"}})
-	if len(configValues(events)) != 10 || stats.ReadOK != 1 || stats.TooLarge != 0 {
+	if len(configValues(events)) != 11 || stats.ReadOK != 1 || stats.TooLarge != 0 {
 		t.Errorf("a file at the cap was not read: events=%d stats=%+v", len(events), stats)
 	}
 }
@@ -691,8 +692,8 @@ func TestDiscoverer_ReadsPodOnce(t *testing.T) {
 	if stats.Reads != 1 || stats.ReadOK != 1 || stats.Cached != 0 {
 		t.Fatalf("first round stats = %+v, want one read", stats)
 	}
-	if len(first) != 10 {
-		t.Fatalf("first round events = %d, want 10", len(first))
+	if len(first) != 11 {
+		t.Fatalf("first round events = %d, want 11", len(first))
 	}
 
 	second, stats := d.Collect(2000, targets)

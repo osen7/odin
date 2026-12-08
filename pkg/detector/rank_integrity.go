@@ -241,7 +241,7 @@ func (d *RankIntegrityDetector) Detect(events []*event.Event, topo *topology.Ind
 	}
 
 	rounds := d.groupByJob(rankEvs, topo)
-	d.applyWorldSizes(worldEvs, rounds)
+	d.applyWorldSizes(worldEvs, rounds, topo)
 
 	var scenes []*Scene
 	for job, rr := range rounds {
@@ -310,7 +310,7 @@ func (d *RankIntegrityDetector) groupByJob(
 // when the round has exactly one job, where there is nothing to choose between.
 // Two jobs and one unattributed world size is a coin flip, and a coin flip
 // produces a fabricated gap.
-func (d *RankIntegrityDetector) applyWorldSizes(worldEvs []*event.Event, rounds map[string]*rankRound) {
+func (d *RankIntegrityDetector) applyWorldSizes(worldEvs []*event.Event, rounds map[string]*rankRound, topo *topology.Index) {
 	var unattributed []int
 	for _, e := range worldEvs {
 		w, ok := worldSizeOf(e)
@@ -323,6 +323,14 @@ func (d *RankIntegrityDetector) applyWorldSizes(worldEvs []*event.Event, rounds 
 			job = e.JobID
 		case e.PodName != "":
 			job = jobNameFromPod(e.PodName)
+		case topo != nil && strings.HasPrefix(e.EntityID, "pod-"):
+			// The agent names a config fact by the pod it read it from, and a
+			// pod UID is not a job key. The topology index is the only bridge,
+			// and without it a world size arrives with nothing to attach to --
+			// which is why gap detection never fired.
+			if p, ok := topo.GetPodByUID(strings.TrimPrefix(e.EntityID, "pod-")); ok && p.Name != "" {
+				job = jobNameFromPod(p.Name)
+			}
 		}
 		if job != "" {
 			st := d.jobState(job)

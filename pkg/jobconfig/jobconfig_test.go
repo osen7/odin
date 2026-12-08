@@ -292,6 +292,7 @@ func TestEvents(t *testing.T) {
 		MetricMaxRespLen:       196608,
 		MetricNodes:            2,
 		MetricGPUsPerNode:      8,
+		MetricWorldSize:        16,
 	}
 
 	evs := cfg.Events(sid, ts)

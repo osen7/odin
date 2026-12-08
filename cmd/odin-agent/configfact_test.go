@@ -80,8 +80,8 @@ func TestFactSource_ConfigFacts(t *testing.T) {
 	events, _, _, stats := c.snapshot()
 
 	cfgs := configKindEvents(events)
-	if len(cfgs) != 10 {
-		t.Fatalf("config facts = %d, want 10: %v", len(cfgs), cfgs)
+	if len(cfgs) != 11 {
+		t.Fatalf("config facts = %d, want 11: %v", len(cfgs), cfgs)
 	}
 	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != len(cfgs) {
 		t.Errorf("config stats = %s, want one pod read with %d events", stats.Config, len(cfgs))
@@ -140,7 +140,7 @@ func TestFactSource_ConfigFacts(t *testing.T) {
 	// re-read the file: a config is written at launch and does not change.
 	c.refresh()
 	events, _, _, stats = c.snapshot()
-	if got := len(configKindEvents(events)); got != 10 {
+	if got := len(configKindEvents(events)); got != 11 {
 		t.Errorf("config facts on the second round = %d, want 10", got)
 	}
 	if stats.Config.Reads != 0 || stats.Config.Cached != 1 {
@@ -162,7 +162,7 @@ func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
 	if !strings.HasPrefix(string(body), "ok") {
 		t.Fatalf("healthz = %q, want it to start with ok", body)
 	}
-	for _, want := range []string{"cfg_pods=1", "cfg_read_ok=1", "cfg_events=10"} {
+	for _, want := range []string{"cfg_pods=1", "cfg_read_ok=1", "cfg_events=11"} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("healthz = %q, missing %s", body, want)
 		}
@@ -186,8 +186,8 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 	events, stats := newFactSource("node-a", root).collect(1)
 
 	cfgs := configKindEvents(events)
-	if len(cfgs) != 10 {
-		t.Fatalf("host config facts = %d, want 10: %v", len(cfgs), cfgs)
+	if len(cfgs) != 11 {
+		t.Fatalf("host config facts = %d, want 11: %v", len(cfgs), cfgs)
 	}
 	wantEntity := "host:10010:/xj-home/user/job-1/entry.sh"
 	for _, e := range cfgs {
@@ -201,8 +201,8 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 			t.Errorf("%s attribution = pid %d node %q", e.Metric, e.PID, e.NodeID)
 		}
 	}
-	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != 10 {
-		t.Errorf("config stats = %s, want one host job read with 10 facts", stats.Config)
+	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != 11 {
+		t.Errorf("config stats = %s, want one host job read with 11 facts", stats.Config)
 	}
 }
 
