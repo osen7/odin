@@ -44,6 +44,29 @@ const MetricStepTokens = "step_tokens"
 // name is exactly the drift this package's shaping exists to prevent.
 const MetricStepSpan = "step_span"
 
+// MetricStepIndex is the trainer's own step counter as a fact.
+//
+// It is the answer to "how far has training got", which step_duration_ms cannot
+// give: a duration says a step took N milliseconds, not which step it was. The
+// value is published only when it changes (see the agent's consumer), so a job
+// stuck at step 0 has one old fact rather than a fresh one every minute -- and
+// "no new fact" is then a usable signal instead of being buried under copies of
+// the same value.
+const MetricStepIndex = "step_index"
+
+// MetricRolloutSample and MetricRolloutElapsed are the two numbers a
+// RolloutServerStatus report carries beside the step counter.
+//
+// They are published every time the line is read, unlike step_index, because
+// they are the report's heartbeat: sample advances once a minute whether or not
+// training does, and elapsed_seconds is the age of the job. A consumer can
+// therefore tell "the rollout server is reporting and the step is stuck" from
+// "the rollout server stopped reporting at all".
+const (
+	MetricRolloutSample   = "rollout_sample"
+	MetricRolloutElapsedS = "rollout_elapsed_s"
+)
+
 // LineContext is the identity every event produced from one log line carries.
 //
 // It is a struct rather than a list of arguments because the fields are the same
@@ -150,4 +173,29 @@ func TokenEvents(ctx LineContext, tokens int64) []*event.Event {
 		return nil
 	}
 	return []*event.Event{ctx.event(MetricStepTokens, float64(tokens))}
+}
+
+// RolloutEvents returns the two facts a RolloutServerStatus line states.
+//
+// Zero is published, unlike TokenEvents: sample 0 is a real first report, not a
+// missing value, and elapsed 0 says the job just started. Suppressing them would
+// make the first minute of a stuck job indistinguishable from a job whose status
+// line was never read.
+func RolloutEvents(ctx LineContext, r *RolloutStatus) []*event.Event {
+	if r == nil {
+		return nil
+	}
+	return []*event.Event{
+		ctx.event(MetricRolloutSample, float64(r.Sample)),
+		ctx.event(MetricRolloutElapsedS, r.ElapsedS),
+	}
+}
+
+// StepIndexEvent returns the step counter as a fact.
+//
+// The caller owns the "only when it changes" policy: it is state across lines
+// and rounds, which a stateless shaping function must not invent. This function
+// only says how one value is put on the wire.
+func StepIndexEvent(ctx LineContext, step int) []*event.Event {
+	return []*event.Event{ctx.event(MetricStepIndex, float64(step))}
 }

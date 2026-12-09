@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/logtail"
 	"github.com/osen7/odin/pkg/topology"
 )
 
@@ -40,13 +42,35 @@ import (
 // step means nothing at all until there is a previous step to measure the gap
 // from.
 //
+// # The blind spot this detector used to have
+//
+// A step_duration_ms sample needs two trainer step lines, so a job that never
+// finishes its first step produces none. Its only evidence is the rollout
+// server's own status line, printed once a minute:
+//
+//	[RolloutServerStatus] ... sample=88 training_step=0 ... elapsed_seconds=5280
+//
+// A job in that state is invisible to every detector in this file: it has no
+// duration history, so the rule below never starts its clock. Measured on a
+// production node, exactly that job sat at step 0 for 88 minutes while every
+// detector stayed silent.
+//
+// The second rule is therefore keyed on the step counter, not on a duration:
+// a job is active, a rollout status line has been read (so the job can report a
+// step at all), and that step has not advanced for stallAfter. The counter is
+// published by the node agent only when it changes, so "the newest step_index
+// fact is old" means "the counter has not moved", not "the reader missed a
+// copy". A job without a rollout signal never takes this path: it falls back to
+// the duration rule, exactly as before.
+//
 // # What is deliberately not reported
 //
-//   - A job that has never produced a step_duration_ms sample. "Started but not
-//     stepping yet" and "stuck before its first logged step" are the same
-//     observation at this layer, and reporting the first as a stall would page
-//     on every job startup. The cost is a real miss: an initialization hang
-//     produces nothing until the first step, and this detector stays silent.
+//   - A job that has never produced a step_duration_ms sample and has never
+//     reported a rollout step. "Started but not stepping yet" and "stuck before
+//     its first logged step" are the same observation at this layer, and
+//     reporting the first as a stall would page on every job startup. With a
+//     rollout signal the startup case becomes measurable, which is why the new
+//     rule needs that signal and the old rule does not.
 //   - A sid that disappeared from job.active in a round that carried at least
 //     one heartbeat. The job ended, and its state is dropped without a scene.
 //     Only jobs whose liveness came from job.active are pruned this way: an
@@ -96,8 +120,10 @@ const (
 	// stopped producing steps.
 	SceneTrainingStalled = "training_stalled"
 
-	// stallAfter is how long a job may go without a step_duration_ms event
-	// before it is reported.
+	// stallAfter is how long a job may go without step progress before it is
+	// reported. It is shared by both rules -- the duration rule and the rollout
+	// step-counter rule -- because they answer the same question ("has training
+	// moved?") about jobs that report it through different evidence.
 	//
 	// Ten minutes is one default Elasticsearch window (-log-window). A shorter
 	// threshold would fire on the window's own granularity: the producer needs
@@ -141,6 +167,28 @@ type stalledJob struct {
 	// a missing rank fact can be a failed agent scrape, and "unknown" must not
 	// be read as "ended".
 	authoritative bool
+
+	// everRollout is true once a rollout_sample fact has been seen for this
+	// job. It is the gate on the step-counter rule: without a rollout status
+	// line there is no evidence the job can report a step at all, and the rule
+	// must not guess.
+	everRollout bool
+	// lastRollout is the newest rollout_sample event, kept as evidence for how
+	// long the job has been reporting and at which sample.
+	lastRollout *event.Event
+	// rolloutSample and rolloutElapsedS are the newest values beside the step
+	// counter. elapsedS is a float because the framework prints one.
+	rolloutSample   int64
+	rolloutElapsedS float64
+
+	// hasStepIndex is true once a step_index fact has been seen. stepIndex is
+	// that fact's value and stepIndexTS the time it arrived: because the
+	// producer publishes only on a change, this timestamp is the last time the
+	// counter moved.
+	hasStepIndex  bool
+	stepIndex     int64
+	stepIndexTS   uint64
+	stepIndexFact *event.Event
 }
 
 // Name implements Detector.
@@ -148,25 +196,26 @@ func (d *TrainingStalledDetector) Name() string { return SceneTrainingStalled }
 
 // Detect implements Detector.
 func (d *TrainingStalledDetector) Detect(events []*event.Event, _ *topology.Index) []*Scene {
-	heartbeats, presence, steps := collectStallInputs(events)
+	heartbeats, presence, steps, rollout := collectStallInputs(events)
 
 	// active is every key this round can call alive, with its newest liveness
 	// timestamp. The two kinds are kept separate for pruning: job.active is a
 	// discovery result and its absence is authoritative, while a rank fact is
 	// one node's observation and its absence is not.
 	//
-	// A rank fact is admitted only for a job Odin has seen step. The agent
-	// publishes one for every ranked process on every node, so using all of
-	// them would fill the bounded state with jobs this detector can never say
-	// anything about, and on a large cluster the eviction would start dropping
-	// real step histories. A job that has never stepped is the startup case
-	// this detector deliberately does not report; there is nothing to track
-	// until its first step.
+	// A rank fact is admitted only for a job Odin has seen step, or one that has
+	// reported a rollout status. The agent publishes a rank for every ranked
+	// process on every node, so using all of them would fill the bounded state
+	// with jobs this detector can never say anything about, and on a large
+	// cluster the eviction would start dropping real step histories. The
+	// rollout case has to be admitted: it is precisely the job with no duration
+	// baseline, and without its rank fact the new rule would never see it alive.
 	active := make(map[string]*event.Event, len(heartbeats)+len(presence))
 	for key, e := range presence {
 		job := d.jobs[key]
 		_, stepping := steps[key]
-		if !stepping && (job == nil || !job.everStep) {
+		_, rolling := rollout.samples[key]
+		if !stepping && !rolling && (job == nil || (!job.everStep && !job.everRollout)) {
 			continue
 		}
 		active[key] = e
@@ -236,6 +285,7 @@ func (d *TrainingStalledDetector) Detect(events []*event.Event, _ *topology.Inde
 		if _, ok := heartbeats[key]; ok {
 			job.authoritative = true
 		}
+		job.observeRollout(rollout, key)
 
 		if step, ok := steps[key]; ok {
 			job.everStep = true
@@ -246,22 +296,23 @@ func (d *TrainingStalledDetector) Detect(events []*event.Event, _ *topology.Inde
 			continue
 		}
 
-		if !job.everStep {
-			// First sighting, or a job that has not logged a step yet. Record
-			// it and wait; there is no baseline to call a gap from.
-			continue
-		}
-		if hb.TS <= job.lastStepTS {
-			// A heartbeat older than the step it is compared with. Clock skew
-			// or a replayed window is not a stall.
-			continue
+		// Rule one, unchanged: a job that has produced a duration before and
+		// then went silent. This is the only rule for a job with no rollout
+		// signal, which is every format except the async rollout server.
+		if job.everStep && hb.TS > job.lastStepTS {
+			silent := time.Duration(hb.TS-job.lastStepTS) * time.Millisecond
+			if silent > stallAfter {
+				scenes = append(scenes, stalledScene(key, job, hb, silent))
+				continue
+			}
 		}
 
-		silent := time.Duration(hb.TS-job.lastStepTS) * time.Millisecond
-		if silent <= stallAfter {
-			continue
+		// Rule two, the blind spot: a job that can report a step through the
+		// rollout server but has not advanced its counter. It fires only with
+		// both signals, and only when no duration is newer than the counter.
+		if silent, ok := job.rolloutStalledFor(hb); ok {
+			scenes = append(scenes, rolloutStalledScene(key, job, hb, silent))
 		}
-		scenes = append(scenes, stalledScene(key, job, hb, silent))
 	}
 
 	sortScenes(scenes)
@@ -282,10 +333,15 @@ func (d *TrainingStalledDetector) Detect(events []*event.Event, _ *topology.Inde
 // The steps map is merged with a preference for logpipe on a tie. The newest
 // sample wins, not the source: an ES window that lags the node must not hide a
 // step the agent already read, which would report a stall that is not there.
-func collectStallInputs(events []*event.Event) (heartbeats, presence, steps map[string]*event.Event) {
+func collectStallInputs(events []*event.Event) (heartbeats, presence, steps map[string]*event.Event, rollout rolloutInputs) {
 	heartbeats = make(map[string]*event.Event)
 	presence = make(map[string]*event.Event)
 	steps = make(map[string]*event.Event)
+	rollout = rolloutInputs{
+		samples:   make(map[string]*event.Event),
+		elapsed:   make(map[string]*event.Event),
+		stepIndex: make(map[string]*event.Event),
+	}
 
 	logpipeSteps := make(map[string]*event.Event)
 	logtailSteps := make(map[string]*event.Event)
@@ -320,6 +376,32 @@ func collectStallInputs(events []*event.Event) (heartbeats, presence, steps map[
 			case stepOriginLogtail:
 				keepNewest(logtailSteps, key, e)
 			}
+
+		case isRolloutFact(e):
+			key := stepJobKey(e)
+			if key == "" {
+				continue
+			}
+			v := e.Value.Numeric
+			switch e.Metric {
+			case logtail.MetricRolloutSample:
+				// A sample is a count of reports: a negative or fractional
+				// value cannot have been printed by the status line.
+				if v < 0 || math.Trunc(v) != v {
+					continue
+				}
+				keepNewest(rollout.samples, key, e)
+			case logtail.MetricRolloutElapsedS:
+				if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+					continue
+				}
+				keepNewest(rollout.elapsed, key, e)
+			case logtail.MetricStepIndex:
+				if v < 0 || math.Trunc(v) != v {
+					continue
+				}
+				keepNewest(rollout.stepIndex, key, e)
+			}
 		}
 	}
 
@@ -332,7 +414,71 @@ func collectStallInputs(events []*event.Event) (heartbeats, presence, steps map[
 			steps[key] = e
 		}
 	}
-	return heartbeats, presence, steps
+	return heartbeats, presence, steps, rollout
+}
+
+// rolloutInputs is this round's newest rollout-status facts per job.
+//
+// The three are kept apart rather than folded into one struct value: they are
+// published as separate events and a round may carry only some of them (a
+// truncated scrape, a source read before the others). Folding would make the
+// arrival of one field overwrite the last known value of another with zero.
+type rolloutInputs struct {
+	samples   map[string]*event.Event
+	elapsed   map[string]*event.Event
+	stepIndex map[string]*event.Event
+}
+
+// observeRollout records this round's rollout facts for one job.
+//
+// The values are read from the events rather than from a decoded struct so the
+// detector stays a function of the event stream: a fact replayed from a fixture
+// updates the state exactly as a live one does.
+func (j *stalledJob) observeRollout(in rolloutInputs, key string) {
+	if e, ok := in.samples[key]; ok {
+		j.everRollout = true
+		j.rolloutSample = int64(e.Value.Numeric)
+		j.lastRollout = e
+	}
+	if e, ok := in.elapsed[key]; ok {
+		j.rolloutElapsedS = e.Value.Numeric
+	}
+	if e, ok := in.stepIndex[key]; ok {
+		j.hasStepIndex = true
+		j.stepIndex = int64(e.Value.Numeric)
+		j.stepIndexTS = e.TS
+		j.stepIndexFact = e
+	}
+}
+
+// rolloutStalledFor reports how long this job's rollout step has been stuck,
+// and whether that is longer than stallAfter.
+//
+// Three conditions keep the rule from firing on a job the duration rule should
+// judge, or on a job that never reported a step:
+//
+//   - everRollout and hasStepIndex: the job has both halves of the evidence.
+//     Without them the old rule is the only rule, exactly as before.
+//   - no step_duration_ms newer than the counter: a duration is a step that
+//     actually completed, so if one arrived after the last counter change the
+//     trainer is progressing and a stale counter is a reporting problem.
+//   - the heartbeat is newer than the counter: a replayed or skewed window
+//     must not produce a negative age.
+func (j *stalledJob) rolloutStalledFor(hb *event.Event) (time.Duration, bool) {
+	if hb == nil || !j.everRollout || !j.hasStepIndex {
+		return 0, false
+	}
+	if j.everStep && j.lastStepTS > j.stepIndexTS {
+		return 0, false
+	}
+	if hb.TS <= j.stepIndexTS {
+		return 0, false
+	}
+	silent := time.Duration(hb.TS-j.stepIndexTS) * time.Millisecond
+	if silent <= stallAfter {
+		return 0, false
+	}
+	return silent, true
 }
 
 // isJobActiveEvent reports whether e is a valid job.active heartbeat.
@@ -348,6 +494,27 @@ func isJobActiveEvent(e *event.Event) bool {
 func isAgentPresenceEvent(e *event.Event) bool {
 	return e.Kind == event.KindConfigFact && e.Source == agentFactSource &&
 		e.Metric == metricAgentRank && e.Value.Kind == event.ValueNumeric
+}
+
+// isRolloutFact reports whether e is one of the three facts the node agent
+// derives from a RolloutServerStatus line.
+//
+// The source is checked as well as the names: these facts are only meaningful
+// when they came from a node that read the job's own log, and an event with the
+// same metric name from another producer must not be able to move this rule's
+// clock.
+func isRolloutFact(e *event.Event) bool {
+	if e == nil || e.Kind != event.KindComputeUtil || e.Value.Kind != event.ValueNumeric {
+		return false
+	}
+	if e.Source != logtail.SourceName {
+		return false
+	}
+	switch e.Metric {
+	case logtail.MetricRolloutSample, logtail.MetricRolloutElapsedS, logtail.MetricStepIndex:
+		return true
+	}
+	return false
 }
 
 // keepNewest records e under key when it is at least as new as the event
@@ -374,15 +541,6 @@ func stalledScene(jobKey string, job *stalledJob, hb *event.Event, silent time.D
 	}
 	evidence = append(evidence, hb)
 
-	var liveness string
-	if hb.Metric == MetricJobActive {
-		liveness = fmt.Sprintf("job.active heartbeat this round: %s (TS %d ms), so discovery still sees the job and this is a stall, not an ended job",
-			heartbeatAt.Format(time.RFC3339), hb.TS)
-	} else {
-		liveness = fmt.Sprintf("node agent still reports rank %v at %s (TS %d ms), so the process is alive and this is a stall, not an ended job",
-			hb.Value.Numeric, heartbeatAt.Format(time.RFC3339), hb.TS)
-	}
-
 	s := &Scene{
 		ID:       SceneTrainingStalled,
 		Severity: event.SeverityCritical,
@@ -394,10 +552,84 @@ func stalledScene(jobKey string, job *stalledJob, hb *event.Event, silent time.D
 		Detail: []string{
 			fmt.Sprintf("Last step_duration_ms event: %s (TS %d ms)", lastStepAt.Format(time.RFC3339), job.lastStepTS),
 			fmt.Sprintf("Silent for %s; threshold is %s", silent, stallAfter),
-			liveness,
+			stallLiveness(hb),
 			"No step_duration_ms event for this job in this cycle",
-			"A job with no step in its history is never reported: without a baseline, startup and a hang look the same",
+			"A job with neither a step duration nor a rollout step is never reported: without a baseline, startup and a hang look the same",
 			"Check: NCCL collective barrier, GPU hang, or a process blocked on I/O",
+		},
+		Events: evidence,
+	}
+	s.FirstTS, s.LastTS = tsRange(evidence)
+	return s
+}
+
+// stallAge renders a duration the way a stall report reads best: "12m" rather
+// than "12m0s" when the duration is a whole number of minutes, and the ordinary
+// Duration form otherwise ("12m30s", "1h5m"). Only the exact suffix is trimmed,
+// so "12m30s" is left alone; a general TrimSuffix of "0s" would turn it into
+// "12m3".
+func stallAge(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		return strings.TrimSuffix(s, "0s")
+	}
+	return s
+}
+
+// stallLiveness states why the job is known to be alive.
+//
+// It is shared by both stall rules because the liveness half is the same fact
+// in both: discovery sees the job, or a node's agent still sees its process.
+func stallLiveness(hb *event.Event) string {
+	at := time.UnixMilli(int64(hb.TS)).UTC()
+	if hb.Metric == MetricJobActive {
+		return fmt.Sprintf("job.active heartbeat this round: %s (TS %d ms), so discovery still sees the job and this is a stall, not an ended job",
+			at.Format(time.RFC3339), hb.TS)
+	}
+	return fmt.Sprintf("node agent still reports rank %v at %s (TS %d ms), so the process is alive and this is a stall, not an ended job",
+		hb.Value.Numeric, at.Format(time.RFC3339), hb.TS)
+}
+
+// rolloutStalledScene builds the finding for a job whose rollout step counter
+// has not moved.
+//
+// The evidence is the last step_index fact, the last rollout sample that dates
+// it, and this round's liveness event. The step_index event is the one whose age
+// is the stall; the sample is the report that kept arriving while the counter
+// stayed put, which is what distinguishes a stuck job from an unread log.
+func rolloutStalledScene(jobKey string, job *stalledJob, hb *event.Event, silent time.Duration) *Scene {
+	stepAt := time.UnixMilli(int64(job.stepIndexTS)).UTC()
+	heartbeatAt := time.UnixMilli(int64(hb.TS)).UTC()
+
+	evidence := make([]*event.Event, 0, 3)
+	if job.stepIndexFact != nil {
+		evidence = append(evidence, job.stepIndexFact)
+	}
+	if job.lastRollout != nil {
+		evidence = append(evidence, job.lastRollout)
+	}
+	evidence = append(evidence, hb)
+
+	// The line an operator reads first. The shape is deliberate: step number,
+	// how long it has been stuck, and the two numbers from the report that prove
+	// the job is still reporting.
+	stalled := fmt.Sprintf("step %d for %s (rollout reports sample %d, elapsed %vs)",
+		job.stepIndex, stallAge(silent), job.rolloutSample, job.rolloutElapsedS)
+
+	s := &Scene{
+		ID:       SceneTrainingStalled,
+		Severity: event.SeverityCritical,
+		Subject:  jobKey,
+		RootCause: fmt.Sprintf(
+			"job %s has not advanced its rollout step for %s (threshold %s): RolloutServerStatus still reports step %d at %s, and the job is still active at %s",
+			jobKey, stallAge(silent), stallAge(stallAfter), job.stepIndex,
+			stepAt.Format(time.RFC3339), heartbeatAt.Format(time.RFC3339)),
+		Detail: []string{
+			stalled,
+			fmt.Sprintf("Last step_index fact: %s (TS %d ms); it is published only when training_step changes", stepAt.Format(time.RFC3339), job.stepIndexTS),
+			stallLiveness(hb),
+			"No step_duration_ms event is needed for this rule: a job stuck before its first finished step produces none, and the status line is its only step evidence",
+			"Check: rollout server stuck before the first training step, trainer waiting on rollout samples, or NCCL/GPU hang",
 		},
 		Events: evidence,
 	}

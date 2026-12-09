@@ -40,6 +40,34 @@ type StepLine struct {
 	// the line a second time, and a caller that only wants the step can ignore
 	// it.
 	Rest string
+
+	// Rollout is set only when the line is a RolloutServerStatus report, and it
+	// carries the two numbers printed beside the step counter. A pointer, not
+	// two more ints, because the distinction the caller needs is "this line is a
+	// status report" versus "this line is a trainer step": the two are shaped
+	// differently on purpose and must not diverge in a consumer.
+	//
+	// A rollout line's Step is a training step the way the trainer sees it, but
+	// it is reported once a minute whether or not training advanced. It is
+	// therefore not a step boundary and must not be fed to a step-duration
+	// builder; Rollout is how a consumer tells the two kinds of line apart.
+	Rollout *RolloutStatus
+}
+
+// RolloutStatus is the payload of one RolloutServerStatus line.
+//
+// Sample is the status report's own sequence number: it advances every minute
+// even when training does not, which is why it cannot stand in for a step. It is
+// kept because it dates the report: "sample 12" is the twelfth minute of the
+// job, so a reader can say how long a step has been stuck without trusting the
+// file's read time.
+//
+// ElapsedS is elapsed_seconds as printed, a float because the framework prints
+// one (5280.018). It is not rounded here: the caller decides how much of it to
+// show.
+type RolloutStatus struct {
+	Sample   int
+	ElapsedS float64
 }
 
 // Parser recognises one framework's progress lines.
@@ -51,7 +79,7 @@ type StepLine struct {
 type Parser interface {
 	// Name is reported as the sequence key when a format carries no process
 	// identity of its own, so it must say which framework ("verl", "megatron",
-	// "generic"), not which package.
+	// "rollout", "generic"), not which package.
 	Name() string
 	// Parse returns the progress facts a line reports, or false when the line
 	// is not a progress line for this format. It must be cheap: it runs on every
@@ -70,12 +98,23 @@ type Parser interface {
 //
 // The order matters and is not arbitrary:
 //
-//   - verl first, because its line carries `step:N` and the generic pattern
+//   - rollout first, because [RolloutServerStatus] is an explicit marker and the
+//     line must be read as a status report even when the launcher's prefix also
+//     carries a `step:N`. More importantly, the verl parser below declines any
+//     line from a non-trainer role and stops the scan; a status report written
+//     by a task runner would be swallowed by that decline.
+//   - verl second, because its line carries `step:N` and the generic pattern
 //     would also match it, losing the global step and the trainer check.
-//   - megatron second, for the same reason: `iteration 128/ 500` matches the
+//   - megatron third, for the same reason: `iteration 128/ 500` matches the
 //     generic pattern too, and the generic form cannot report the total.
 //   - generic last, and only when nothing else claims the line.
 func ParseLine(line string) (StepLine, string, bool) {
+	if sl, ok := (RolloutServerStatus{}).Parse(line); ok {
+		// One sequence per job, not per server: a job runs 32 rollout servers
+		// and every one of them prints the same trainer step. Keying by the
+		// process would make the per-job step_index dedupe see 32 sequences.
+		return sl, "rollout", true
+	}
 	if sl, seq, ok := parseVerl(line); ok {
 		return sl, seq, true
 	} else if seq != "" {
@@ -221,6 +260,74 @@ func (Megatron) Parse(line string) (StepLine, bool) {
 		// what a caller with the config can do instead.
 		Tokens: 0,
 		Rest:   strings.TrimLeft(line[m[1]:], " |"),
+	}, true
+}
+
+// RolloutServerStatus recognises the asynchronous rollout server's status line,
+// printed once a minute for the lifetime of a job:
+//
+//	(ManagedTaskRunner pid=3392, ip=10.118.60.105) [RolloutServerStatus]
+//	time=2026-12-09T16:48:48+08:00 sample=88 training_step=0
+//	interval_seconds=60.000 elapsed_seconds=5280.018 servers=32
+//
+// This line is the only progress evidence a job that never finishes its first
+// training step emits. It is also the reason Generic deliberately rejects
+// `training_step=0`: the same field read as a step counter produces a sequence
+// stuck at zero, while read as a status report it says exactly what an operator
+// needs -- the trainer is at step 0 and the job is 88 minutes old.
+//
+// The parser requires all three fields. A line with the marker but no
+// training_step is a differently shaped report (a server listing, a startup
+// banner), and guessing zero for the missing field would manufacture the very
+// fact this parser exists to report honestly.
+type RolloutServerStatus struct{}
+
+var (
+	// training_step=0, sample=88, elapsed_seconds=5280.018. The elapsed value is
+	// a float in production; the count and the step are integers.
+	reRolloutStep    = regexp.MustCompile(`\btraining_step=(\d+)`)
+	reRolloutSample  = regexp.MustCompile(`\bsample=(\d+)`)
+	reRolloutElapsed = regexp.MustCompile(`\belapsed_seconds=([0-9]+(?:\.[0-9]+)?)`)
+)
+
+func (RolloutServerStatus) Name() string { return "rollout" }
+
+func (RolloutServerStatus) Parse(line string) (StepLine, bool) {
+	// Strip first for the same reason Generic does: the production line is
+	// wrapped in colour escapes, and a future escape between the marker and a
+	// field would otherwise hide it. The marker itself is unaffected.
+	clean := logsrc.StripANSI(line)
+	if !strings.Contains(clean, "[RolloutServerStatus]") {
+		return StepLine{}, false
+	}
+	ms := reRolloutStep.FindStringSubmatch(clean)
+	mp := reRolloutSample.FindStringSubmatch(clean)
+	me := reRolloutElapsed.FindStringSubmatch(clean)
+	if ms == nil || mp == nil || me == nil {
+		return StepLine{}, false
+	}
+	step, err := strconv.Atoi(ms[1])
+	if err != nil {
+		return StepLine{}, false
+	}
+	sample, err := strconv.Atoi(mp[1])
+	if err != nil {
+		return StepLine{}, false
+	}
+	elapsed, err := strconv.ParseFloat(me[1], 64)
+	if err != nil {
+		return StepLine{}, false
+	}
+	return StepLine{
+		Step: step,
+		// Total and Tokens stay zero: the line prints neither a step budget nor
+		// a token count, and zero is what "the format does not say" means here.
+		Total:  0,
+		Tokens: 0,
+		Rollout: &RolloutStatus{
+			Sample:   sample,
+			ElapsedS: elapsed,
+		},
 	}, true
 }
 
