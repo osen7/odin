@@ -34,7 +34,7 @@ func TestCollection_VMSnapshotFollowsRound(t *testing.T) {
 	// The peer read needs the table even when the fixture has no sockets.
 	writeTCPTable(t, proc)
 
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 	c.refresh()
 
 	snap, gen, ok := c.vmSnapshot()
@@ -75,7 +75,7 @@ func TestVMExport_WiredThroughHealthz(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 	c.vm = &vmexport.Exporter{URL: srv.URL, Node: "node-a"}
 	c.refresh()
 
@@ -99,7 +99,7 @@ func TestVMExport_WiredThroughHealthz(t *testing.T) {
 // With export disabled the counters are still on the health line, so a
 // dashboard reads the same keys on every node and "0" cannot mean "absent".
 func TestHealthz_VMCountersPresentWhenDisabled(t *testing.T) {
-	c := newCollection("node-a", t.TempDir())
+	c := newCollection("node-a", t.TempDir(), false)
 	c.refresh()
 
 	rec := httptest.NewRecorder()
@@ -130,7 +130,7 @@ func TestVMLoop_FlushesNewRoundOnShutdown(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 	c.refresh()
 
 	e := &vmexport.Exporter{URL: srv.URL, Node: "node-a", Interval: time.Hour}

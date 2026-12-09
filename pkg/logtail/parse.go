@@ -1,0 +1,280 @@
+package logtail
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/osen7/odin/pkg/logsrc"
+)
+
+// StepLine is one training-progress line reduced to the facts a step boundary
+// and a throughput calculation need.
+//
+// It is deliberately not steplog.Marker: a marker is a step number and a
+// process, which is all the duration arithmetic needs, while a line that was
+// read from a file also carries the step budget and the token count. Both the
+// ES path and the file path start here, so a new format is added in one place
+// and every consumer gets it.
+type StepLine struct {
+	// Step is the framework's own counter for the step this line reports. It is
+	// not assumed to start at zero or to advance by one: verl's global step
+	// skips when a step is dropped, and a resumed job continues from where the
+	// previous attempt stopped.
+	Step int
+
+	// Total is the step budget when the framework prints one, as in Megatron's
+	// "iteration 128/ 500". Zero means the format does not print one; it is not
+	// a bound on Step, because a resumed job can print a step past its own
+	// budget and a wrong denominator would invent a progress figure.
+	Total int
+
+	// Tokens is how many tokens this step moved, as the line states it, and
+	// zero when the line does not say. It is never a guess: see each parser for
+	// what its format can and cannot recover.
+	Tokens int64
+
+	// Rest is the line after the progress marker: the framework's metric block.
+	// Keeping it means a caller that also wants metrics does not have to split
+	// the line a second time, and a caller that only wants the step can ignore
+	// it.
+	Rest string
+}
+
+// Parser recognises one framework's progress lines.
+//
+// It mirrors steplog.Provider, and the duplication is deliberate for now: a
+// Provider answers "which step", a Parser answers "which step, out of how many,
+// and how much work". Folding the two together would change steplog's contract
+// for every existing caller, including the ES path this package must not alter.
+type Parser interface {
+	// Name is reported as the sequence key when a format carries no process
+	// identity of its own, so it must say which framework ("verl", "megatron",
+	// "generic"), not which package.
+	Name() string
+	// Parse returns the progress facts a line reports, or false when the line
+	// is not a progress line for this format. It must be cheap: it runs on every
+	// line of every tailed file.
+	Parse(line string) (StepLine, bool)
+}
+
+// ParseLine applies every parser in preference order and returns the first that
+// recognises line.
+//
+// seq is the identity a caller keys per-process state by. For verl it is the
+// printing process (role/ip/pid), because one job prints several sequences and
+// two of them reporting step 238 are two events. For the formats that print no
+// process identity it is the parser's name, which merges the sequences of a job
+// into one. A caller that needs a finer split must get it from the line itself.
+//
+// The order matters and is not arbitrary:
+//
+//   - verl first, because its line carries `step:N` and the generic pattern
+//     would also match it, losing the global step and the trainer check.
+//   - megatron second, for the same reason: `iteration 128/ 500` matches the
+//     generic pattern too, and the generic form cannot report the total.
+//   - generic last, and only when nothing else claims the line.
+func ParseLine(line string) (StepLine, string, bool) {
+	if sl, seq, ok := parseVerl(line); ok {
+		return sl, seq, true
+	} else if seq != "" {
+		// The verl format claimed the line and declined it: the printing process
+		// is a rollout or task runner, not a trainer. Returning here is what keeps
+		// the generic fallback from matching the same `step:N` and counting a
+		// rollout counter as a training step -- the exact mistake pkg/steplog's
+		// IsTrainer exists to prevent.
+		return StepLine{}, "", false
+	}
+	if sl, ok := (Megatron{}).Parse(line); ok {
+		return sl, "megatron", true
+	}
+	if sl, ok := (Generic{}).Parse(line); ok {
+		return sl, "generic", true
+	}
+	return StepLine{}, "", false
+}
+
+// Verl recognises verl's trainer progress line, the dominant format on this
+// cluster:
+//
+//	(FullyAsyncTrainer pid=3073, ip=10.118.60.7) step:238 - training/global_step:238 - ...
+//
+// It delegates to pkg/logsrc, which already parses this format for the ES path,
+// and keeps its two hard-won rules: the global step is preferred over the local
+// one (an async pipeline prints both and they differ), and a line from a rollout
+// or task-runner process is not a training step (its step counter would put
+// rollout cadence into the training baseline).
+type Verl struct{}
+
+// Two counters this format prints in more than one place. Both are read from the
+// line as a whole rather than from a chosen metric set, because which set a
+// line carries depends on the trainer's verbosity.
+var (
+	// global_seqlen/mean is the sequence-length aggregate. Measured on a
+	// production line (2026-12-09, bt-hzwen-294864b5-5944): min 64, max 6.2e6,
+	// mean 2.6e6. Those values cannot be one sequence's length, so this is an
+	// aggregate over the step's global batch, but the line does not say how many
+	// ranks it was averaged over. It is reported exactly as printed.
+	reVerlSeqMean = regexp.MustCompile(`\bglobal_seqlen/mean:([0-9]+(?:\.[0-9]+)?)`)
+)
+
+func (Verl) Name() string { return "verl" }
+
+func (v Verl) Parse(line string) (StepLine, bool) {
+	sl, _, ok := parseVerl(line)
+	return sl, ok
+}
+
+// parseVerl is Parse plus the sequence key, so ParseLine can hand the caller the
+// printing process without parsing the line twice.
+//
+// A non-empty sequence with ok false means the line is verl's format and the
+// process is not a trainer: the caller must not retry it with a looser parser.
+func parseVerl(line string) (StepLine, string, bool) {
+	s, ok := logsrc.ParseVerlStep(line)
+	if !ok {
+		return StepLine{}, "", false
+	}
+	seq := fmt.Sprintf("%s/%s/%d", s.Role, s.IP, s.PID)
+	if !s.IsTrainer() {
+		return StepLine{}, seq, false
+	}
+	step := s.Step
+	if s.HasGlobal {
+		step = s.GlobalStep
+	}
+	out := StepLine{
+		Step:   step,
+		Tokens: verlTokens(line),
+		// The marker the parser consumed, so Rest is the metric block. The
+		// local step is the token to cut at: the global one is printed as
+		// training/global_step and appears after it.
+		Rest: afterMarker(line, "step:"+strconv.Itoa(s.Step)),
+	}
+	return out, seq, true
+}
+
+// verlTokens reads the step's token count from global_seqlen/mean.
+//
+// Why this field and not a sum: the trainer prints min/max/mean of the global
+// sequence lengths and no total, so mean is the only one that can stand for a
+// step's work. Why the value is not multiplied by anything: the batch size and
+// the data-parallel width the mean was taken over are in the job's config, not
+// in the line, and inventing either would make the number look more precise
+// than it is. A consumer that wants tokens per second divides by the step's
+// duration; one that wants the batch total multiplies by the width it knows.
+func verlTokens(line string) int64 {
+	m := reVerlSeqMean.FindStringSubmatch(line)
+	if m == nil {
+		return 0
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	return int64(f)
+}
+
+// Megatron recognises Megatron-LM's own iteration line:
+//
+//	iteration       12/    1000 | consumed samples: 6144 | elapsed time per
+//	iteration (ms): 812.3 | learning rate: 1.0E-06 | ...
+//
+// The line is accepted only with one of its two quantitative markers, because
+// "iteration 12/1000" alone appears in prose and in argparse dumps. Either
+// marker is enough: a format that drops the timing still reports progress.
+type Megatron struct{}
+
+var (
+	// iteration 128/ 500, with any amount of whitespace between the parts.
+	reMegatronIter = regexp.MustCompile(`\biteration\s+(\d+)\s*/\s*(\d+)`)
+)
+
+func (Megatron) Name() string { return "megatron" }
+
+func (Megatron) Parse(line string) (StepLine, bool) {
+	if !strings.Contains(line, "consumed samples") && !strings.Contains(line, "elapsed time per iteration") {
+		return StepLine{}, false
+	}
+	m := reMegatronIter.FindStringSubmatchIndex(line)
+	if m == nil {
+		return StepLine{}, false
+	}
+	step, err := strconv.Atoi(line[m[2]:m[3]])
+	if err != nil {
+		return StepLine{}, false
+	}
+	total := 0
+	if n, err := strconv.Atoi(line[m[4]:m[5]]); err == nil && n > 0 {
+		total = n
+	}
+	return StepLine{
+		Step:  step,
+		Total: total,
+		// Tokens stays zero. "consumed samples" is a cumulative counter, so a
+		// step's token count is the difference between two lines, and the
+		// sequence length it would have to be multiplied by is in the model
+		// config rather than in the line. A stateless parser can produce
+		// neither, and a running total reported as a per-step figure is exactly
+		// the kind of number a detector cannot use. See the package comment for
+		// what a caller with the config can do instead.
+		Tokens: 0,
+		Rest:   strings.TrimLeft(line[m[1]:], " |"),
+	}, true
+}
+
+// Generic is the fallback: any line that names a step, iteration or iter and
+// then a number.
+//
+//	step 128
+//	training/global_step:128
+//	Iter: 128
+//
+// The pattern is the one the caller asked for, `(step|iter|iteration)\s*[:=]?\s*(\d+)`
+// case-insensitively, with no leading word boundary: a key like
+// `training/global_step:128` has no boundary in front of the "step" and is still
+// a step line. The price is that a word that merely ends in "step" would match,
+// which no log format measured on this cluster does.
+//
+// It exists because a job whose framework Odin has never seen is otherwise
+// uncovered, and an uncovered job is indistinguishable from an idle one. What it
+// costs is precision: it has no notion of a trainer, so a rollout worker that
+// prints its own step counter is counted as a training step. That is why it runs
+// last and why the parsers above are preferred -- the formats that do declare a
+// role get to declare it first.
+type Generic struct{}
+
+var reGenericStep = regexp.MustCompile(`(?i)(step|iter|iteration)\s*[:=]?\s*(\d+)`)
+
+func (Generic) Name() string { return "generic" }
+
+func (Generic) Parse(line string) (StepLine, bool) {
+	// Strip first: a colour escape between the word and the number would
+	// otherwise break the match, and the trainers that write to a terminal leave
+	// those escapes in the file.
+	clean := logsrc.StripANSI(line)
+	m := reGenericStep.FindStringSubmatchIndex(clean)
+	if m == nil {
+		return StepLine{}, false
+	}
+	step, err := strconv.Atoi(clean[m[4]:m[5]])
+	if err != nil {
+		return StepLine{}, false
+	}
+	return StepLine{
+		Step: step,
+		Rest: strings.TrimLeft(clean[m[1]:], " :=-"),
+	}, true
+}
+
+// afterMarker returns the part of line after marker, or the whole line when the
+// marker is not found. It is an index scan, not a regular expression: it runs on
+// every recognised line of every file.
+func afterMarker(line, marker string) string {
+	i := strings.Index(line, marker)
+	if i < 0 {
+		return line
+	}
+	return strings.TrimLeft(line[i+len(marker):], " :-")
+}

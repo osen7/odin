@@ -74,7 +74,7 @@ func configKindEvents(events []*event.Event) []*event.Event {
 // read through the process root, attributed to the pod, and still there on the
 // next round without a second read.
 func TestFactSource_ConfigFacts(t *testing.T) {
-	c := newCollection("node-a", fakeConfigNode(t))
+	c := newCollection("node-a", fakeConfigNode(t), false)
 	c.refresh()
 
 	events, _, _, stats := c.snapshot()
@@ -150,7 +150,7 @@ func TestFactSource_ConfigFacts(t *testing.T) {
 
 // The counters belong on the operator's line, next to the process counters.
 func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
-	c := newCollection("node-a", fakeConfigNode(t))
+	c := newCollection("node-a", fakeConfigNode(t), false)
 	c.refresh()
 
 	rec := httptest.NewRecorder()
@@ -183,7 +183,7 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "root", "xj-home", "user", "job-1",
 		"run", ".hydra", "config.yaml"), agentHydraConfig)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	cfgs := configKindEvents(events)
 	if len(cfgs) != 11 {
@@ -220,7 +220,7 @@ func TestFactSource_ConfigMissingKeepsRankFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 	c.refresh()
 	events, _, _, stats := c.snapshot()
 

@@ -115,7 +115,7 @@ func TestFactSource_DeviceFacts(t *testing.T) {
 		tcpRow("0100000A", "C350", "0200000A", "1F90", 1001),
 	)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	// pid 100: two cards, deduplicated and in card order.
 	got := deviceEventsFor(events, 100)
@@ -224,7 +224,7 @@ func TestFactSource_DeviceFactsOverCap(t *testing.T) {
 		addFDTargets(t, dir, 3, "/dev/nvidia0")
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	if stats.GPUOwnerProcs != maxDevProcsPerRound {
 		t.Errorf("GPUOwnerProcs = %d, want the cap of %d", stats.GPUOwnerProcs, maxDevProcsPerRound)
@@ -248,7 +248,7 @@ func TestDeviceFacts_HealthzAndWire(t *testing.T) {
 	dir := addProc(t, proc, 100, envBlock("RANK=0"), podCgroup(testPodUIDSystemd), "python3\n")
 	addFDTargets(t, dir, 3, "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2")
 
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 	c.refresh()
 
 	srv := httptest.NewServer(c.routes())

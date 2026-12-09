@@ -74,6 +74,13 @@ type factSource struct {
 	// handed to the exporter keeps pointing at the previous round's maps and
 	// cannot be changed underneath a POST.
 	vm vmFacts
+
+	// logs reads the training progress out of the files the job itself writes.
+	// It is here, beside the rank and peer facts, because it is the same
+	// question answered from the same round: which process is this, and what is
+	// it doing. The difference is that a rank binding proves identity and the
+	// log proves progress, and the second one does not need an index to exist.
+	logs *logTail
 }
 
 // newFactSource roots the reads at the host's procfs, derived from -sys-root.
@@ -83,12 +90,14 @@ type factSource struct {
 // handing them /host would look for /host/4242/environ and find nothing. The
 // DaemonSet mounts the host's procfs at /host/proc, so the value is
 // <sys-root>/proc; with no flag it is the live /proc.
-func newFactSource(node, sysRoot string) *factSource {
+func newFactSource(node, sysRoot string, tailFromStart bool) *factSource {
+	procRoot := procRootFor(sysRoot)
 	return &factSource{
-		procRoot: procRootFor(sysRoot),
+		procRoot: procRoot,
 		nodeName: node,
 		maxProcs: maxFactProcsPerRound,
 		maxPeers: maxPeersPerProc,
+		logs:     newLogTail(node, procRoot, tailFromStart),
 		config:   newConfigSource(node, sysRoot),
 		vm: vmFacts{
 			users:   make(map[string]int, 8),
@@ -246,6 +255,11 @@ type factStats struct {
 	// config reads all time out" has to be as visible as "a node with no
 	// ranks".
 	Config jobconfig.DiscoverStats `json:"config"`
+
+	// Tail is the log-file read. It is in this struct for the same reason:
+	// "this node has training processes but its logs yielded no steps" is a
+	// statement an operator has to be able to make from one line.
+	Tail tailStats `json:"tail"`
 }
 
 // String renders the counters on one line for /healthz.
@@ -272,8 +286,11 @@ func (s factStats) String() string {
 	}
 	// Always present, even when zero: an operator comparing two nodes wants
 	// the same keys on both, and cfg_read_ok=0 next to pids=400 is the line
-	// that says the config read is not working on that node.
-	return line + " " + s.Config.String()
+	// that says the config read is not working on that node. The tail counters
+	// are appended for the same reason: tail_sources=0 next to pids=400 says
+	// the log read is not finding anything, which is a different fault from
+	// tail_sources=0 on an idle node.
+	return line + " " + s.Config.String() + " " + s.Tail.String()
 }
 
 // collect runs one round.
@@ -321,6 +338,15 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// the device read never has to name a process a second time and cannot
 	// disagree with the rank fact about who the process is.
 	devTargets := make([]devTarget, 0, len(bindings))
+	// tailTargets is every process whose log files this round may read. It is
+	// collected in the same pass, for the same reason: the entity a log fact is
+	// published under has to be the entity the rank fact uses, or one process
+	// becomes two subjects. The set is not capped here -- Discover bounds the
+	// process list itself and counts what it could not walk -- and it is
+	// deliberately the accelerator-or-rank set, not every identified process:
+	// a node carries thousands of processes that never print a step, and giving
+	// them a descriptor walk each is what makes a scrape expensive.
+	tailTargets := make([]tailTarget, 0, len(bindings))
 	// One account name per entity, not per process: a job runs eight ranks as
 	// the same user, and repeating the fact eight times per round is noise.
 	users := make(map[string]userFact, 8)
@@ -379,6 +405,8 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// cards its children inherited. A rank de-duplicated onto another
 		// process stays a target too, because the wrapper may be the one that
 		// opened the device before it spawned the child.
+		tailTargets = append(tailTargets, tailTarget{binding: b, entity: entity, job: jobOf(b, entity)})
+
 		if len(devTargets) < maxDevProcsPerRound {
 			devTargets = append(devTargets, devTarget{binding: b, entity: entity})
 		} else {
@@ -509,6 +537,14 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	cfgEvents, cfgStats := f.config.collect(ts, cfgTargets)
 	stats.Config = cfgStats
 	out = append(out, cfgEvents...)
+
+	// The job's own log files, read last: it is the only source here that can
+	// produce a step duration, and it is bounded per round so it never delays
+	// the read of a single /proc fact above.
+	tailEvents, tailStats := f.logs.collect(ts, tailTargets)
+	stats.Tail = tailStats
+	out = append(out, tailEvents...)
+
 	out = append(out, userEvents(ts, users, f.nodeName, &stats)...)
 
 	return out, stats
@@ -529,6 +565,19 @@ type rankCandidate struct {
 type entityRank struct {
 	entity string
 	rank   int
+}
+
+// jobOf names the job a process belongs to for the per-job bounds: the pod when
+// the cgroup carries one, the host job's entity otherwise.
+//
+// It is the same notion collect already uses to de-duplicate a rank claim (a
+// wrapper and the child it launched are one job's rank), and it is here rather
+// than inline because the log-source cap needs the same answer.
+func jobOf(b rankinfo.Binding, entity string) string {
+	if b.PodUID != "" {
+		return "pod:" + b.PodUID
+	}
+	return entity
 }
 
 // joblessScheduler reports whether b's scheduler id is a placeholder rather
