@@ -305,3 +305,52 @@ func appendFile(t *testing.T, path, body string) {
 		t.Fatal(err)
 	}
 }
+
+// Every step-derived fact read from a file must carry the pod identity the
+// Hub groups on. Namespace cannot be filled on the node -- the agent has no
+// Kubernetes client, and the standard kubelet cgroup layout names only the pod
+// UID -- so it must stay empty rather than be invented. step_span is included
+// because it is a second event derived from the same step and a consumer that
+// received only the duration without it would lose the coverage statement.
+func TestLogTailStepEventsCarryPodUIDAndNoNamespace(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	pidDir := addProc(t, proc, 4242, envBlock("RANK=0", "CUDA_VISIBLE_DEVICES=0"),
+		podCgroup(testPodUIDSystemd), "python3\n")
+	host := addLogFile(t, proc, pidDir, 4242, "/tmp/ray/logs/worker.out", trainerLine(4))
+
+	f := newFactSource("node-a", root, true)
+	if _, stats := f.collect(1000); stats.Tail.StepLines != 1 {
+		t.Fatalf("first round step lines = %d, want 1", stats.Tail.StepLines)
+	}
+
+	// Step 8 four seconds later: steps 5-7 were skipped, so this one step
+	// duration also produces the span that says it covers four steps.
+	appendFile(t, host, "\n"+trainerLine(8))
+	events, _ := f.collect(5000)
+
+	seen := map[string]bool{}
+	for _, e := range events {
+		switch e.Metric {
+		case stepmark.MetricStepDuration, logtail.MetricStepSpan, logtail.MetricStepTokens:
+			seen[e.Metric] = true
+			if e.PodUID != testPodUID {
+				t.Errorf("%s pod_uid = %q, want %q", e.Metric, e.PodUID, testPodUID)
+			}
+			if e.Namespace != "" {
+				t.Errorf("%s namespace = %q, want empty: the node cannot prove one", e.Metric, e.Namespace)
+			}
+			if e.EntityID != "pid-4242" {
+				t.Errorf("%s entity = %q, want the process entity", e.Metric, e.EntityID)
+			}
+			if e.Source != logtail.SourceName {
+				t.Errorf("%s source = %q, want %q", e.Metric, e.Source, logtail.SourceName)
+			}
+		}
+	}
+	for _, metric := range []string{stepmark.MetricStepDuration, logtail.MetricStepSpan, logtail.MetricStepTokens} {
+		if !seen[metric] {
+			t.Errorf("no %s event from the two step lines", metric)
+		}
+	}
+}

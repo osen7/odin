@@ -41,6 +41,39 @@ func stallStep(ts uint64, sid string, ms float64) *event.Event {
 	}
 }
 
+// stallLogtailStep is the same duration as cmd/odin-agent publishes from a file:
+// the entity is a pod name or pid, and the PodUID is the job identity the node
+// can prove. The sid is used as the PodUID only in tests that make the two
+// paths describe one job; a real node does not know the sid.
+func stallLogtailStep(ts uint64, podUID, entity string, pid uint32, ms float64) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindComputeUtil,
+		Source:   "logtail",
+		EntityID: entity,
+		PodUID:   podUID,
+		PID:      pid,
+		Metric:   MetricStepDuration,
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: ms},
+	}
+}
+
+// stallAgentRank is the node agent's per-round rank fact. It is the liveness
+// signal the stall detector can use when the Elasticsearch pipeline (and so
+// job.active) is off.
+func stallAgentRank(ts uint64, podUID, entity string, pid uint32, rank float64) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindConfigFact,
+		Source:   "procfs",
+		EntityID: entity,
+		PodUID:   podUID,
+		PID:      pid,
+		Metric:   "rank",
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: rank},
+	}
+}
+
 // A job with a step in its history that is still active but has logged nothing
 // for longer than the threshold is the failure this detector exists for.
 func TestTrainingStalledReportsAfterThreshold(t *testing.T) {
@@ -333,4 +366,145 @@ func TestTrainingStalledStateIsBounded(t *testing.T) {
 // sidN makes the test's job names sort predictably.
 func sidN(i int) string {
 	return fmt.Sprintf("sid-%04d", i)
+}
+
+// The node path must work with no Elasticsearch pipeline at all: the agent's
+// per-round rank fact is the evidence that the process is still alive, and the
+// absence of steps for longer than the threshold is the stall.
+func TestTrainingStalledLogtailOnlyWithAgentPresence(t *testing.T) {
+	const podUID = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b"
+	d := &TrainingStalledDetector{}
+
+	// The agent sees rank 0 and the trainer's file yields one step.
+	if got := d.Detect([]*event.Event{
+		stallAgentRank(stallBase, podUID, "pid-42", 42, 0),
+		stallLogtailStep(stallBase, podUID, "pid-42", 42, 100),
+	}, nil); len(got) != 0 {
+		t.Fatalf("a job that just stepped produced %d scene(s): %+v", len(got), got)
+	}
+
+	// Eleven minutes later the process is still there (rank fact) and no step
+	// has been read. This is the stall the file path exists to catch.
+	now := stallBase + stallMS(11*time.Minute)
+	scenes := d.Detect([]*event.Event{stallAgentRank(now, podUID, "pid-42", 42, 0)}, nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if s.Subject != podUID {
+		t.Errorf("Subject = %q, want the job's pod UID %q", s.Subject, podUID)
+	}
+	if len(s.Events) != 2 || s.Events[0].Metric != MetricStepDuration || s.Events[1].Metric != "rank" {
+		t.Errorf("evidence = %+v, want the last step then this round's rank fact", s.Events)
+	}
+	for _, want := range []string{"11m0s", "10m0s", "still active", "node agent"} {
+		if !strings.Contains(s.RootCause+s.Detail[2], want) {
+			t.Errorf("scene text does not mention %q: %q / %q", want, s.RootCause, s.Detail[2])
+		}
+	}
+
+	// A step in the next round is progress and closes the silence.
+	later := now + stallMS(time.Minute)
+	if got := d.Detect([]*event.Event{
+		stallAgentRank(later, podUID, "pid-42", 42, 0),
+		stallLogtailStep(later, podUID, "pid-42", 42, 100),
+	}, nil); len(got) != 0 {
+		t.Fatalf("a new step after the stall produced %d scene(s): %+v", len(got), got)
+	}
+}
+
+// Step events without any liveness are not a stall. The detector cannot tell a
+// dead job from a failed scrape, which is exactly why the rule needs both
+// halves and why an empty round must not panic or guess.
+func TestTrainingStalledLogtailWithoutLivenessIsSilent(t *testing.T) {
+	const podUID = "uid-a"
+	d := &TrainingStalledDetector{}
+
+	steps := []*event.Event{stallLogtailStep(stallBase, podUID, "pid-42", 42, 100)}
+	if got := d.Detect(steps, nil); len(got) != 0 {
+		t.Fatalf("a step with no liveness produced %d scene(s): %+v", len(got), got)
+	}
+	// Empty rounds in between must not erase the baseline or invent a clock.
+	if got := d.Detect(nil, nil); len(got) != 0 {
+		t.Fatalf("an empty round produced %d scene(s): %+v", len(got), got)
+	}
+	if got := d.Detect(nil, nil); len(got) != 0 {
+		t.Fatalf("a second empty round produced %d scene(s): %+v", len(got), got)
+	}
+	// Still no liveness: silence is not evidence.
+	if got := d.Detect([]*event.Event{stallLogtailStep(stallBase+stallMS(20*time.Minute), podUID, "pid-42", 42, 100)}, nil); len(got) != 0 {
+		t.Fatalf("a lone late step produced %d scene(s): %+v", len(got), got)
+	}
+}
+
+// If both collectors report one job, a step from either is progress. A lagging
+// Elasticsearch window must not turn a job that the node saw step five minutes
+// ago into a stall.
+func TestTrainingStalledProgressFromEitherProducerCounts(t *testing.T) {
+	const sid = "sid-a"
+	d := &TrainingStalledDetector{}
+	d.Detect([]*event.Event{
+		stallHeartbeat(stallBase, sid),
+		stallStep(stallBase, sid, 100),
+	}, nil)
+
+	// The ES window has no newer sample; the node read one five minutes later.
+	// The logtail event names the same job because the test gives it the sid as
+	// its PodUID, which is the only bridge the wire allows.
+	atFive := stallBase + stallMS(5*time.Minute)
+	d.Detect([]*event.Event{
+		stallHeartbeat(atFive, sid),
+		stallLogtailStep(atFive, sid, "pod-a", 7, 100),
+	}, nil)
+
+	// Ten minutes after the logtail step: exactly at the threshold, not over.
+	atFifteen := stallBase + stallMS(15*time.Minute)
+	if got := d.Detect([]*event.Event{stallHeartbeat(atFifteen, sid)}, nil); len(got) != 0 {
+		t.Fatalf("progress the node observed was ignored; got %d scene(s): %+v", len(got), got)
+	}
+	// One millisecond over is the stall, measured from the logtail step.
+	if got := d.Detect([]*event.Event{stallHeartbeat(atFifteen+1, sid)}, nil); len(got) != 1 {
+		t.Fatalf("got %d scenes after the threshold, want 1", len(got))
+	}
+}
+
+// When both reports land at the same instant, logpipe's is the better evidence:
+// it is the log line's own timestamp, not the round the file happened to be
+// read in. The stall answer is unchanged, but the retained step must be the
+// logpipe one.
+func TestTrainingStalledPrefersLogpipeEvidenceOnTie(t *testing.T) {
+	const sid = "sid-a"
+	d := &TrainingStalledDetector{}
+	d.Detect([]*event.Event{
+		stallHeartbeat(stallBase, sid),
+		stallStep(stallBase, sid, 100),
+		stallLogtailStep(stallBase, sid, "pod-a", 7, 100),
+	}, nil)
+
+	job := d.jobs[sid]
+	if job == nil || job.lastStep == nil {
+		t.Fatal("no step history for the job")
+	}
+	if job.lastStep.Source != "verl-log" {
+		t.Errorf("retained step source = %q, want verl-log on a timestamp tie", job.lastStep.Source)
+	}
+}
+
+// The agent publishes a rank fact for every ranked process on every node. The
+// stall detector must not turn that firehose into per-process state: a job with
+// no step history is the startup case it deliberately never reports, and on a
+// large cluster the bounded map would otherwise evict the jobs that do have
+// history.
+func TestTrainingStalledAgentPresenceWithoutStepsIsNotTracked(t *testing.T) {
+	d := &TrainingStalledDetector{}
+	events := make([]*event.Event, 0, maxStalledJobs+64)
+	for i := 0; i < maxStalledJobs+64; i++ {
+		events = append(events, stallAgentRank(stallBase, sidN(i), sidN(i), uint32(i+1), 0))
+	}
+	if got := d.Detect(events, nil); len(got) != 0 {
+		t.Fatalf("stepless rank facts produced %d scene(s): %+v", len(got), got)
+	}
+	if len(d.jobs) != 0 {
+		t.Fatalf("tracked jobs = %d, want 0: rank facts alone must not create state", len(d.jobs))
+	}
 }

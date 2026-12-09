@@ -195,22 +195,41 @@ func (d *StepTimeDetector) Analyze(entity string, durations []float64) []*Scene 
 	return d.analyze(entity, samples, nil)
 }
 
-// Detect implements Detector for events produced by the step producer.
+// Detect implements Detector for events produced by either step collector.
 //
-// Only compute.util / step_duration_ms / numeric events are consumed. Grouping
-// is by EntityID, because that is what the producer can name without topology:
-// a rank when the loader knows one, otherwise the process. Analyzing two ranks
-// as one series would turn their interleaved starts into a fake cadence.
+// Only compute.util / step_duration_ms / numeric events from pkg/logpipe and
+// pkg/logtail are consumed. Grouping is by stepSeriesKey: an Elasticsearch
+// event has no PodUID and keeps its sid as the key, exactly as before;
+// a logtail event carries the pod UID and is keyed by (pod UID, process), so
+// one job's file-read steps join the job dimension without merging the several
+// training processes a pod may run into one interleaved series.
+//
+// A step both collectors report at the same instant is one sample, and the
+// logpipe report wins: its timestamp is the log line's own time, while logtail
+// can only state the round it read the line in. When the two timestamps differ
+// the reports cannot be proved to be one step, so both are kept rather than
+// dropping a real sample; see preferLogpipeSteps for that limit.
 func (d *StepTimeDetector) Detect(events []*event.Event, topo *topology.Index) []*Scene {
+	// Suppress the logtail report of a step logpipe already reported. This is a
+	// pre-pass because the duplicate would otherwise become a second series
+	// with its own baseline and its own scene.
+	suppressed := preferLogpipeSteps(events)
+
 	series := make(map[string][]stepSample)
 	for _, e := range events {
-		if e == nil || e.Kind != event.KindComputeUtil || e.Metric != MetricStepDuration {
+		if e == nil || !isStepDurationEvent(e) {
 			continue
 		}
-		if e.Value.Kind != event.ValueNumeric || e.EntityID == "" {
+		// A nil map is the common case on a cluster with no Elasticsearch
+		// pipeline; avoid the lookup there.
+		if suppressed != nil && suppressed[e] {
 			continue
 		}
-		series[e.EntityID] = append(series[e.EntityID], stepSample{
+		key := stepSeriesKey(e)
+		if key == "" {
+			continue
+		}
+		series[key] = append(series[key], stepSample{
 			ms: e.Value.Numeric,
 			ts: e.TS,
 			ev: e,
@@ -528,13 +547,48 @@ func applyStepContext(s *Scene, latest *event.Event, topo *topology.Index) {
 	if topo == nil {
 		return
 	}
+
+	// The Elasticsearch path names the pod directly. The node path cannot: the
+	// cgroup carries the pod UID and the standard kubelet layout carries no pod
+	// name, and the agent has no Kubernetes client to look one up. The Hub does
+	// have the index, so resolving the UID here is what keeps the two paths'
+	// scenes equally attached to a pod.
+	var pod topology.PodKey
+	resolvedByName := false
 	if latest.PodName != "" && latest.Namespace != "" {
-		pod := topology.PodKey{Namespace: latest.Namespace, Name: latest.PodName}
-		if _, ok := topo.GetWorkloadByPod(pod); ok {
+		candidate := topology.PodKey{Namespace: latest.Namespace, Name: latest.PodName}
+		// Kept as it was: the pod is claimed only when topology knows its
+		// workload, which is the condition the ES path has always used.
+		if _, ok := topo.GetWorkloadByPod(candidate); ok {
+			pod, resolvedByName = candidate, true
 			s.Pods = []topology.PodKey{pod}
 			if rank := topo.GetRank(pod); rank >= 0 {
 				s.Ranks = []int{rank}
 			}
+		}
+	}
+	if resolvedByName {
+		// Exactly the pre-logtail path, workload lookup included, so an
+		// Elasticsearch scene cannot change shape because this branch grew a
+		// second way to name a pod.
+		for _, wl := range workloadsOfEvent(latest, topo) {
+			s.Workloads = append(s.Workloads, wl)
+		}
+		return
+	}
+	if latest.PodUID != "" {
+		if candidate, ok := topo.GetPodByUID(latest.PodUID); ok {
+			s.Pods = []topology.PodKey{candidate}
+			if rank := topo.GetRank(candidate); rank >= 0 {
+				s.Ranks = []int{rank}
+			}
+			if wl, ok := topo.GetWorkloadByPod(candidate); ok {
+				s.Workloads = append(s.Workloads, wl)
+			}
+			// Do not fall through to workloadsOfEvent: with no pod name it
+			// answers with every workload on the node, which would attribute
+			// this job's step time to unrelated jobs.
+			return
 		}
 	}
 	for _, wl := range workloadsOfEvent(latest, topo) {

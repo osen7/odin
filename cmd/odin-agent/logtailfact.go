@@ -224,8 +224,15 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 		}
 		l.stepLines++
 		// No JobID: the platform's job id is not on the node, and inventing one
-		// from the entity would make two different namespaces look like one. The
-		// entity and the pod UID are what a Hub joins on.
+		// from the entity would make two different namespaces look like one.
+		// PodUID is what the node can prove, and it is the job-scoped key the
+		// Hub's step detectors group on.
+		//
+		// Namespace stays empty by the same rule. Resolving a pod UID to a
+		// namespace needs the Kubernetes API, which this process deliberately
+		// does not have; the Hub owns that index and resolves the UID when it
+		// renders a scene. Filling the field from a guess would be worse than
+		// leaving it for the component that can prove it.
 		ctx := logtail.LineContext{
 			TS:       ts,
 			EntityID: t.entity,

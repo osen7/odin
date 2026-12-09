@@ -6,6 +6,9 @@ import (
 	"testing"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/logpipe"
+	"github.com/osen7/odin/pkg/logtail"
+	"github.com/osen7/odin/pkg/topology"
 )
 
 // flatSteps is a deterministic series: n steps all at v milliseconds.
@@ -209,12 +212,30 @@ func TestStepTimeInvalidSamplesAreIgnored(t *testing.T) {
 	}
 }
 
+// stepTimeEvent is one step duration as pkg/logpipe publishes it from
+// Elasticsearch: the entity is the platform's sid and there is no PodUID.
 func stepTimeEvent(ts uint64, entity string, ms float64) *event.Event {
 	return &event.Event{
 		TS:       ts,
 		Kind:     event.KindComputeUtil,
-		Source:   "stepmark.uprobe",
+		Source:   logpipe.SourceName,
 		EntityID: entity,
+		Metric:   MetricStepDuration,
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: ms},
+	}
+}
+
+// stepTimeLogtailEvent is the same fact as cmd/odin-agent publishes it from a
+// file on the node: the entity is a pod name or pid, and the PodUID is the only
+// job-scoped identity the node can prove.
+func stepTimeLogtailEvent(ts uint64, podUID, entity string, pid uint32, ms float64) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindComputeUtil,
+		Source:   logtail.SourceName,
+		EntityID: entity,
+		PodUID:   podUID,
+		PID:      pid,
 		Metric:   MetricStepDuration,
 		Value:    event.Value{Kind: event.ValueNumeric, Numeric: ms},
 	}
@@ -295,5 +316,243 @@ func TestStepTimeSubjectFallback(t *testing.T) {
 	}
 	if scenes[0].Subject != "step" {
 		t.Errorf("Subject = %q, want the non-empty fallback step", scenes[0].Subject)
+	}
+}
+
+// A pod can run more than one training process, and every process in it has the
+// same PodUID. Grouping by the pod UID alone would interleave their
+// start-to-start series into a cadence neither process has, so the series key
+// carries the process beside the job. One process here is flat and the other
+// has a sustained shift; exactly the shifted one may be reported.
+func TestStepTimeLogtailKeepsProcessesOfOnePodApart(t *testing.T) {
+	const podUID = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b"
+
+	var events []*event.Event
+	for i := 0; i < 40; i++ {
+		events = append(events, stepTimeLogtailEvent(uint64(1_000+i*1_000), podUID, "pid-101", 101, 100))
+	}
+	for i := 0; i < 60; i++ {
+		ms := 100.0
+		if i >= 20 {
+			ms = 200
+		}
+		events = append(events, stepTimeLogtailEvent(uint64(1_500+i*1_000), podUID, "pid-202", 202, ms))
+	}
+
+	scenes := (&StepTimeDetector{}).Detect(events, nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1 (only process 202 regressed): %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if s.ID != SceneStepRegression {
+		t.Fatalf("ID = %q, want %q", s.ID, SceneStepRegression)
+	}
+	if want := podUID + "/pid-202"; s.Subject != want {
+		t.Errorf("Subject = %q, want %q (job + process)", s.Subject, want)
+	}
+	if len(s.Events) == 0 || s.Events[0].PodUID != podUID || s.Events[0].PID != 202 {
+		t.Errorf("evidence = %+v, want an event of process 202 under the pod", s.Events)
+	}
+}
+
+// The node path has to be able to produce a jitter scene on its own: it is the
+// only step source on a cluster with no Elasticsearch. This is the same spike
+// the logpipe tests use, with the pod identity the agent attaches.
+func TestStepTimeLogtailSpikeIsJitter(t *testing.T) {
+	const podUID = "uid-a"
+	var events []*event.Event
+	for i := 0; i < 40; i++ {
+		ms := 100.0
+		if i == 20 {
+			ms = 500
+		}
+		events = append(events, stepTimeLogtailEvent(uint64(1_000+i*1_000), podUID, "pod-a", 7, ms))
+	}
+
+	scenes := (&StepTimeDetector{}).Detect(events, nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want exactly 1: %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if s.ID != SceneStepJitter {
+		t.Fatalf("ID = %q, want %q", s.ID, SceneStepJitter)
+	}
+	if want := podUID + "/pid-7"; s.Subject != want {
+		t.Errorf("Subject = %q, want %q", s.Subject, want)
+	}
+	if len(s.Events) != 1 || s.Events[0].Source != logtail.SourceName || s.Events[0].Value.Numeric != 500 {
+		t.Errorf("evidence = %+v, want the logtail 500ms event", s.Events)
+	}
+}
+
+// Two collectors can report one step. The logpipe report wins because its
+// timestamp is the line's own time, while logtail can only state the round it
+// read the line in. The fixture makes the two reports share the identity the
+// wire allows: the logtail event carries the sid as its PodUID, which is the
+// job key the logpipe event names by entity.
+func TestStepTimePrefersLogpipeForTheSameStep(t *testing.T) {
+	const (
+		sid = "sid-a"
+		ts0 = uint64(1_000)
+	)
+	build := func(logpipeSpike, logtailSpike bool) []*event.Event {
+		var events []*event.Event
+		for i := 0; i < 40; i++ {
+			lp := 100.0
+			if logpipeSpike && i == 20 {
+				lp = 500
+			}
+			lt := 100.0
+			if logtailSpike && i == 20 {
+				lt = 500
+			}
+			ts := ts0 + uint64(i*1_000)
+			events = append(events,
+				stepTimeEvent(ts, sid, lp),
+				stepTimeLogtailEvent(ts, sid, "pod-a", 7, lt),
+			)
+		}
+		return events
+	}
+
+	t.Run("logpipe wins and its spike is the scene", func(t *testing.T) {
+		scenes := (&StepTimeDetector{}).Detect(build(true, false), nil)
+		if len(scenes) != 1 {
+			t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+		}
+		if scenes[0].ID != SceneStepJitter || scenes[0].Subject != sid {
+			t.Fatalf("scene = %s/%s, want %s/%s", scenes[0].ID, scenes[0].Subject, SceneStepJitter, sid)
+		}
+		if len(scenes[0].Events) != 1 || scenes[0].Events[0].Source != logpipe.SourceName {
+			t.Errorf("evidence = %+v, want the logpipe event", scenes[0].Events)
+		}
+	})
+
+	t.Run("the logtail duplicate cannot add a second series", func(t *testing.T) {
+		// The logpipe report is flat and the logtail report spikes. If the
+		// duplicate were analyzed as its own series it would produce a jitter
+		// scene; preferring logpipe means there is nothing to report.
+		scenes := (&StepTimeDetector{}).Detect(build(false, true), nil)
+		if len(scenes) != 0 {
+			t.Fatalf("got %d scenes, want 0: the logtail duplicate was analyzed: %+v", len(scenes), scenes)
+		}
+	})
+}
+
+// The source filter is part of the contract: only the two step producers are
+// consumed. A metric that happens to share the name does not become a step.
+func TestStepTimeIgnoresUnknownSources(t *testing.T) {
+	var events []*event.Event
+	for i := 0; i < 40; i++ {
+		ms := 100.0
+		if i == 20 {
+			ms = 500
+		}
+		e := stepTimeEvent(uint64(1_000+i*1_000), "rank-0", ms)
+		e.Source = "some-other-producer"
+		events = append(events, e)
+	}
+	if scenes := (&StepTimeDetector{}).Detect(events, nil); len(scenes) != 0 {
+		t.Fatalf("an unknown source produced %d scenes, want 0: %+v", len(scenes), scenes)
+	}
+}
+
+// The agent cannot fill Namespace (it has no Kubernetes client), so a logtail
+// scene must still be attached to its pod and rank through the pod UID the Hub
+// can resolve.
+func TestStepTimeLogtailResolvesPodFromUID(t *testing.T) {
+	idx := topology.NewIndex()
+	pod := topology.PodKey{Namespace: testJob.Namespace, Name: testJob.Name + "-worker-3"}
+	idx.SetPodPlacement(pod, "node-a", 8)
+	idx.SetPodWorkload(pod, testJob)
+	idx.SetPodRank(pod, 3)
+	idx.SetPodUID("3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b", pod)
+
+	var events []*event.Event
+	for i := 0; i < 40; i++ {
+		ms := 100.0
+		if i == 20 {
+			ms = 500
+		}
+		e := stepTimeLogtailEvent(uint64(1_000+i*1_000), "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b", "pid-42", 42, ms)
+		e.NodeID = "node-a"
+		events = append(events, e)
+	}
+
+	scenes := (&StepTimeDetector{}).Detect(events, idx)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if len(s.Nodes) != 1 || s.Nodes[0] != "node-a" {
+		t.Errorf("Nodes = %v, want [node-a]", s.Nodes)
+	}
+	if len(s.Pods) != 1 || s.Pods[0] != pod {
+		t.Errorf("Pods = %v, want [%v]", s.Pods, pod)
+	}
+	if len(s.Ranks) != 1 || s.Ranks[0] != 3 {
+		t.Errorf("Ranks = %v, want [3]", s.Ranks)
+	}
+	if len(s.Workloads) != 1 || s.Workloads[0] != testJob {
+		t.Errorf("Workloads = %v, want [%v]", s.Workloads, testJob)
+	}
+}
+
+// The series key is the compatibility boundary: an Elasticsearch event has no
+// PodUID and must keep exactly the entity key it had before logtail existed;
+// a logtail event must include the process so one pod's ranks do not merge.
+func TestStepSeriesKey(t *testing.T) {
+	cases := []struct {
+		name string
+		e    *event.Event
+		want string
+	}{
+		{
+			name: "logpipe keeps the sid as the key",
+			e:    stepTimeEvent(1, "sid-a", 100),
+			want: "sid-a",
+		},
+		{
+			name: "logtail keys the job and the process",
+			e:    stepTimeLogtailEvent(1, "uid-a", "pod-a", 42, 100),
+			want: "uid-a/pid-42",
+		},
+		{
+			name: "logtail without a PID falls back to its entity",
+			e:    stepTimeLogtailEvent(1, "uid-a", "pod-a", 0, 100),
+			want: "uid-a/pod-a",
+		},
+		{
+			name: "a host job keeps its entity",
+			e:    stepTimeLogtailEvent(1, "", "host:1000:/run/job.log", 0, 100),
+			want: "host:1000:/run/job.log",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stepSeriesKey(tc.e); got != tc.want {
+				t.Errorf("stepSeriesKey = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Deduplication is scoped to one job. A logpipe event must not swallow a
+// logtail event from a different job just because the two steps share a
+// timestamp; several jobs on a cluster step at the same millisecond all the
+// time.
+func TestStepTimeDedupeDoesNotCrossJobs(t *testing.T) {
+	const ts = uint64(1_000)
+	pipe := stepTimeEvent(ts, "sid-a", 100)
+	tail := stepTimeLogtailEvent(ts, "uid-b", "pod-b", 9, 100)
+	suppressed := preferLogpipeSteps([]*event.Event{pipe, tail})
+	if suppressed[tail] {
+		t.Fatal("a logtail event of job uid-b was suppressed by job sid-a's event")
+	}
+
+	// The same event with the job key shared is a duplicate.
+	tail.PodUID = "sid-a"
+	if suppressed := preferLogpipeSteps([]*event.Event{pipe, tail}); !suppressed[tail] {
+		t.Fatal("a logtail event naming the same job was not suppressed")
 	}
 }
