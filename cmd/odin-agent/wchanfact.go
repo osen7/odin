@@ -13,15 +13,27 @@ import (
 )
 
 const (
-	// wchanMetric is the one fact this file publishes: where a ranked process's
-	// threads are asleep, summarised over the process.
+	// wchanMetric is the per-process summary of where the process's threads are
+	// asleep: "ep_poll×8,futex_wait×2".
 	//
 	// The value is text and not a number because a wait channel is a kernel
 	// symbol name, and the useful answer is a distribution rather than one
-	// quantity: "ep_poll×8,futex_wait×2" says the process is eight threads deep
-	// waiting for socket readiness and two deep on a lock, which no single
-	// number can state. See wchanText for the format.
+	// quantity. See wchanText for the format.
 	wchanMetric = "wchan"
+
+	// wchanSelfMetric is the wait channel of the process's own thread -- the
+	// one whose tid equals the pid, which is what `cat /proc/<pid>/wchan`
+	// prints and what the process itself is waiting for.
+	//
+	// It is a second fact rather than the first entry of wchanMetric because
+	// the two answer different questions and have different reliability. A
+	// training process's thread pool sits in futex_wait_queue whenever it is
+	// idle, so on a real rank the busiest channel is that pool and not the
+	// block: measured on this cluster, a stuck Ray worker reported
+	// futex_wait_queue×27,ep_poll×5 while its own thread was in ep_poll. The
+	// distribution alone therefore cannot say where the process is blocked, and
+	// the leader's answer has to travel separately for the Hub to prefer it.
+	wchanSelfMetric = "wchan_self"
 
 	// wchanCountSep separates a wait channel from its thread count: "ep_poll×8".
 	// "×" is U+00D7 and not an ASCII "x" because the latter is a legal
@@ -120,7 +132,18 @@ type wchanValue struct {
 	count int
 }
 
-// wchanEvents samples every target process and publishes one fact per process.
+// wchanSample is one process's thread state for one round.
+type wchanSample struct {
+	// values are the process's largest wait channels, at most
+	// maxWchanValuesPerProc of them.
+	values []wchanValue
+	// self is the channel the process's own thread is in, empty when that
+	// thread is running ("0"), unreadable, or was not in the sample.
+	self string
+}
+
+// wchanEvents samples every target process and publishes up to two facts per
+// process: where the process itself waits, and how its threads are spread.
 //
 // This is the layer below every other signal Odin has. GPU utilisation says the
 // cards are idle, a missing step says the job is not progressing, and neither
@@ -138,41 +161,56 @@ type wchanValue struct {
 //
 // Failures never void the round: a process that exited, a thread that vanished
 // or a wchan file the kernel will not open is a counter and a skip, and the
-// other processes are still read.
+// other processes are still read. A process whose own thread is running gets no
+// wchan_self fact and only its distribution, which is the honest answer: the
+// process was not asleep anywhere when it was read.
 func (f *factSource) wchanEvents(ts uint64, targets []wchanTarget, stats *factStats) []*event.Event {
 	stats.Wchan.Procs = len(targets)
 	var out []*event.Event
 	for _, t := range targets {
-		values, ok := f.readWchan(t.binding.PID, &stats.Wchan)
+		sample, ok := f.readWchan(t.binding.PID, &stats.Wchan)
 		if !ok {
 			// Nothing readable, or every thread running. Either way there is no
 			// wait channel to report and a fact saying "no wchan" would be
 			// indistinguishable from a process that is working.
 			continue
 		}
-		out = append(out, &event.Event{
-			TS: ts,
-			// A wait channel is process state, not configuration: it changes
-			// between scrapes by nature, and filing it as a KindConfigFact
-			// would put a runtime observation in front of the config-drift
-			// comparison that Kind exists for.
-			Kind:     event.KindProcessState,
-			Source:   "procfs",
-			EntityID: t.entity,
-			Metric:   wchanMetric,
-			NodeID:   f.nodeName,
-			PodName:  t.binding.PodName,
-			PodUID:   t.binding.PodUID,
-			PID:      t.binding.PID,
-			Value:    event.Value{Kind: event.ValueText, Text: wchanText(values)},
-		})
+		// The leader first: it is the answer the Hub prefers, and putting it
+		// first keeps a reader of /events from having to know that.
+		if sample.self != "" {
+			out = append(out, f.wchanEvent(ts, t, wchanSelfMetric, sample.self))
+		}
+		if len(sample.values) > 0 {
+			out = append(out, f.wchanEvent(ts, t, wchanMetric, wchanText(sample.values)))
+		}
 	}
 	return out
 }
 
-// readWchan samples one process's threads and returns its largest wait
-// channels, or false when no thread yielded one.
-func (f *factSource) readWchan(pid uint32, stats *wchanStats) ([]wchanValue, bool) {
+// wchanEvent is one wait-channel fact for one process.
+//
+// KindProcessState and not KindConfigFact: a wait channel is process state, not
+// configuration. It changes between scrapes by nature, and filing it as a
+// config fact would put a runtime observation in front of the config-drift
+// comparison that Kind exists for.
+func (f *factSource) wchanEvent(ts uint64, t wchanTarget, metric, value string) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindProcessState,
+		Source:   "procfs",
+		EntityID: t.entity,
+		Metric:   metric,
+		NodeID:   f.nodeName,
+		PodName:  t.binding.PodName,
+		PodUID:   t.binding.PodUID,
+		PID:      t.binding.PID,
+		Value:    event.Value{Kind: event.ValueText, Text: value},
+	}
+}
+
+// readWchan samples one process's threads and returns its own thread's channel
+// and its largest channels. ok is false when neither is available.
+func (f *factSource) readWchan(pid uint32, stats *wchanStats) (wchanSample, bool) {
 	dir := filepath.Join(f.procRoot, strconv.FormatUint(uint64(pid), 10), "task")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -180,14 +218,21 @@ func (f *factSource) readWchan(pid uint32, stats *wchanStats) ([]wchanValue, boo
 		// may not list it. One lost process: there is no per-thread state to
 		// count, so this is one failure rather than zero.
 		stats.ReadFailed++
-		return nil, false
+		return wchanSample{}, false
 	}
+
+	// The process's own thread is its thread group leader, whose tid is the
+	// pid. It is also the lowest tid in the group -- the kernel allocates tids
+	// from a counter, and the leader is created first -- so it is always inside
+	// the first maxWchanThreadsPerProc entries and costs no extra read.
+	selfTID := strconv.FormatUint(uint64(pid), 10)
 
 	tids := taskIDs(entries)
 	if len(tids) > maxWchanThreadsPerProc {
 		tids = tids[:maxWchanThreadsPerProc]
 	}
 
+	var sample wchanSample
 	counts := make(map[string]int, len(tids))
 	for _, tid := range tids {
 		raw, err := os.ReadFile(filepath.Join(dir, tid, "wchan"))
@@ -203,15 +248,20 @@ func (f *factSource) readWchan(pid uint32, stats *wchanStats) ([]wchanValue, boo
 			// "0" is the kernel saying "not asleep in a channel" -- the thread
 			// is running, or the kernel was built without the symbol table. It
 			// is not a wait channel, so it is neither a value nor a failure.
+			// The leader's "0" is recorded as "no answer" by leaving self
+			// empty, which is what makes the Hub fall back to the distribution.
 			continue
+		}
+		if tid == selfTID {
+			sample.self = name
 		}
 		counts[name]++
 		stats.Threads++
 	}
-	if len(counts) == 0 {
-		return nil, false
+	if len(counts) > 0 {
+		sample.values = topWchan(counts, maxWchanValuesPerProc)
 	}
-	return topWchan(counts, maxWchanValuesPerProc), true
+	return sample, sample.self != "" || len(sample.values) > 0
 }
 
 // taskIDs returns the numeric thread ids in ascending order.

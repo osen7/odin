@@ -502,15 +502,28 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// The wait channel is the layer below every other signal here: the cards
 	// being idle says the job is not computing, and this says what it is
 	// waiting for. It is filled from the node agent's wchan facts, which are
-	// per process and one per rank; blockedWchan reduces them to the one
-	// answer a job-level view can carry.
-	stuckWchan, stuckRanks := f.blockedWchan()
-	if stuckWchan != "" && observed > 0 {
-		notes = append(notes, itoa(stuckRanks)+" of "+itoa(observed)+" ranks blocked in "+stuckWchan)
-	} else if stuckWchan != "" {
+	// per process and one per rank; stuckWchan reduces them to the one answer a
+	// job-level view can carry, preferring each rank's own thread over the
+	// busiest thread in its pool.
+	stuckWchan, stuckRanks, mainThread := f.stuckWchan()
+	switch {
+	case stuckWchan != "" && observed > 0:
+		note := itoa(stuckRanks) + " of " + itoa(observed) + " ranks wait in " +
+			stuckWchan + " (" + wchanEvidence(mainThread) + ")"
+		// When the column reports the main thread, the distribution's answer is
+		// still worth stating: it is usually a different channel, and "why is
+		// the column not futex_wait_queue" is the first question a reader has.
+		if mainThread {
+			if extra := f.busiestThreadNote(); extra != "" {
+				note += "; " + extra
+			}
+		}
+		notes = append(notes, note)
+	case stuckWchan != "":
 		// A wchan fact whose rank fact was unreadable or unparsable: report
 		// the blocks without a denominator rather than as "1 of 0".
-		notes = append(notes, itoa(stuckRanks)+" rank(s) blocked in "+stuckWchan)
+		notes = append(notes, itoa(stuckRanks)+" rank(s) wait in "+stuckWchan+
+			" ("+wchanEvidence(mainThread)+")")
 	}
 
 	// The one rule in this file that needs history. A single round of idle
@@ -612,10 +625,12 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 	if idleStuck {
 		// The note states the evidence, not the verdict: which channel, how
-		// many ranks, and that the cards were empty for the whole run the
-		// counter measured.
+		// many ranks, where that answer came from, and that the cards were
+		// empty for the whole run the counter measured. The distribution is
+		// already on the rank note above, so it is not repeated here.
 		notes = append(notes, "cards are idle for "+itoa(st.idleStuck)+" rounds while "+
-			itoa(stuckRanks)+" rank(s) block in "+stuckWchan)
+			itoa(stuckRanks)+" rank(s) block in "+stuckWchan+
+			" ("+wchanEvidence(mainThread)+")")
 	}
 
 	// --- what is missing --------------------------------------------------

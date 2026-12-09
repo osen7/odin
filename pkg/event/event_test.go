@@ -180,3 +180,38 @@ func TestSeverity_AtLeast(t *testing.T) {
 		t.Error("warning should not be >= critical")
 	}
 }
+
+// A text-valued process.state fact that is not a process state must survive the
+// wire. The legacy upgrade exists for old producers that sent "running" as
+// text, and it used to classify every string to procstate=unknown -- which kept
+// the Kind and silently dropped the value. The node agent's thread wait channel
+// ("ep_poll×8,futex_wait×2") is exactly such a fact.
+func TestEvent_UnmarshalJSON_ProcessStateTextIsNotAlwaysProcState(t *testing.T) {
+	input := `{"ts":4000,"event_type":"process.state","source":"procfs","entity_id":"pid-100","pid":100,"metric":"wchan","value":{"kind":"text","text":"ep_poll×8,futex_wait×2"}}`
+	var e event.Event
+	if err := json.Unmarshal([]byte(input), &e); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if e.Value.Kind != event.ValueText {
+		t.Errorf("kind: got %s, want text", e.Value.Kind)
+	}
+	if got, want := e.Value.Text, "ep_poll×8,futex_wait×2"; got != want {
+		t.Errorf("text: got %q, want %q", got, want)
+	}
+}
+
+// The other half of the same rule: a legacy text that does read as a process
+// state is still upgraded, so nothing that relied on the shim changes.
+func TestEvent_UnmarshalJSON_LegacyProcessStateStillUpgraded(t *testing.T) {
+	input := `{"ts":4001,"event_type":"process.state","source":"legacy","entity_id":"pid-7","value":{"kind":"text","text":"stalled waiting"}}`
+	var e event.Event
+	if err := json.Unmarshal([]byte(input), &e); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if e.Value.Kind != event.ValueProcState {
+		t.Errorf("kind: got %s, want proc_state", e.Value.Kind)
+	}
+	if e.Value.ProcState != event.ProcStalled {
+		t.Errorf("state: got %s, want stalled", e.Value.ProcState)
+	}
+}

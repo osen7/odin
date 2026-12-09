@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -217,5 +218,96 @@ func TestWchanFacts_RoundProcessCap(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("healthz body does not carry %q:\n%s", want, body)
 		}
+	}
+}
+
+// The process's own thread is published separately from the distribution. On a
+// real rank the distribution is dominated by the idle thread pool, so a single
+// value would report the pool and hide where the process itself waits.
+func TestWchanFacts_PublishesTheMainThreadSeparately(t *testing.T) {
+	root := t.TempDir()
+	threads := map[int]string{100: "ep_poll"} // tid == pid: the process's own thread
+	for tid := 101; tid <= 131; tid++ {
+		threads[tid] = "futex_wait_queue"
+	}
+	addThreads(t, filepath.Join(root, "proc"), 100, threads)
+
+	events, stats := wchanFor(t, root, oneTarget(100))
+	if len(events) != 2 {
+		t.Fatalf("wchan events = %d, want a self fact and a distribution", len(events))
+	}
+
+	self := eventsWithMetric(events, "wchan_self")
+	if len(self) != 1 {
+		t.Fatalf("wchan_self facts = %d, want 1", len(self))
+	}
+	if got, want := self[0].Value.Text, "ep_poll"; got != want {
+		t.Errorf("wchan_self value = %q, want %q", got, want)
+	}
+	// The identity has to be the rank fact's, or the Hub files one process
+	// under two subjects.
+	if self[0].PID != 100 || self[0].PodName != "train-0" || self[0].PodUID != testPodUID || self[0].EntityID != "train-0" {
+		t.Errorf("self identity = pid %d pod %q/%q entity %q",
+			self[0].PID, self[0].PodName, self[0].PodUID, self[0].EntityID)
+	}
+	if self[0].Kind != event.KindProcessState || self[0].Value.Kind != event.ValueText {
+		t.Errorf("self fact = kind %s value %+v, want a text process.state fact", self[0].Kind, self[0].Value)
+	}
+
+	dist := eventsWithMetric(events, "wchan")
+	if len(dist) != 1 {
+		t.Fatalf("wchan facts = %d, want 1", len(dist))
+	}
+	if got, want := dist[0].Value.Text, "futex_wait_queue×31,ep_poll×1"; got != want {
+		t.Errorf("distribution = %q, want %q", got, want)
+	}
+	if stats.Wchan.Procs != 1 || stats.Wchan.Threads != 32 {
+		t.Errorf("stats = %s, want 1 process and 32 threads", stats.Wchan)
+	}
+}
+
+// A leader that is running has no wait channel, so the round publishes only the
+// distribution and the Hub falls back to it. A self fact saying "0" would be
+// read as a channel named 0.
+func TestWchanFacts_RunningMainThreadKeepsOnlyTheDistribution(t *testing.T) {
+	root := t.TempDir()
+	addThreads(t, filepath.Join(root, "proc"), 100, map[int]string{
+		100: "0", 101: "futex_wait_queue", 102: "futex_wait_queue",
+	})
+
+	events, stats := wchanFor(t, root, oneTarget(100))
+	if got := eventsWithMetric(events, "wchan_self"); len(got) != 0 {
+		t.Errorf("wchan_self facts = %d, want none for a running leader", len(got))
+	}
+	if len(events) != 1 {
+		t.Fatalf("wchan events = %d, want only the distribution", len(events))
+	}
+	if got, want := events[0].Value.Text, "futex_wait_queue×2"; got != want {
+		t.Errorf("distribution = %q, want %q", got, want)
+	}
+	if stats.Wchan.Threads != 2 || stats.Wchan.ReadFailed != 0 {
+		t.Errorf("stats = %s: a running thread is neither a value nor a failure", stats.Wchan)
+	}
+}
+
+// A leader whose wchan cannot be read is a failed read and no self fact; the
+// other threads still produce the distribution, so the round is not lost.
+func TestWchanFacts_UnreadableMainThreadKeepsOnlyTheDistribution(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	if err := os.MkdirAll(filepath.Join(proc, "100", "task", "100"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addThreads(t, proc, 100, map[int]string{101: "ep_poll"})
+
+	events, stats := wchanFor(t, root, oneTarget(100))
+	if got := eventsWithMetric(events, "wchan_self"); len(got) != 0 {
+		t.Errorf("wchan_self facts = %d, want none when the leader could not be read", len(got))
+	}
+	if len(events) != 1 || events[0].Metric != wchanMetric {
+		t.Fatalf("events = %+v, want only the distribution", events)
+	}
+	if stats.Wchan.ReadFailed != 1 {
+		t.Errorf("read_failed = %d, want the leader's failure counted", stats.Wchan.ReadFailed)
 	}
 }

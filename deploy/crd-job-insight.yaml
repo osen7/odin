@@ -194,16 +194,21 @@ spec:
                   type: integer
                   format: int64
                   description: 作业各 pid tcp_retransmits_10s 的最大值(次/秒),即最近十秒里最坏的一秒;秒级闪断的判据。没有 tcp 事实时为 -1
-                # "卡在哪":来自 agent 每轮对每个 rank 进程的 /proc/<tid>/wchan
-                # 采样。stuckWchan 是内核符号名(ep_poll / futex_wait /
-                # nfs_* / do_wait ...),不是封闭枚举;为空表示这一轮没有
-                # wchan 事实(没测到),不等于没有 rank 阻塞。
+                # "卡在哪":来自 agent 每轮对每个 rank 进程的
+                # /proc/<tid>/wchan 采样,优先用主线程(tid==pid)那条事实
+                # wchan_self:线程池空闲时全睡在 futex_wait_queue,按"线程最
+                # 多的 channel"会永远报 futex,对健康作业和卡住作业一样。
+                # 主线程采样时正在跑(值为 0)时,才退回 wchan 分布里挑。
+                # stuckWchan 是内核符号名(ep_poll / futex_wait / nfs_* /
+                # do_wait ...),不是封闭枚举;为空表示这一轮没有 wchan 事实
+                # (没测到),不等于没有 rank 阻塞。notes 里会注明这条答案
+                # 来自主线程还是最忙线程。
                 stuckWchan:
                   type: string
-                  description: 本轮最多 rank 阻塞的 wait channel(内核符号名);无数据为空
+                  description: 作业阻塞的 wait channel(内核符号名)。优先主线程 wchan_self,拿不到才退回线程分布;无数据为空
                 stuckRanks:
                   type: integer
-                  description: 报出该 wchan 的 rank 数(一个 rank 一条 wchan 事实)
+                  description: 报出该 wchan 的 rank 数(一个 rank 一条事实)
                 state:
                   type: string
                   description: healthy / degraded / stalled / failed / unknown

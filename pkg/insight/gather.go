@@ -48,6 +48,13 @@ const (
 	// so the same join attributes it.
 	metricWchan = "wchan"
 
+	// metricWchanSelf is the same process's own thread's wait channel -- the
+	// one whose tid is the pid. It is the answer the view prefers: a training
+	// process's thread pool sits in futex whenever it is idle, so the busiest
+	// channel across its threads is the pool and not the block. See
+	// jobFacts.stuckWchan.
+	metricWchanSelf = "wchan_self"
+
 	// metricSM is DCGM's SM activity per card. It is read only as a fallback
 	// for "are the cards idle": gr_engine_active is the gauge to trust (see
 	// metricGRUtil), but a cluster that exports only the SM counter still has
@@ -136,6 +143,11 @@ type jobFacts struct {
 	// per channel rather than per process because the question is job-wide:
 	// which channel most of the ranks are asleep in. See blockedWchan.
 	wchan map[string]*wchanReport
+	// wchanSelf is the same, restricted to the ranks' own threads. It is kept
+	// apart from wchan because the two carry different evidence: wchanSelf is
+	// where the process waits, wchan is where its threads wait, and the second
+	// is dominated by idle pools. See stuckWchan.
+	wchanSelf map[string]*wchanReport
 
 	// agentCards are the devices the node agent saw a process of this job hold,
 	// keyed "<node>/<device name>". They are a fallback for Cards only: the
@@ -183,6 +195,7 @@ func newJobFacts(sid string) *jobFacts {
 		agentCards: make(map[string]struct{}),
 		ioPIDs:     make(map[pidKey]struct{}),
 		wchan:      make(map[string]*wchanReport),
+		wchanSelf:  make(map[string]*wchanReport),
 	}
 }
 
@@ -405,7 +418,10 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 		// A wait channel needs no numeric value: the summary string is the
 		// fact. It is recorded per process, and the pid in the key is what
 		// keeps eight ranks from collapsing into one.
-		f.addWchanFact(e)
+		f.addWchanFact(e, f.wchan)
+
+	case metricWchanSelf:
+		f.addWchanSelfFact(e)
 
 	case metricFBUsed, metricGRUtil, metricGPUUtil, metricSM:
 		if e.Source != dcgmSourceName || e.EntityID == "" {
@@ -679,7 +695,7 @@ func (p *pidIndex) resolve(e *event.Event) (podRef, bool) {
 // fact names a device, not a process.
 func pidFact(e *event.Event) bool {
 	switch e.Metric {
-	case metricRank, metricUser, metricGPUDevice, metricWchan:
+	case metricRank, metricUser, metricGPUDevice, metricWchan, metricWchanSelf:
 		return true
 	}
 	return false

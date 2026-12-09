@@ -224,8 +224,17 @@ type JobInsightSpec struct {
 	TCPRetrans       int64 `json:"tcpRetrans"`
 	TCPRetransMax10s int64 `json:"tcpRetransMax10s"`
 
-	// StuckWchan is the kernel wait channel the most of this job's ranks are
-	// blocked in this round, and StuckRanks is how many ranks report it.
+	// StuckWchan is the kernel wait channel this job is blocked in this round:
+	// the channel each rank's own thread (the one whose tid is the pid) waits
+	// in, or -- when that is unavailable because the thread was running at the
+	// sample -- the busiest channel across its ranks' threads. StuckRanks is how
+	// many ranks report that answer.
+	//
+	// The main thread is preferred because a training process's thread pool
+	// sleeps in futex_wait_queue whenever it has no work: the busiest channel
+	// across a rank's threads is normally the pool, and it reads the same on a
+	// healthy job and a stuck one. The note says which of the two answers the
+	// view used, because they are not equally strong evidence.
 	//
 	// A wait channel is the one answer /proc gives to "stuck where": it
 	// distinguishes a rank waiting on a socket (ep_poll), on a lock

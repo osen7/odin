@@ -33,49 +33,92 @@ type wchanPair struct {
 // one whose whole thread pool is asleep behind the same lock.
 type wchanReport struct {
 	// pids are the processes that reported this channel. A process is one
-	// rank here: the node agent publishes one wchan fact per rank fact, so a
+	// rank here: the node agent publishes one fact per rank fact, so a
 	// launcher and the child it started are one entry, not two.
 	pids map[pidKey]struct{}
 	// threads is the sum of the thread counts the processes reported.
 	threads int
 }
 
-// addWchanFact records one process's wait-channel summary.
+// addWchanFact records one process's wait-channel distribution into dst.
 //
 // A malformed value is dropped part by part rather than wholesale: the fact is
 // a summary string, and one unparsable entry must not discard the readable ones
 // beside it.
-func (f *jobFacts) addWchanFact(e *event.Event) {
+func (f *jobFacts) addWchanFact(e *event.Event, dst map[string]*wchanReport) {
 	for _, p := range parseWchan(e.Value.Text) {
-		r := f.wchan[p.name]
+		r := dst[p.name]
 		if r == nil {
 			r = &wchanReport{pids: make(map[pidKey]struct{}, 4)}
-			f.wchan[p.name] = r
+			dst[p.name] = r
 		}
 		r.pids[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
 		r.threads += p.count
 	}
 }
 
-// blockedWchan returns the wait channel the most of the job's ranks report, and
-// how many ranks that is. Empty means no wchan fact reached this job -- which is
-// "not measured", not "no rank is blocked".
+// addWchanSelfFact records one process's own-thread wait channel.
 //
-// The primary key is the number of ranks, not the number of threads: a job
+// It is a bare symbol rather than "name×count", so it is parsed by
+// parseWchanSelf and lands in its own map: this is the channel the process
+// itself waits in, and it must not be mixed with the thread counts the
+// distribution carries.
+func (f *jobFacts) addWchanSelfFact(e *event.Event) {
+	name, ok := parseWchanSelf(e.Value.Text)
+	if !ok {
+		return
+	}
+	r := f.wchanSelf[name]
+	if r == nil {
+		r = &wchanReport{pids: make(map[pidKey]struct{}, 4)}
+		f.wchanSelf[name] = r
+	}
+	r.pids[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
+	r.threads++
+}
+
+// stuckWchan returns the wait channel the job's ranks are blocked in, how many
+// ranks report it, and whether the answer is the ranks' own threads rather than
+// the busiest thread across their pools.
+//
+// The main-thread answer wins whenever there is one. A training process's thread
+// pool sleeps in futex_wait_queue whenever there is no work for it, so the
+// busiest channel across a rank's threads is usually the pool, and it says the
+// same thing for a healthy job and a stuck one. The leader's channel is where
+// the process -- not its pool -- is waiting, which is the question the view
+// asks. Measured on this cluster: a stuck Ray worker reported
+// "futex_wait_queue×27,ep_poll×5" with its own thread in ep_poll, and a healthy
+// worker on another node reported "futex_wait_queue×1,hrtimer_nanosleep×1" with
+// its own thread in futex_wait_queue; only the leader's answer separates them.
+//
+// The distribution is still the fallback, not a discarded input: a leader that
+// is running ("0") exists, and then the pool's answer is the only one there is.
+// live is false in that case so the note can say which evidence it is.
+func (f *jobFacts) stuckWchan() (name string, ranks int, live bool) {
+	if name, ranks := busiestWchan(f.wchanSelf); name != "" {
+		return name, ranks, true
+	}
+	name, ranks = busiestWchan(f.wchan)
+	return name, ranks, false
+}
+
+// busiestWchan returns the channel the most processes report, and how many
+// processes that is. Empty means no fact of this kind reached the job -- which
+// is "not measured", not "no rank is blocked".
+//
+// The primary key is the number of processes, not the number of threads: a job
 // whose ranks all sit in one channel at once is a synchronised wait (a
 // collective, a barrier, a scheduler that stopped dispatching), while one rank
 // deep in a lock is a straggler. Both are worth knowing, but only the first
-// explains the whole job, and the thread total is used as the tie-break so a
-// channel one rank is 40 threads deep in still outranks one that a single
-// thread of two ranks happens to share. The name breaks the remaining tie so
-// two rounds with the same facts publish the same answer.
-func (f *jobFacts) blockedWchan() (string, int) {
-	names := make([]string, 0, len(f.wchan))
-	for name := range f.wchan {
+// explains the whole job, so the thread total is the tie-break and the name is
+// the last key -- two rounds with the same facts must publish the same answer.
+func busiestWchan(reports map[string]*wchanReport) (string, int) {
+	names := make([]string, 0, len(reports))
+	for name := range reports {
 		names = append(names, name)
 	}
 	sort.Slice(names, func(i, j int) bool {
-		a, b := f.wchan[names[i]], f.wchan[names[j]]
+		a, b := reports[names[i]], reports[names[j]]
 		if len(a.pids) != len(b.pids) {
 			return len(a.pids) > len(b.pids)
 		}
@@ -87,7 +130,33 @@ func (f *jobFacts) blockedWchan() (string, int) {
 	if len(names) == 0 {
 		return "", 0
 	}
-	return names[0], len(f.wchan[names[0]].pids)
+	return names[0], len(reports[names[0]].pids)
+}
+
+// busiestThreadNote describes the distribution's answer when it disagrees with
+// the main-thread one, e.g. "busiest thread across ranks is futex_wait_queue×217".
+//
+// It is appended to the rank note only when the view took the main-thread
+// answer, because then the two disagree and the reader is owed both: the count
+// is why the column does not say futex, and the futex total is what an operator
+// would otherwise have to guess. Empty when no distribution fact arrived.
+func (f *jobFacts) busiestThreadNote() string {
+	name, _ := busiestWchan(f.wchan)
+	if name == "" {
+		return ""
+	}
+	return "busiest thread across ranks is " + name + wchanCountSep + itoa(f.wchan[name].threads)
+}
+
+// wchanEvidence names where a wait-channel answer came from. The two are not
+// equally strong and a reader has to be able to tell them apart: the leader's
+// own channel is the process's waiting point, while the busiest thread is a
+// count over its pool and may be an idle worker pool rather than a block.
+func wchanEvidence(mainThread bool) string {
+	if mainThread {
+		return "main thread"
+	}
+	return "busiest thread"
 }
 
 // parseWchan reads the agent's summary: "ep_poll×8,futex_wait×2".
@@ -115,6 +184,28 @@ func parseWchan(text string) []wchanPair {
 	}
 	return out
 }
+
+// parseWchanSelf reads the agent's main-thread fact: one bare kernel symbol.
+//
+// "0" and "" are the agent's "no answer" and are dropped here as well as there,
+// because a Hub that stored "0" as a wait channel would report it as one. A
+// value carrying the distribution's separators is a malformed fact: a kernel
+// symbol contains neither "×" nor ",".
+func parseWchanSelf(text string) (string, bool) {
+	name := strings.TrimSpace(text)
+	if name == "" || name == wchanRunning {
+		return "", false
+	}
+	if strings.ContainsAny(name, wchanCountSep+",") {
+		return "", false
+	}
+	return name, true
+}
+
+// wchanRunning is the kernel's "this thread is not asleep in a channel". It is
+// the answer for a running thread and for a kernel built without the symbol
+// table, and it is not a wait channel.
+const wchanRunning = "0"
 
 // stuckDisplay renders the STUCK column: "ep_poll×8", or "-" when no wchan fact
 // reached the job.
