@@ -32,11 +32,14 @@ var testNow = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 // roundOpts is the knob set the fixtures share. Every zero value means "the
 // complete job", so each test states only the one thing it removes.
 type roundOpts struct {
-	world       int
-	skipRanks   map[int]bool
-	noConfig    bool
-	noSteps     bool
-	noStepIdx   bool
+	world     int
+	skipRanks map[int]bool
+	noConfig  bool
+	noSteps   bool
+	noStepIdx bool
+	// nodeStep emits the step counter the way the node publishes it: as a
+	// pod-scoped logtail fact rather than a job-scoped logpipe one.
+	nodeStep    float64
 	noTokens    bool
 	utils       []float64
 	stepAge     time.Duration
@@ -125,6 +128,11 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
 		e = add(now, event.KindComputeMem, "dcgm", device, "fb_used_bytes", number(60*1024*1024*1024))
 		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+
+		if opt.nodeStep > 0 {
+			e = add(now, event.KindComputeUtil, "logtail", pod, "step_index", number(opt.nodeStep))
+			e.PodName, e.NodeID = pod, node
+		}
 	}
 
 	// The job's own config: the only source of "how big is this job".
@@ -289,8 +297,14 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 func TestMissingConfigIsUnknownNotHealthy(t *testing.T) {
 	v := single(t, observe(t, New(Options{}), roundOpts{noConfig: true}))
 
-	if v.Spec.RanksExpected != 0 {
-		t.Errorf("ranksExpected = %d, want 0", v.Spec.RanksExpected)
+	// The world size is unreadable, so the card count stands in for it. What
+	// matters is that the substitution is announced: an expected rank count
+	// that came from the placement must not look like a configured one.
+	if v.Spec.RanksExpected != 8 {
+		t.Errorf("ranksExpected = %d, want 8 (derived from the cards held)", v.Spec.RanksExpected)
+	}
+	if !noteContains(v.Spec.Notes, "world size unknown") {
+		t.Errorf("notes = %v, want the derived-world-size disclosure", v.Spec.Notes)
 	}
 	if v.Spec.Parallelism != nil {
 		t.Errorf("parallelism = %+v, want nil", *v.Spec.Parallelism)
@@ -420,8 +434,13 @@ func TestNoStepDataIsUnknown(t *testing.T) {
 	if !noteContains(v.Spec.Notes, "no step data") {
 		t.Errorf("notes = %v, want %q", v.Spec.Notes, "no step data")
 	}
-	if v.Spec.TrainWallMS != 0 || v.Spec.WPS != -1 {
-		t.Errorf("wall/wps = %v/%v, want 0/-1", v.Spec.TrainWallMS, v.Spec.WPS)
+	// No step has completed, so there is no wall time. Zero would print as a
+	// step that took no time at all.
+	if v.Spec.TrainWallMS != -1 || v.Spec.WPS != -1 {
+		t.Errorf("wall/wps = %v/%v, want -1/-1", v.Spec.TrainWallMS, v.Spec.WPS)
+	}
+	if v.Wall != "-" {
+		t.Errorf("wall display = %q, want %q", v.Wall, "-")
 	}
 	if v.Step != "?/5000" {
 		t.Errorf("step display = %q, want ?/5000", v.Step)
@@ -583,8 +602,9 @@ func TestIOFetchLatencyAcrossPIDs(t *testing.T) {
 	if v.Spec.FetchLatP50US != 2_000 {
 		t.Errorf("fetchLatP50US = %d, want 2000 (the median, whose mean is 4000)", v.Spec.FetchLatP50US)
 	}
-	if v.Fetch != "2/400ms" {
-		t.Errorf("fetch display = %q, want 2/400ms", v.Fetch)
+	// The tilde marks the numbers as histogram bucket bounds.
+	if v.Fetch != "~2/400ms" {
+		t.Errorf("fetch display = %q, want ~2/400ms", v.Fetch)
 	}
 	if !noteContains(v.Spec.Notes, "fetch p99 = 400ms across 3 pids") {
 		t.Errorf("notes = %v, want the fetch summary", v.Spec.Notes)
@@ -727,5 +747,20 @@ func TestPIDAttributionIsPerNode(t *testing.T) {
 	}
 	if got["job-a"] != 1_000 || got["job-b"] != 900_000 {
 		t.Errorf("p99 by job = %v, want job-a=1000 job-b=900000: pid 4242 is two processes", got)
+	}
+}
+
+// A rollout-style job never prints a verl trainer line, so its only step number
+// comes from the node reading the status line out of the log. That fact is
+// keyed by the pod, not the job, and without this join the STEP column stays
+// empty for exactly the jobs that get stuck.
+func TestStepIndexFromTheNodeLogReachesTheView(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{noConfig: true, noSteps: true, nodeStep: 36}))
+
+	if v.Spec.StepLast != 36 {
+		t.Errorf("stepLast = %d, want 36", v.Spec.StepLast)
+	}
+	if v.Step != "36/?" {
+		t.Errorf("step display = %q, want 36/?", v.Step)
 	}
 }

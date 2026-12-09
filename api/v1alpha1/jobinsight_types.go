@@ -60,7 +60,7 @@ import (
 // spec.fetchLatP50US/fetchLatP99US and spec.tcpRetrans/tcpRetransMax10s.
 // +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
 // +kubebuilder:printcolumn:name="STEP",type=string,JSONPath=`.status.step`
-// +kubebuilder:printcolumn:name="WALL",type=number,JSONPath=`.spec.trainWallMS`
+// +kubebuilder:printcolumn:name="WALL",type=string,JSONPath=`.status.wall`
 // +kubebuilder:printcolumn:name="WPS",type=number,JSONPath=`.spec.wps`
 // +kubebuilder:printcolumn:name="CARDS",type=integer,JSONPath=`.spec.cards`
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu`
@@ -162,6 +162,9 @@ type JobInsightSpec struct {
 	// not the mean: one 30-second outlier (a checkpoint, a slow collective
 	// retry) moves a mean of ten samples by 50% and says nothing about the
 	// step everybody is waiting for.
+	// A negative value means no step time is known. Zero is a legitimate
+	// reading only for a job that has completed a step instantly, which no
+	// training job does, so the two cannot share a value.
 	TrainWallMS float64 `json:"trainWallMS"`
 
 	// WPS is training tokens per second, or -1 when it cannot be computed.
@@ -310,6 +313,10 @@ type JobInsightStatus struct {
 	// "-" when the eBPF probe delivered nothing for the job.
 	Fetch string `json:"fetch,omitempty"`
 	Net   string `json:"net,omitempty"`
+	// Wall is the step wall time. It is a string, not the numeric field, because
+	// "no step has completed" and "a step took zero milliseconds" are different
+	// facts and only one of them is printable as a number.
+	Wall string `json:"wall,omitempty"`
 
 	// Stuck is the wait-channel column: "ep_poll×8" when eight ranks are
 	// blocked in ep_poll, "-" when no wchan fact reached the job. The dash is

@@ -158,6 +158,7 @@ type View struct {
 	Fetch string
 	Net   string
 	Stuck string
+	Wall  string
 }
 
 // Ref identifies one object by name, for the lifecycle decisions that do not
@@ -435,18 +436,42 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, userNote)
 	}
 
+	// Cards are computed before ranks because they are also the fallback for a
+	// job whose world size was not readable.
+	cards, cardNote := f.cards(topo)
+	if cardNote != "" {
+		notes = append(notes, cardNote)
+	}
+
 	// --- ranks ------------------------------------------------------------
 	observed := len(f.ranks)
 	expected := int(f.config[jobconfig.MetricWorldSize])
+	derivedFromCards := false
+	if expected <= 0 && cards > 0 {
+		// world_size was not readable. A job that holds N cards almost always
+		// runs N ranks in these stacks, so N is a better answer than "unknown"
+		// -- as long as the reader is told it was derived, which the note does.
+		expected = cards
+		derivedFromCards = true
+	}
 	if expected < 0 {
 		expected = 0
+	}
+	if derivedFromCards {
+		notes = append(notes, "world size unknown: ranks expected is the "+itoa(cards)+
+			" card(s) the job holds, not a configured world size")
 	}
 
 	// --- parallelism ------------------------------------------------------
 	parallelism := f.parallelism(expected)
 
 	// --- progress ---------------------------------------------------------
-	wall := median(f.stepMS)
+	// -1, not 0: a job that has never completed a step has no step time, and
+	// printing 0 says "each step took no time", which is a different claim.
+	wall := -1.0
+	if len(f.stepMS) > 0 {
+		wall = median(f.stepMS)
+	}
 	stepLast := f.stepIndex // -1 when no fact carried it
 	stepTotal := int64(f.config[jobconfig.MetricTotalSteps])
 	if stepTotal < 0 {
@@ -458,10 +483,6 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 
 	// --- cards and their distribution -------------------------------------
-	cards, cardNote := f.cards(topo)
-	if cardNote != "" {
-		notes = append(notes, cardNote)
-	}
 	utils := make([]float64, 0, len(f.util))
 	for _, v := range f.util {
 		utils = append(utils, v)
@@ -744,6 +765,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		Ranks: ranksDisplay(observed, expected),
 		Step:  stepDisplay(stepLast, stepTotal),
 		GPU:   gpuDisplay(p50, p99, low, len(utils) > 0),
+		Wall:  wallDisplay(wall),
 		Fetch: fetchDisplay(fetchP50US, fetchP99US),
 		Net:   netDisplay(retrans, retransPeak, hasTCP),
 		Stuck: stuckDisplay(stuckWchan, stuckRanks),
@@ -824,7 +846,12 @@ func fetchDisplay(p50US, p99US int64) string {
 	if p50US < 0 && p99US < 0 {
 		return "-"
 	}
-	return microsDisplay(p50US) + "/" + microsDisplay(p99US) + "ms"
+	// A "~" because these are histogram bucket upper bounds, not measurements:
+	// the probe keeps sixteen buckets and the value printed is the top of the
+	// one the percentile landed in, so the true number is between the previous
+	// bucket and this one. Printing "0.65ms" alone would claim a precision the
+	// histogram does not have.
+	return "~" + microsDisplay(p50US) + "/" + microsDisplay(p99US) + "ms"
 }
 
 // netDisplay renders "retransmits/peak-per-second", or "-" when no TCP fact
@@ -966,4 +993,16 @@ func sortRefs(refs []Ref) {
 		}
 		return refs[i].Name < refs[j].Name
 	})
+}
+
+// wallDisplay renders the step wall time, or "-" when no step has completed.
+//
+// The column is a string rather than the numeric field so that "no data" is not
+// printed as zero: a zero would read as a step that took no time, and someone
+// comparing jobs would sort it to the front as the fastest one.
+func wallDisplay(ms float64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return strconv.FormatFloat(ms/1000, 'f', 1, 64) + "s"
 }

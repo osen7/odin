@@ -201,6 +201,7 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string) erro
 		status["gpu"] = v.GPU
 		status["fetch"] = v.Fetch
 		status["net"] = v.Net
+		status["wall"] = v.Wall
 		status["stuck"] = v.Stuck
 	}
 	body, err := json.Marshal(map[string]any{"status": status})

@@ -397,6 +397,19 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 	f.pods[pod] = struct{}{}
 
 	switch e.Metric {
+	case metricStepIndex:
+		// The node reads the trainer's step counter from the log file, so this
+		// fact arrives on the pod's entity rather than the job's. It is the only
+		// source of a step number for a job whose log has no verl trainer line,
+		// which is every rollout-style job on this platform.
+		v, ok := numericOf(e)
+		if !ok || v < 0 {
+			return
+		}
+		if int64(v) > f.stepIndex {
+			f.stepIndex = int64(v)
+		}
+
 	case metricRank:
 		v, ok := numericOf(e)
 		if !ok || v < 0 || math.Trunc(v) != v {
