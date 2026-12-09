@@ -12,6 +12,7 @@ import (
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/jobconfig"
 	"github.com/osen7/odin/pkg/logpipe"
+	"github.com/osen7/odin/pkg/source/ebpfio"
 	"github.com/osen7/odin/pkg/stepmark"
 	"github.com/osen7/odin/pkg/topology"
 )
@@ -39,6 +40,12 @@ const (
 	metricRank      = "rank"
 	metricUser      = "user"
 	metricGPUDevice = "gpu_device"
+
+	// ebpfIOSource is the node agent's eBPF probe (see
+	// cmd/odin-agent/ebpffact_ebpf.go). Its facts carry a pid and no pod, so
+	// they are the one family that cannot go through podIndex.resolve: the
+	// pid -> pod table below is the only join they have.
+	ebpfIOSource = "ebpf-io"
 
 	// DCGM gauge names from pkg/cluster/dcgm.go (dcgmGauges). gr_engine_active
 	// is the utilisation to trust: it reads 0.000 idle and 0.995 under load,
@@ -119,6 +126,23 @@ type jobFacts struct {
 	// the training-log pipeline, which is evidence of verl.
 	logpipeMetrics bool
 
+	// The io* fields are the job's eBPF data-path facts, kept per pid as the
+	// probe reported them. They are summarised in view, because the job-level
+	// answers are a distribution across processes, not a sum of samples.
+	ioFetchP50US []float64
+	ioFetchP99US []float64
+	// ioPIDs is the set of processes behind the read-latency facts. The note
+	// says "across N pids", and a pid is (node, pid): pids repeat across nodes.
+	ioPIDs map[pidKey]struct{}
+	// tcpRetrans is this round's retransmit delta summed over the job's pids.
+	tcpRetrans int64
+	// tcpRetrans10s is the worst one-second burst seen on any of them in the
+	// trailing ten seconds, in retransmits per second.
+	tcpRetrans10s float64
+	// hasTCP records that at least one tcp fact reached this job. It is what
+	// tells a measured zero from "the probe said nothing".
+	hasTCP bool
+
 	namespace string
 }
 
@@ -135,6 +159,7 @@ func newJobFacts(sid string) *jobFacts {
 		util:       make(map[string]float64),
 		fbUsed:     make(map[string]float64),
 		agentCards: make(map[string]struct{}),
+		ioPIDs:     make(map[pidKey]struct{}),
 	}
 }
 
@@ -146,8 +171,9 @@ func newJobFacts(sid string) *jobFacts {
 // a host job, and a host entity has no ranks and no cards to show.
 func (f *jobFacts) active() bool { return f.heartbeat || len(f.pods) > 0 }
 
-// gather turns one round's events into per-sid facts.
-func gather(events []*event.Event, topo *topology.Index) map[string]*jobFacts {
+// gather turns one round's events into per-sid facts, and reports how many
+// processes with eBPF IO/TCP facts the round could not attribute to any pod.
+func gather(events []*event.Event, topo *topology.Index) (map[string]*jobFacts, int) {
 	facts := make(map[string]*jobFacts)
 
 	// 1. Job-scoped facts. The entity is the job itself, so no join is needed.
@@ -176,8 +202,15 @@ func gather(events []*event.Event, topo *topology.Index) map[string]*jobFacts {
 	// 3. Pod-scoped facts: rank, user, device, DCGM. They are attributed only
 	// through the join; without it they stay unattributed, which is the honest
 	// outcome and is reported as a missing field by the notes.
+	//
+	// The identity facts are also the round's pid -> pod table, so this pass
+	// builds both: attributing a rank to its pod and recording that this pid
+	// ran in that pod are the same statement. The eBPF facts are held back
+	// until the table is complete, because a sample may precede the rank fact
+	// that names its process.
+	pids := newPIDIndex()
 	for _, e := range events {
-		if e == nil || jobScoped(e) {
+		if e == nil || jobScoped(e) || e.Source == ebpfIOSource {
 			continue
 		}
 		ref, ok := pods.resolve(e, topo)
@@ -189,9 +222,42 @@ func gather(events []*event.Event, topo *topology.Index) map[string]*jobFacts {
 			continue
 		}
 		f.addPodFact(e, ref.key)
+		if pidFact(e) {
+			pids.add(e, ref)
+		}
 	}
 
-	return facts
+	// 4. eBPF IO/TCP facts. They carry a pid and nothing else, so the table
+	// built above is the only attribution they can have.
+	//
+	// A pid outside the table is counted, not guessed: a DataLoader worker
+	// holds no rank, so its reads belong to a job the view cannot name. The
+	// count is surfaced in every view's notes (see Aggregator.view) because
+	// the miss is a property of the round, not of one job.
+	unattributed := make(map[pidKey]struct{})
+	for _, e := range events {
+		if e == nil || e.Source != ebpfIOSource {
+			continue
+		}
+		if e.PID == 0 {
+			// PID zero is how the probe reports a node-level quantity such as
+			// tcp_retrans_ratio. It is not a process and belongs to no job.
+			continue
+		}
+		ref, ok := pids.resolve(e)
+		if !ok {
+			unattributed[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
+			continue
+		}
+		f := facts[ref.sid]
+		if f == nil {
+			unattributed[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
+			continue
+		}
+		f.addIOFact(e)
+	}
+
+	return facts, len(unattributed)
 }
 
 // jobScoped reports whether an event's entity is a job identity rather than a
@@ -337,6 +403,83 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 	}
 }
 
+// addIOFact records one eBPF sample already attributed to this job.
+//
+// Only read latency and retransmits are read. Write latency answers a
+// different question, and tcp_retrans_ratio is node-level (PID 0) and would be
+// a node's number presented as this job's.
+func (f *jobFacts) addIOFact(e *event.Event) {
+	v, ok := numericOf(e)
+	if !ok {
+		return
+	}
+	switch e.Metric {
+	case ebpfio.MetricIOReadLatP50:
+		if v < 0 {
+			return
+		}
+		f.ioFetchP50US = append(f.ioFetchP50US, v)
+		f.ioPIDs[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
+	case ebpfio.MetricIOReadLatP99:
+		if v < 0 {
+			return
+		}
+		f.ioFetchP99US = append(f.ioFetchP99US, v)
+		f.ioPIDs[pidKey{node: e.NodeID, pid: e.PID}] = struct{}{}
+	case ebpfio.MetricTCPRetransmits:
+		f.hasTCP = true
+		// A negative delta is not a retransmission; adding it would make the
+		// sum smaller than the facts justify.
+		if v > 0 {
+			f.tcpRetrans += int64(math.Round(v))
+		}
+	case ebpfio.MetricTCPRetransmits10s:
+		f.hasTCP = true
+		if v > f.tcpRetrans10s {
+			f.tcpRetrans10s = v
+		}
+	}
+}
+
+// fetchLatency summarises this job's read latency across its pids, in
+// microseconds, and reports how many pids are behind the numbers.
+//
+// p99 is the maximum of the per-pid p99s: a training step cannot finish before
+// its slowest read, so one pid at 400ms among seven at 3ms is a 400ms problem.
+// Averaging would report 52ms and hide exactly the straggler this field exists
+// to show. p50 is the median of the per-pid p50s: the typical read has no
+// worst-case argument, and a maximum there would be the slowest process's
+// median rather than the job's.
+//
+// Both are -1 when no read-latency fact reached the job. Zero is a real
+// reading (a cached read), so it cannot double as the absent value.
+func (f *jobFacts) fetchLatency() (p50US, p99US int64, pids int) {
+	p50US, p99US = -1, -1
+	if len(f.ioFetchP99US) > 0 {
+		worst := f.ioFetchP99US[0]
+		for _, v := range f.ioFetchP99US[1:] {
+			if v > worst {
+				worst = v
+			}
+		}
+		p99US = int64(math.Round(worst))
+	}
+	if len(f.ioFetchP50US) > 0 {
+		p50US = int64(math.Round(median(f.ioFetchP50US)))
+	}
+	return p50US, p99US, len(f.ioPIDs)
+}
+
+// tcpSummary returns the job's retransmit total and its worst one-second
+// burst. ok is false when no tcp fact reached the job, which is a different
+// statement from a measured zero.
+func (f *jobFacts) tcpSummary() (total, peak int64, ok bool) {
+	if !f.hasTCP {
+		return 0, -1, false
+	}
+	return f.tcpRetrans, int64(math.Round(f.tcpRetrans10s)), true
+}
+
 // observeCommon records the coordinates every fact carries, whichever half of
 // the join produced it.
 func (f *jobFacts) observeCommon(e *event.Event) {
@@ -436,6 +579,76 @@ func (p *podIndex) sid(namespace, name string) (podRef, bool) {
 	}
 	ref, ok := p.byName[name]
 	return ref, ok
+}
+
+// pidIndex is the round's pid -> pod table.
+//
+// The eBPF probe reports one process per sample and cannot say which pod it is
+// in; the rank, user and gpu_device facts carry both halves, so they are the
+// join. It is built from this round's events only: reading /proc again here
+// would be a second, possibly disagreeing, view of the same fact.
+//
+// The key is (node, pid), not pid. A pid is unique only within one node, and
+// two nodes of one job routinely run the same pid number; keying on pid alone
+// would let the last node that reported win and attribute one process's IO to
+// the other node's job. The hub stamps every agent fact with the node it was
+// scraped from, so both halves have the coordinate already.
+type pidIndex struct {
+	byPID     map[pidKey]podRef
+	ambiguous map[pidKey]struct{}
+}
+
+type pidKey struct {
+	node string
+	pid  uint32
+}
+
+func newPIDIndex() *pidIndex {
+	return &pidIndex{
+		byPID:     make(map[pidKey]podRef),
+		ambiguous: make(map[pidKey]struct{}),
+	}
+}
+
+// add records one identity fact's pid. The first pod wins; a second, different
+// pod for the same pid makes the entry refuse to answer, because attributing
+// one job's IO to another is worse than leaving it unattributed.
+func (p *pidIndex) add(e *event.Event, ref podRef) {
+	if e.PID == 0 {
+		return
+	}
+	key := pidKey{node: e.NodeID, pid: e.PID}
+	if _, bad := p.ambiguous[key]; bad {
+		return
+	}
+	if prev, ok := p.byPID[key]; ok {
+		if prev != ref {
+			delete(p.byPID, key)
+			p.ambiguous[key] = struct{}{}
+		}
+		return
+	}
+	p.byPID[key] = ref
+}
+
+// resolve maps one pid-bearing fact to its job.
+func (p *pidIndex) resolve(e *event.Event) (podRef, bool) {
+	if e.PID == 0 {
+		return podRef{}, false
+	}
+	ref, ok := p.byPID[pidKey{node: e.NodeID, pid: e.PID}]
+	return ref, ok
+}
+
+// pidFact reports whether a pod-scoped fact carries a process identity as well
+// as a pod. Those are the facts the pid -> pod table is built from; a DCGM
+// fact names a device, not a process.
+func pidFact(e *event.Event) bool {
+	switch e.Metric {
+	case metricRank, metricUser, metricGPUDevice:
+		return true
+	}
+	return false
 }
 
 // scenesByJob attributes this round's scenes to sids.

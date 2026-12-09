@@ -96,6 +96,10 @@ func TestReconcilerLifecycle(t *testing.T) {
 	if obj.Status.Ranks != "8/8" || obj.Status.Step != "1200/5000" {
 		t.Errorf("status displays = %q %q, want 8/8 1200/5000", obj.Status.Ranks, obj.Status.Step)
 	}
+	if obj.Status.Fetch != "-" || obj.Status.Net != "-" {
+		t.Errorf("status fetch/net = %q %q, want - - (this round carried no eBPF fact)",
+			obj.Status.Fetch, obj.Status.Net)
+	}
 	if obj.Status.LastUpdate.IsZero() {
 		t.Error("status.lastUpdate is zero: the view does not say when it was computed")
 	}

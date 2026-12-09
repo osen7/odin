@@ -53,16 +53,19 @@ import (
 // +kubebuilder:printcolumn:name="USER",type=string,JSONPath=`.spec.user`
 // +kubebuilder:printcolumn:name="TYPE",type=string,JSONPath=`.spec.jobType`
 // +kubebuilder:printcolumn:name="FRAMEWORK",type=string,JSONPath=`.spec.framework`
-// RANKS, STEP and GPU are status strings because a column cannot compute
-// "31/32": CRD printer columns evaluate one JSONPath and support no
+// RANKS, STEP, GPU, FETCH and NET are status strings because a column cannot
+// compute "31/32": CRD printer columns evaluate one JSONPath and support no
 // arithmetic. The fields they render are spec.ranksObserved/ranksExpected,
-// spec.stepLast/stepTotal and spec.gpuUtilP50/gpuUtilP99/gpuLowCards.
+// spec.stepLast/stepTotal, spec.gpuUtilP50/gpuUtilP99/gpuLowCards,
+// spec.fetchLatP50US/fetchLatP99US and spec.tcpRetrans/tcpRetransMax10s.
 // +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
 // +kubebuilder:printcolumn:name="STEP",type=string,JSONPath=`.status.step`
 // +kubebuilder:printcolumn:name="WALL",type=number,JSONPath=`.spec.trainWallMS`
 // +kubebuilder:printcolumn:name="WPS",type=number,JSONPath=`.spec.wps`
 // +kubebuilder:printcolumn:name="CARDS",type=integer,JSONPath=`.spec.cards`
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu`
+// +kubebuilder:printcolumn:name="FETCH",type=string,JSONPath=`.status.fetch`
+// +kubebuilder:printcolumn:name="NET",type=string,JSONPath=`.status.net`
 // +kubebuilder:printcolumn:name="STATE",type=string,JSONPath=`.spec.state`
 // +kubebuilder:printcolumn:name="PHASE",type=string,JSONPath=`.status.phase`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
@@ -163,10 +166,26 @@ type JobInsightSpec struct {
 	WPS float64 `json:"wps"`
 
 	// FetchRatio is reserved for the fraction of each step spent waiting for
-	// data. Nothing produces it yet, so it is -1: a field that reads 0 would
-	// be read as "no time waiting for data", which is the opposite of a
-	// placeholder.
+	// data. Nothing produces it, and no latency can stand in for it: the
+	// eBPF numbers below are per-pid read times, not the share of a step's
+	// wall clock that the framework spent in its data loader. It stays -1 --
+	// a field that reads 0 would be read as "no time waiting for data", which
+	// is the opposite of a placeholder.
 	FetchRatio float64 `json:"fetchRatio"`
+
+	// FetchLatP50US and FetchLatP99US are the job's read latency across its
+	// processes, in microseconds, from the node agent's eBPF probe.
+	//
+	// P99 is the maximum of the per-pid p99s and P50 the median of the per-pid
+	// p50s. The asymmetry is deliberate: a training step cannot finish before
+	// its slowest read, so one pid at 400ms among seven at 3ms is a 400ms
+	// problem, not a 52ms average. The typical read has no such worst-case
+	// argument, so it is the median.
+	//
+	// -1 when no read-latency fact was attributed to the job; 0 is a real
+	// reading (a cached read) and cannot double as "unknown".
+	FetchLatP50US int64 `json:"fetchLatP50US"`
+	FetchLatP99US int64 `json:"fetchLatP99US"`
 
 	// Cards is how many accelerators the job holds: the sum of the scheduler's
 	// per-pod requests when the topology knows them, otherwise the number of
@@ -189,9 +208,16 @@ type JobInsightSpec struct {
 	GPUUtilP99  float64 `json:"gpuUtilP99"`
 	GPULowCards int     `json:"gpuLowCards"`
 
-	// TCPRetrans is reserved for the job's TCP retransmit count. Nothing
-	// produces it yet, so it is 0 and carries no claim.
-	TCPRetrans int64 `json:"tcpRetrans"`
+	// TCPRetrans is the sum of this round's per-pid retransmit deltas over the
+	// job's processes. TCPRetransMax10s is the largest number of
+	// retransmissions any one of them saw in a single second of the trailing
+	// ten seconds -- the one-second blip a window average hides.
+	//
+	// TCPRetrans is 0 when no retransmit fact reached the job, the same number
+	// a measured zero produces; TCPRetransMax10s is -1 in that case, and the
+	// NET column prints "-" for both, so the view can still tell them apart.
+	TCPRetrans       int64 `json:"tcpRetrans"`
+	TCPRetransMax10s int64 `json:"tcpRetransMax10s"`
 
 	// State: healthy / degraded / stalled / failed / unknown.
 	//
@@ -236,8 +262,8 @@ type JobInsightStatus struct {
 	// "finished" must not be confused with "healthy".
 	Phase string `json:"phase,omitempty"`
 
-	// Ranks, Step and GPU are the printer-column renderings of the spec
-	// numbers: "31/32", "1200/5000", "0.94/0.99/1".
+	// Ranks, Step, GPU, Fetch and Net are the printer-column renderings of the
+	// spec numbers: "31/32", "1200/5000", "0.94/0.99/1", "3/400ms", "12/7".
 	//
 	// They exist because a CRD printer column evaluates exactly one JSONPath
 	// and cannot combine two fields, and "31/32" is the reading that makes a
@@ -247,6 +273,10 @@ type JobInsightStatus struct {
 	Ranks string `json:"ranks,omitempty"`
 	Step  string `json:"step,omitempty"`
 	GPU   string `json:"gpu,omitempty"`
+	// Fetch is the read-latency pair and Net the retransmit pair. Both print
+	// "-" when the eBPF probe delivered nothing for the job.
+	Fetch string `json:"fetch,omitempty"`
+	Net   string `json:"net,omitempty"`
 }
 
 // JobInsightList contains a list of JobInsight.

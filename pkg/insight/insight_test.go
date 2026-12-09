@@ -2,6 +2,7 @@ package insight
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -92,10 +93,7 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 
 	for i := 0; i < opt.world; i++ {
 		pod := "train-" + itoa(i)
-		node := "node-a"
-		if i%2 == 1 {
-			node = "node-b"
-		}
+		node := factNode(i)
 		key := topology.PodKey{Namespace: testNS, Name: pod}
 		topo.SetPodPlacement(key, node, 1)
 		if !opt.noWorkload {
@@ -110,13 +108,13 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 
 		if !opt.skipRanks[i] {
 			e = add(now, event.KindConfigFact, "procfs", pod, metricRank, number(float64(i)))
-			e.PodName, e.NodeID = pod, node
+			e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
 		}
 		e = add(now, event.KindConfigFact, "procfs", pod, metricUser, text("alice"))
-		e.PodName, e.NodeID = pod, node
+		e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
 
 		e = add(now, event.KindConfigFact, "procfs", pod, metricGPUDevice, text("nvidia"+itoa(i)))
-		e.PodName, e.NodeID = pod, node
+		e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
 
 		device := "gpu-" + itoa(i) + "@" + node
 		util := 0.95
@@ -165,6 +163,35 @@ func number(v float64) event.Value {
 
 func text(s string) event.Value {
 	return event.Value{Kind: event.ValueText, Text: s}
+}
+
+// factPID is the pid the fixture's rank, user and device facts carry for pod i.
+// It is the only key the eBPF samples can be attributed through.
+func factPID(i int) uint32 { return uint32(1000 + i) }
+
+// factNode is where pod i runs. Pods alternate nodes so a pid collision across
+// nodes is representable.
+func factNode(i int) string {
+	if i%2 == 1 {
+		return "node-b"
+	}
+	return "node-a"
+}
+
+// ioEvent is one eBPF fact exactly as cmd/odin-agent/ebpffact_ebpf.go builds
+// it: an entity of "pid-<n>", no pod, no namespace, and the pid as the only
+// join key. NodeID is stamped by the hub on every agent fact.
+func ioEvent(pid uint32, node, metric string, v float64) *event.Event {
+	return &event.Event{
+		TS:       uint64(testNow.UnixMilli()),
+		Kind:     event.KindComputeUtil,
+		Source:   ebpfIOSource,
+		EntityID: "pid-" + strconv.FormatUint(uint64(pid), 10),
+		Metric:   metric,
+		Value:    number(v),
+		PID:      pid,
+		NodeID:   node,
+	}
 }
 
 // observe is the one-line way a test drives the aggregator.
@@ -243,7 +270,7 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 			spec.GPUUtilP50, spec.GPUUtilP99, spec.GPULowCards)
 	}
 	if spec.TCPRetrans != 0 {
-		t.Errorf("tcpRetrans = %d, want 0 (nothing produces it)", spec.TCPRetrans)
+		t.Errorf("tcpRetrans = %d, want 0 (this fixture carries no retransmit fact)", spec.TCPRetrans)
 	}
 	if spec.State != stateHealthy {
 		t.Errorf("state = %q, want healthy (notes: %v)", spec.State, spec.Notes)
@@ -531,5 +558,174 @@ func TestCardWithNoFramebuffer(t *testing.T) {
 	}
 	if v.Spec.State != stateHealthy {
 		t.Errorf("state = %q, want healthy: a note is not a verdict", v.Spec.State)
+	}
+}
+
+// Three pids, three very different read latencies. The job's p99 is the worst
+// pid's p99, not the mean: 400ms among 100ms and 200ms must read as 400ms,
+// because the step waits for the slowest read. The p50 is the median of the
+// per-pid p50s, which is 2ms and not the 4ms mean of 1/2/9.
+func TestIOFetchLatencyAcrossPIDs(t *testing.T) {
+	events, topo := buildRound(roundOpts{world: 3})
+	events = append(events,
+		ioEvent(factPID(0), factNode(0), "io_read_lat_us_p99", 100_000),
+		ioEvent(factPID(1), factNode(1), "io_read_lat_us_p99", 400_000),
+		ioEvent(factPID(2), factNode(2), "io_read_lat_us_p99", 200_000),
+		ioEvent(factPID(0), factNode(0), "io_read_lat_us_p50", 1_000),
+		ioEvent(factPID(1), factNode(1), "io_read_lat_us_p50", 2_000),
+		ioEvent(factPID(2), factNode(2), "io_read_lat_us_p50", 9_000),
+	)
+	v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
+
+	if v.Spec.FetchLatP99US != 400_000 {
+		t.Errorf("fetchLatP99US = %d, want 400000 (the max, whose mean is 233333)", v.Spec.FetchLatP99US)
+	}
+	if v.Spec.FetchLatP50US != 2_000 {
+		t.Errorf("fetchLatP50US = %d, want 2000 (the median, whose mean is 4000)", v.Spec.FetchLatP50US)
+	}
+	if v.Fetch != "2/400ms" {
+		t.Errorf("fetch display = %q, want 2/400ms", v.Fetch)
+	}
+	if !noteContains(v.Spec.Notes, "fetch p99 = 400ms across 3 pids") {
+		t.Errorf("notes = %v, want the fetch summary", v.Spec.Notes)
+	}
+}
+
+// Retransmits are additive and their peak is not: the job total is the sum of
+// the pids' deltas, and the peak is the worst single second any one pid saw.
+func TestTCPRetransmitsSumAndPeak(t *testing.T) {
+	events, topo := buildRound(roundOpts{world: 3})
+	events = append(events,
+		ioEvent(factPID(0), factNode(0), "tcp_retransmits", 5),
+		ioEvent(factPID(1), factNode(1), "tcp_retransmits", 4),
+		ioEvent(factPID(2), factNode(2), "tcp_retransmits", 3),
+		ioEvent(factPID(0), factNode(0), "tcp_retransmits_10s", 2),
+		ioEvent(factPID(1), factNode(1), "tcp_retransmits_10s", 7),
+		ioEvent(factPID(2), factNode(2), "tcp_retransmits_10s", 1),
+	)
+	v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
+
+	if v.Spec.TCPRetrans != 12 {
+		t.Errorf("tcpRetrans = %d, want 12 (5+4+3)", v.Spec.TCPRetrans)
+	}
+	if v.Spec.TCPRetransMax10s != 7 {
+		t.Errorf("tcpRetransMax10s = %d, want 7 (the worst second, not the sum 10)", v.Spec.TCPRetransMax10s)
+	}
+	if v.Net != "12/7" {
+		t.Errorf("net display = %q, want 12/7", v.Net)
+	}
+	if !noteContains(v.Spec.Notes, "tcp retransmits: 12 total, peak 7/s") {
+		t.Errorf("notes = %v, want the retransmit summary", v.Spec.Notes)
+	}
+	// This round carried no read latency; the two families are independent.
+	if v.Spec.FetchLatP99US != -1 {
+		t.Errorf("fetchLatP99US = %d, want -1: no io_read_lat_us_p99 fact arrived", v.Spec.FetchLatP99US)
+	}
+	if v.Fetch != "-" {
+		t.Errorf("fetch display = %q, want -", v.Fetch)
+	}
+}
+
+// A pid the round never saw in a rank, user or device fact has no job. It must
+// be counted and said out loud, not attributed to whichever job is nearby.
+func TestUnattributedIOPIDIsCounted(t *testing.T) {
+	events, topo := buildRound(roundOpts{world: 1})
+	events = append(events, ioEvent(4242, "node-a", "io_read_lat_us_p99", 900_000))
+
+	if _, unattributed := gather(events, topo); unattributed != 1 {
+		t.Fatalf("unattributed pids = %d, want 1", unattributed)
+	}
+
+	v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
+	if v.Spec.FetchLatP99US != -1 {
+		t.Errorf("fetchLatP99US = %d, want -1: an unattributed pid must not be guessed into the job", v.Spec.FetchLatP99US)
+	}
+	if !noteContains(v.Spec.Notes, "1 pid with eBPF io/tcp facts is missing") {
+		t.Errorf("notes = %v, want the unattributed-pid note", v.Spec.Notes)
+	}
+	if noteContains(v.Spec.Notes, "fetch p99") {
+		t.Errorf("notes = %v, want no fetch summary: nothing was attributed", v.Spec.Notes)
+	}
+}
+
+// No probe data is not a measurement of zero. The fields keep their absent
+// sentinels, both columns print "-", and no note is written: the probe is
+// optional, so its absence is not a gap in the job's view.
+func TestNoIOFactsStayAbsent(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{}))
+
+	if v.Spec.FetchLatP50US != -1 || v.Spec.FetchLatP99US != -1 {
+		t.Errorf("fetch latency = %d/%d, want -1/-1", v.Spec.FetchLatP50US, v.Spec.FetchLatP99US)
+	}
+	if v.Spec.TCPRetrans != 0 || v.Spec.TCPRetransMax10s != -1 {
+		t.Errorf("tcp = %d/%d, want 0/-1", v.Spec.TCPRetrans, v.Spec.TCPRetransMax10s)
+	}
+	if v.Fetch != "-" || v.Net != "-" {
+		t.Errorf("fetch/net = %q/%q, want -/-", v.Fetch, v.Net)
+	}
+	for _, n := range v.Spec.Notes {
+		if strings.Contains(n, "fetch") || strings.Contains(n, "tcp retransmits") {
+			t.Errorf("notes = %v, want no data-path note without data", v.Spec.Notes)
+		}
+	}
+}
+
+// FetchRatio is the share of a step's wall time spent waiting for data. A read
+// latency is not that share, and this test pins the field at -1 while a large
+// latency is present, so nobody later "fills" it with the io numbers.
+func TestFetchRatioStaysMinusOneWithIOData(t *testing.T) {
+	events, topo := buildRound(roundOpts{world: 1})
+	events = append(events,
+		ioEvent(factPID(0), factNode(0), "io_read_lat_us_p99", 400_000),
+		ioEvent(factPID(0), factNode(0), "tcp_retransmits", 3),
+	)
+	v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
+
+	if v.Spec.FetchLatP99US != 400_000 {
+		t.Fatalf("fetchLatP99US = %d, want 400000: the fixture did not reach the io aggregation", v.Spec.FetchLatP99US)
+	}
+	if v.Spec.FetchRatio != -1 {
+		t.Errorf("fetchRatio = %v, want -1: io latency is not the fraction of a step spent loading data", v.Spec.FetchRatio)
+	}
+}
+
+// A pid is unique per node, not per cluster. Two jobs on two nodes routinely
+// run the same pid number, and the 900ms read on node-b must not leak into
+// node-a's job.
+func TestPIDAttributionIsPerNode(t *testing.T) {
+	now := uint64(testNow.UnixMilli())
+	podFact := func(sid, pod, node string) *event.Event {
+		e := &event.Event{
+			TS: now, Kind: event.KindProcessState, Source: "k8s-status",
+			EntityID: sid, Metric: "pod.phase", Value: text("Running"),
+		}
+		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		return e
+	}
+	rankFact := func(pod, node string) *event.Event {
+		return &event.Event{
+			TS: now, Kind: event.KindConfigFact, Source: "procfs", EntityID: pod,
+			Metric: metricRank, Value: number(0), PID: 4242, PodName: pod,
+			NodeID: node,
+		}
+	}
+	events := []*event.Event{
+		podFact("job-a", "a-0", "node-a"),
+		podFact("job-b", "b-0", "node-b"),
+		rankFact("a-0", "node-a"),
+		rankFact("b-0", "node-b"),
+		ioEvent(4242, "node-a", "io_read_lat_us_p99", 1_000),
+		ioEvent(4242, "node-b", "io_read_lat_us_p99", 900_000),
+	}
+	round := New(Options{}).Observe(events, topology.NewIndex(), nil, testNow)
+	if len(round.Views) != 2 {
+		t.Fatalf("views = %d, want 2", len(round.Views))
+	}
+	got := make(map[string]int64, len(round.Views))
+	for _, v := range round.Views {
+		got[v.SID] = v.Spec.FetchLatP99US
+	}
+	if got["job-a"] != 1_000 || got["job-b"] != 900_000 {
+		t.Errorf("p99 by job = %v, want job-a=1000 job-b=900000: pid 4242 is two processes", got)
 	}
 }
