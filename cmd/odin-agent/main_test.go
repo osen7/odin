@@ -47,7 +47,7 @@ func fakeNode(t *testing.T) string {
 }
 
 func TestCollection_ServesBothSources(t *testing.T) {
-	c := newCollection("node-a", fakeNode(t))
+	c := newCollection("node-a", fakeNode(t), false)
 	c.refresh()
 
 	rec := httptest.NewRecorder()
@@ -110,7 +110,7 @@ func TestCollection_ServesBothSources(t *testing.T) {
 // events is correct there and must not be confused with a broken agent, which
 // is why the payload carries the read count.
 func TestCollection_EmptyNodeIsHealthy(t *testing.T) {
-	c := newCollection("cpu-only", t.TempDir())
+	c := newCollection("cpu-only", t.TempDir(), false)
 	c.refresh()
 
 	rec := httptest.NewRecorder()
@@ -144,7 +144,7 @@ func TestCollection_EmptyNodeIsHealthy(t *testing.T) {
 }
 
 func TestHealthz_BeforeFirstRead(t *testing.T) {
-	c := newCollection("node-a", t.TempDir())
+	c := newCollection("node-a", t.TempDir(), false)
 
 	rec := httptest.NewRecorder()
 	c.handleHealthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -154,7 +154,7 @@ func TestHealthz_BeforeFirstRead(t *testing.T) {
 }
 
 func TestHealthz_StuckLoop(t *testing.T) {
-	c := newCollection("node-a", t.TempDir())
+	c := newCollection("node-a", t.TempDir(), false)
 	c.refresh()
 
 	// Backdate the read past three intervals.
@@ -174,7 +174,7 @@ func TestHealthz_StuckLoop(t *testing.T) {
 // re-baselining every time.
 func TestCollection_DeltasAppearOnSecondRead(t *testing.T) {
 	root := fakeNode(t)
-	c := newCollection("node-a", root)
+	c := newCollection("node-a", root, false)
 
 	c.refresh()
 	first, _, _, _ := c.snapshot()

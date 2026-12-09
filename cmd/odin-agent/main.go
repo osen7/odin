@@ -81,6 +81,11 @@ var (
 			"is a flag rather than a constant")
 	vmInterval = flag.Duration("vm-interval", 15*time.Second,
 		"how often to export the round's bounded aggregates")
+	tailFromStart = flag.Bool("logtail-from-start", false,
+		"read every tailed log file from its first byte instead of from its "+
+			"current end. The default follows a live job; this replays the history "+
+			"a job has already written, which is what a backfill or a verification "+
+			"run needs and what a running agent should not pay 4 MiB a round for")
 )
 
 func main() {
@@ -108,7 +113,7 @@ func run() error {
 	}
 	log.Printf("odin-agent on node %s, reading every %s", node, *interval)
 
-	c := newCollection(node, *sysRoot)
+	c := newCollection(node, *sysRoot, *tailFromStart)
 
 	// The metrics store's address is a property of the cluster the agent runs
 	// in, not of the agent: the flag keeps deploy/ from naming one store for
@@ -197,12 +202,12 @@ type collection struct {
 	reads uint64
 }
 
-func newCollection(node, root string) *collection {
+func newCollection(node, root string, tailFromStart bool) *collection {
 	return &collection{
 		node:  node,
 		rdma:  source.NewRDMASourceAt(root, node),
 		proc:  source.NewProcSourceAt(root, node),
-		facts: newFactSource(node, root),
+		facts: newFactSource(node, root, tailFromStart),
 	}
 }
 

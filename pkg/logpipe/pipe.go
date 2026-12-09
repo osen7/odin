@@ -71,9 +71,8 @@ import (
 
 	"github.com/osen7/odin/pkg/cluster"
 	"github.com/osen7/odin/pkg/event"
-	"github.com/osen7/odin/pkg/metrics"
+	"github.com/osen7/odin/pkg/logtail"
 	"github.com/osen7/odin/pkg/steplog"
-	"github.com/osen7/odin/pkg/stepmark"
 )
 
 const (
@@ -84,8 +83,10 @@ const (
 	SourceName = "verl-log"
 
 	// metricStepSpan is how many steps one step-duration point covers when the
-	// trainer logs every Nth step rather than every step.
-	metricStepSpan = "step_span"
+	// trainer logs every Nth step rather than every step. The wire name is
+	// pkg/logtail's, because the file reader emits the same metric from the same
+	// lines; the alias keeps this package's own tests reading the same constant.
+	metricStepSpan = logtail.MetricStepSpan
 
 	// DefaultMaxDocs bounds one Run after the server-side filter has removed
 	// rollout output. The filter leaves only metric-bearing lines, so the
@@ -239,66 +240,31 @@ func (p *Pipe) Run(ctx context.Context, job string, sids []string, from, to time
 			skipped++
 			continue
 		}
-		ts := uint64(ms)
+		// One context per document: every event derived from this line names the
+		// same subject at the same instant.
+		ctx := logtail.LineContext{
+			TS:       uint64(ms),
+			EntityID: hit.SID,
+			JobID:    job,
+			Source:   SourceName,
+		}
 
 		// Step first: a line that reports both facts reads naturally in that
 		// order, and a consumer that stops at the step event still sees it.
+		//
+		// The event shaping itself lives in pkg/logtail, because the file reader
+		// produces the same facts from the same lines and the two must not
+		// drift. What stays here is the Elasticsearch half: which documents are
+		// selected, and the sid that keys them.
 		if p.provider != nil {
 			if m, ok := p.provider.Line(hit.Message); ok {
-				step, done := builder.Add(float64(ms), steplog.Marker{
-					Step: m.Step,
-					// SID + process, not process alone: see the package comment.
-					Process: hit.SID + "/" + m.Process,
-				})
-				// A gap can span several steps: the trainer may log every Nth
-				// step, or a line may have been lost. Emitting the raw gap as one
-				// step's time overstates it; dropping the sample leaves a job that
-				// logs every second step with no L1 signal at all -- measured on
-				// the verge job in docs/CALIBRATION.md, which reports steps 54,
-				// 56, 58 and had every duration discarded.
-				//
-				// So the duration is normalised over the span and the span itself
-				// is emitted alongside it: the trend survives, and a consumer that
-				// needs per-step resolution can see that this point covers two.
-				// Non-positive durations are malformed samples and are still
-				// dropped.
-				if done && step.Duration > 0 {
-					span := float64(step.Skipped + 1)
-					events = append(events, &event.Event{
-						TS:       ts,
-						Kind:     event.KindComputeUtil,
-						Source:   SourceName,
-						EntityID: hit.SID,
-						JobID:    job,
-						Metric:   stepmark.MetricStepDuration,
-						Value:    event.Value{Kind: event.ValueNumeric, Numeric: step.Duration / span},
-					})
-					if step.Skipped > 0 {
-						events = append(events, &event.Event{
-							TS:       ts,
-							Kind:     event.KindComputeUtil,
-							Source:   SourceName,
-							EntityID: hit.SID,
-							JobID:    job,
-							Metric:   metricStepSpan,
-							Value:    event.Value{Kind: event.ValueNumeric, Numeric: span},
-						})
-					}
-				}
+				// SID + process, not process alone: see the package comment.
+				m.Process = hit.SID + "/" + m.Process
+				events = append(events, logtail.StepEvents(ctx, m, builder)...)
 			}
 		}
 
-		for _, s := range metrics.Parse(hit.Message) {
-			events = append(events, &event.Event{
-				TS:       ts,
-				Kind:     event.KindComputeUtil,
-				Source:   SourceName,
-				EntityID: hit.SID,
-				JobID:    job,
-				Metric:   s.Name,
-				Value:    event.Value{Kind: event.ValueNumeric, Numeric: s.Value},
-			})
-		}
+		events = append(events, logtail.MetricEvents(ctx, hit.Message)...)
 	}
 
 	if skipped > 0 {

@@ -228,7 +228,7 @@ func TestProcRootFor(t *testing.T) {
 }
 
 func TestFactSource_RankAndPeerFacts(t *testing.T) {
-	c := newCollection("node-a", fakeRanksNode(t))
+	c := newCollection("node-a", fakeRanksNode(t), false)
 	c.refresh()
 
 	events, _, _, stats := c.snapshot()
@@ -336,7 +336,7 @@ func TestFactSource_PodNameIsTheEntity(t *testing.T) {
 	addProc(t, proc, 700, envBlock("RANK=5", "CUDA_VISIBLE_DEVICES=0"),
 		namedPodCgroup(testPodUIDSystemd, "train-0"), "python3\n")
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	if len(events) != 1 {
 		t.Fatalf("events = %d, want 1: %v", len(events), events)
 	}
@@ -384,7 +384,7 @@ func TestFactSource_HostJobFacts(t *testing.T) {
 		tcpRow("0100000A", "C350", "0200000A", "1F90", 5001), // -> 10.0.0.2:8080
 	)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 1 {
@@ -436,7 +436,7 @@ func TestFactSource_UnrankedHostJobStillReadsPeers(t *testing.T) {
 		tcpRow("0100000A", "C350", "0200000A", "1F90", 5001), // -> 10.0.0.2:8080
 	)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	if got := len(eventsWithMetric(events, "rank")); got != 0 {
 		t.Fatalf("rank events = %d, want 0", got)
@@ -476,7 +476,7 @@ func TestFactSource_UnrankedPodProcessStillReadsPeers(t *testing.T) {
 		tcpRow("0100000A", "C350", "0400000A", "1F90", 6001), // -> 10.0.0.4:8080
 	)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	peers := eventsWithKind(events, event.KindTransportBW)
 	if len(peers) != 1 {
@@ -514,7 +514,7 @@ func TestFactSource_UnrankedPeersShareTheProcessBudget(t *testing.T) {
 	// makes PeerRanked/PeerOnly count the read rather than the fact.
 	writeTCPTable(t, proc)
 
-	f := newFactSource("node-a", root)
+	f := newFactSource("node-a", root, false)
 	f.maxProcs = 4
 	events, stats := f.collect(1)
 
@@ -545,7 +545,7 @@ func TestFactSource_RayWorkerIsUnidentified(t *testing.T) {
 		envBlock("RANK=3", "LOCAL_RANK=3", "WORLD_SIZE=8"),
 		hostCgroup(10010), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	if len(events) != 0 {
 		t.Fatalf("emitted %d facts for an unidentifiable Ray worker", len(events))
 	}
@@ -574,7 +574,7 @@ func TestFactSource_HostJobsSeparatedByUID(t *testing.T) {
 			"python", "code/train.py", "--rank", "0")
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 2 {
 		t.Fatalf("rank events = %d, want 2", len(ranks))
@@ -607,7 +607,7 @@ func TestFactSource_PodAndHostCoexist(t *testing.T) {
 		hostCgroup(10010), "python\n", testHostCwd,
 		"python", "code/train.py", "--rank", "16")
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 2 {
 		t.Fatalf("rank events = %d, want 2", len(ranks))
@@ -634,7 +634,7 @@ func TestFactSource_MissingRankEmitsNothing(t *testing.T) {
 	addProc(t, proc, 100, envBlock("PATH=/usr/bin", "RANK="),
 		podCgroup(testPodUIDSystemd), "python3\n")
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	if len(events) != 0 {
 		t.Fatalf("emitted %d events for a process with no readable rank", len(events))
 	}
@@ -657,7 +657,7 @@ func TestFactSource_BoundOnProcesses(t *testing.T) {
 			podCgroup(testPodUIDSystemd), "python3\n")
 	}
 
-	f := newFactSource("node-a", root)
+	f := newFactSource("node-a", root, false)
 	f.maxProcs = 2
 	events, stats := f.collect(1)
 
@@ -687,7 +687,7 @@ func TestFactSource_BoundOnPeers(t *testing.T) {
 		tcpRow("0100000A", "C353", "0400000A", "238C", 1004), // 10.0.0.4
 	)
 
-	f := newFactSource("node-a", root)
+	f := newFactSource("node-a", root, false)
 	f.maxPeers = 2
 	events, stats := f.collect(1)
 
@@ -732,7 +732,7 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	if got := len(eventsWithMetric(events, "rank")); got != 2 {
 		t.Errorf("rank events = %d, want 2: the readable ranks still publish", got)
@@ -763,7 +763,7 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 // The payload is the interface the Hub reads, so the facts have to survive the
 // wire, not just the read: JSON omits a zero, and rank 0 is a zero.
 func TestEvents_ServesRankAndPeerFacts(t *testing.T) {
-	c := newCollection("node-a", fakeRanksNode(t))
+	c := newCollection("node-a", fakeRanksNode(t), false)
 	c.refresh()
 
 	srv := httptest.NewServer(c.routes())
@@ -869,7 +869,7 @@ func TestFactSource_RayWorkersShareSchedulerEntity(t *testing.T) {
 		), hostCgroup(p.uid), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 2 {
@@ -926,7 +926,7 @@ func TestFactSource_WrapperAndChildYieldOneRank(t *testing.T) {
 		tcpRow("0100000A", "C350", "0200000A", "1F90", 8001), // -> 10.0.0.2:8080
 	)
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 1 {
@@ -971,7 +971,7 @@ func TestFactSource_DedupIsScopedToEntity(t *testing.T) {
 		), hostCgroup(10010), "ray::WorkerDict\n", testHostCwd, "ray::WorkerDict")
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	ranks := eventsWithMetric(events, "rank")
 	if len(ranks) != 2 {
 		t.Fatalf("rank events = %d, want 2 (one per job)", len(ranks))
@@ -1002,7 +1002,7 @@ func TestFactSource_RayIdlePoolPublishesNoRank(t *testing.T) {
 		), hostCgroup(10010), "ray::IDLE\n", testHostCwd, "ray::IDLE")
 	}
 
-	events, stats := newFactSource("node-a", root).collect(1)
+	events, stats := newFactSource("node-a", root, false).collect(1)
 	if len(events) != 0 {
 		t.Fatalf("emitted %d facts for an idle pool: %v", len(events), events)
 	}
@@ -1030,7 +1030,7 @@ func TestFactSource_GateKeepsRanksAndAccelerators(t *testing.T) {
 	addProc(t, proc, 300, envBlockRaw("PATH=/usr/bin"),
 		podCgroup(testPodUIDSystemd), "crond\n")
 
-	events, stats := newFactSource("node-a", root).collect(1000)
+	events, stats := newFactSource("node-a", root, false).collect(1000)
 
 	if stats.GPUProcs != 2 || stats.NonGPU != 1 {
 		t.Errorf("gpu=%d nongpu=%d, want 2/1", stats.GPUProcs, stats.NonGPU)
@@ -1060,7 +1060,7 @@ func TestFactSource_EmitsOneUserFactPerEntity(t *testing.T) {
 			"USER=someone",
 		), namedPodCgroup(testPodUIDSystemd, "bt-job-0"), "python3\n")
 	}
-	events, stats := newFactSource("node-a", root).collect(1000)
+	events, stats := newFactSource("node-a", root, false).collect(1000)
 
 	var users []*event.Event
 	for _, e := range events {
