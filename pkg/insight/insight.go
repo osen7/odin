@@ -139,10 +139,13 @@ type View struct {
 	State     string
 	Spec      v1alpha1.JobInsightSpec
 
-	// Ranks, Step and GPU are the printer-column renderings of Spec.
+	// Ranks, Step, GPU, Fetch and Net are the printer-column renderings of
+	// Spec.
 	Ranks string
 	Step  string
 	GPU   string
+	Fetch string
+	Net   string
 }
 
 // Ref identifies one object by name, for the lifecycle decisions that do not
@@ -275,7 +278,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	now = now.UTC()
 	round := Round{}
 
-	facts := gather(events, topo)
+	facts, ioUnattributed := gather(events, topo)
 	bySID := scenesByJob(scenes, facts)
 
 	// A job becomes an object only when the hub has evidence it is running:
@@ -303,7 +306,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		st := a.stateFor(sid)
 		st.observe(f)
 
-		v := a.view(f, st, topo, bySID[sid], now)
+		v := a.view(f, st, topo, bySID[sid], ioUnattributed, now)
 		round.Views = append(round.Views, v)
 		seen[sid] = struct{}{}
 	}
@@ -372,8 +375,12 @@ func (a *Aggregator) absenceIsAuthoritative(facts map[string]*jobFacts) bool {
 }
 
 // view computes one job's spec.
+//
+// ioUnattributed is the round's count of pids with eBPF facts that matched no
+// pod. It is passed in rather than read from f because there is no job it
+// belongs to; see the note it produces.
 func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
-	hits []*detector.Scene, now time.Time) View {
+	hits []*detector.Scene, ioUnattributed int, now time.Time) View {
 	opt := a.opt
 	var notes []string
 
@@ -465,6 +472,33 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	if emptyCards := f.cardsWithoutFramebuffer(); emptyCards > 0 {
 		notes = append(notes, plural(emptyCards, "card holds", "cards hold")+
 			" no framebuffer while the job's other cards do")
+	}
+
+	// --- the data path ----------------------------------------------------
+	//
+	// The eBPF probe is optional: it needs CAP_BPF and a kernel with BTF, and a
+	// job is not less healthy for running where it is off. So an absent fact
+	// leaves the -1 sentinel and writes no note; only data that arrived is
+	// reported.
+	fetchP50US, fetchP99US, fetchPIDs := f.fetchLatency()
+	if fetchP99US >= 0 {
+		notes = append(notes, "fetch p99 = "+millis(fetchP99US)+" across "+
+			plural(fetchPIDs, "pid", "pids"))
+	}
+	retrans, retransPeak, hasTCP := f.tcpSummary()
+	if hasTCP {
+		notes = append(notes, "tcp retransmits: "+i64toa(retrans)+" total, peak "+
+			i64toa(retransPeak)+"/s")
+	}
+	// The pid table is a property of the round, not of this job: an
+	// unmatched sample could belong to any job whose rank facts were missing,
+	// and no job may claim it. Every view says the round lost samples rather
+	// than letting its own numbers look complete.
+	if ioUnattributed > 0 {
+		notes = append(notes, plural(ioUnattributed,
+			"pid with eBPF io/tcp facts is",
+			"pids with eBPF io/tcp facts are")+
+			" missing from this round's pid->pod table, so the samples are in no job's numbers")
 	}
 
 	// --- what the state is made of ----------------------------------------
@@ -599,18 +633,28 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			StepTotal:     stepTotal,
 			TrainWallMS:   wall,
 			WPS:           wps,
-			FetchRatio:    -1,
-			Cards:         cards,
-			GPUUtilP50:    p50,
-			GPUUtilP99:    p99,
-			GPULowCards:   low,
-			TCPRetrans:    0,
-			State:         state,
-			Notes:         notes,
+			// FetchRatio is not a latency. It is the share of a step's wall
+			// time spent waiting for data, and no fact carries the step's
+			// phases, so it stays -1. Filling it with the eBPF read latency
+			// below would be a unit error dressed as a measurement: a 400ms
+			// read is not "400ms of this 5s step went to data loading".
+			FetchRatio:       -1,
+			FetchLatP50US:    fetchP50US,
+			FetchLatP99US:    fetchP99US,
+			Cards:            cards,
+			GPUUtilP50:       p50,
+			GPUUtilP99:       p99,
+			GPULowCards:      low,
+			TCPRetrans:       retrans,
+			TCPRetransMax10s: retransPeak,
+			State:            state,
+			Notes:            notes,
 		},
 		Ranks: ranksDisplay(observed, expected),
 		Step:  stepDisplay(stepLast, stepTotal),
 		GPU:   gpuDisplay(p50, p99, low, len(utils) > 0),
+		Fetch: fetchDisplay(fetchP50US, fetchP99US),
+		Net:   netDisplay(retrans, retransPeak, hasTCP),
 	}
 }
 
@@ -680,6 +724,40 @@ func gpuDisplay(p50, p99 float64, low int, hasData bool) string {
 	}
 	return ftoa(p50) + "/" + ftoa(p99) + "/" + itoa(low)
 }
+
+// fetchDisplay renders the job's read latency as "p50/p99ms", or "-" when no
+// read-latency fact reached it. A missing half is "?" rather than 0: the probe
+// publishes the pair together, so one half alone is a partial fact, not a zero.
+func fetchDisplay(p50US, p99US int64) string {
+	if p50US < 0 && p99US < 0 {
+		return "-"
+	}
+	return microsDisplay(p50US) + "/" + microsDisplay(p99US) + "ms"
+}
+
+// netDisplay renders "retransmits/peak-per-second", or "-" when no TCP fact
+// reached the job. A measured zero prints "0/0"; no fact prints "-", because a
+// zero here would claim the network was clean.
+func netDisplay(total, peak int64, has bool) string {
+	if !has {
+		return "-"
+	}
+	return i64toa(total) + "/" + i64toa(peak)
+}
+
+// microsDisplay renders microseconds as milliseconds with no trailing zeroes:
+// 400000 -> "400", 3500 -> "3.5". The probe's unit is microseconds; a column
+// that prints "400000" is a number, not a latency anyone can read.
+func microsDisplay(us int64) string {
+	if us < 0 {
+		return "?"
+	}
+	return strconv.FormatFloat(float64(us)/1000, 'f', -1, 64)
+}
+
+// millis renders a microsecond duration as milliseconds for a note:
+// 400000 -> "400ms", 3500 -> "3.5ms".
+func millis(us int64) string { return microsDisplay(us) + "ms" }
 
 // objName normalises a sid onto an RFC 1123 subdomain, which is what an object
 // name must be.
