@@ -72,6 +72,11 @@ type tailStats struct {
 	// StepLines is how many of those lines a parser recognised, which is the
 	// only number that says whether the format is covered.
 	StepLines int64 `json:"tail_step_lines"`
+	// RolloutLines is how many of them were RolloutServerStatus reports: the
+	// subset that covers a job which has never produced a training step, and
+	// therefore the counter that says whether the blind spot is closed on this
+	// node. It is a subset of StepLines, not an addition to it.
+	RolloutLines int64 `json:"tail_rollout_lines"`
 	// Rotated counts rotations detected, Dropped counts sources a bound kept
 	// out (a job's eight, the global cap, the process cap).
 	Rotated int64 `json:"tail_rotated"`
@@ -85,9 +90,9 @@ type tailStats struct {
 // String renders the counters on one line for /healthz, in the order a round
 // produces them.
 func (s tailStats) String() string {
-	return fmt.Sprintf("tail_sources=%d tail_bytes=%d tail_lines=%d tail_step_lines=%d "+
+	return fmt.Sprintf("tail_sources=%d tail_bytes=%d tail_lines=%d tail_step_lines=%d tail_rollout_lines=%d "+
 		"tail_rotated=%d tail_dropped=%d tail_errors=%d",
-		s.Sources, s.Bytes, s.Lines, s.StepLines, s.Rotated, s.Dropped, s.Errors)
+		s.Sources, s.Bytes, s.Lines, s.StepLines, s.RolloutLines, s.Rotated, s.Dropped, s.Errors)
 }
 
 // logTail is the agent's log-file source: discovery, tailing and the step
@@ -109,9 +114,17 @@ type logTail struct {
 	tailer  *logtail.Tailer
 	builder *steplog.Builder
 
-	stepLines  int64
-	dropped    int64
-	walkFailed int64
+	// stepIndex remembers the last step counter published per job. A rollout
+	// server prints training_step once a minute, so publishing every line would
+	// make the fact stream look like steady progress; only a change is news.
+	// The map is keyed by the job identity the event is filed under, not by the
+	// line's process: 32 rollout servers print the same trainer step.
+	stepIndex map[string]int64
+
+	stepLines    int64
+	rolloutLines int64
+	dropped      int64
+	walkFailed   int64
 }
 
 // newLogTail returns a log source reading procRoot.
@@ -120,10 +133,11 @@ type logTail struct {
 // logtail.Tailer.FromStart. The default is to start at the file's current end.
 func newLogTail(node, procRoot string, fromStart bool) *logTail {
 	return &logTail{
-		node:    node,
-		root:    procRoot,
-		tailer:  &logtail.Tailer{FromStart: fromStart},
-		builder: steplog.NewBuilder(),
+		node:      node,
+		root:      procRoot,
+		tailer:    &logtail.Tailer{FromStart: fromStart},
+		builder:   steplog.NewBuilder(),
+		stepIndex: make(map[string]int64),
 	}
 }
 
@@ -242,6 +256,29 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 			PodUID:   t.binding.PodUID,
 			PID:      t.binding.PID,
 		}
+		// A RolloutServerStatus line answers "which step and how long" and
+		// nothing else. It is deliberately not fed to StepEvents: its step is
+		// reprinted once a minute and may not move at all, so two consecutive
+		// lines would manufacture a 60-second "step" and put a stuck job's
+		// cadence into the WALL column. It is not fed to TokenEvents or
+		// MetricEvents either: the line states neither.
+		if sl.Rollout != nil {
+			l.rolloutLines++
+			*out = append(*out, logtail.RolloutEvents(ctx, sl.Rollout)...)
+			key := t.job
+			if key == "" {
+				key = t.entity
+			}
+			// First sighting always publishes, even value 0: without it the Hub
+			// has no step number at all for a job that has never crossed step 0,
+			// which is the case this fact exists for. Afterwards only a change is
+			// news; see the field comment.
+			if prev, ok := l.stepIndex[key]; !ok || prev != int64(sl.Step) {
+				l.stepIndex[key] = int64(sl.Step)
+				*out = append(*out, logtail.StepIndexEvent(ctx, sl.Step)...)
+			}
+			continue
+		}
 		// The sequence key is the entity plus whatever identity the line carries:
 		// one job prints several sequences, and two trainers reporting step 238
 		// are two events, not one.
@@ -263,12 +300,13 @@ func (l *logTail) snapshot(sources int) tailStats {
 	}
 	s := l.tailer.Stats()
 	return tailStats{
-		Sources:   sources,
-		Bytes:     s.Bytes,
-		Lines:     s.Lines,
-		StepLines: l.stepLines,
-		Rotated:   s.Rotated,
-		Dropped:   l.dropped,
-		Errors:    s.Errors + l.walkFailed,
+		Sources:      sources,
+		Bytes:        s.Bytes,
+		Lines:        s.Lines,
+		StepLines:    l.stepLines,
+		RolloutLines: l.rolloutLines,
+		Rotated:      s.Rotated,
+		Dropped:      l.dropped,
+		Errors:       s.Errors + l.walkFailed,
 	}
 }
