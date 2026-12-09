@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -1014,32 +1015,37 @@ func TestFactSource_RayIdlePoolPublishesNoRank(t *testing.T) {
 	}
 }
 
-func TestFactSource_SkipsProcessesWithoutAccelerators(t *testing.T) {
+func TestFactSource_GateKeepsRanksAndAccelerators(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	// A shell-like process: a rank is not enough, it is not a training job.
+	// A launcher that claims a rank without holding a card. Measured on the
+	// infra pool: rank 0 of a 32-rank job was a Ray WorkerDict with RANK=0 and
+	// no CUDA_VISIBLE_DEVICES, and the environment-only gate dropped it.
 	addProc(t, proc, 100, envBlockRaw("PATH=/usr/bin", "RANK=7"),
 		podCgroup(testPodUIDSystemd), "bash\n")
 	// A training process in an accelerator context.
 	addProc(t, proc, 200, envBlock("RANK=1", "CUDA_VISIBLE_DEVICES=0"),
 		podCgroup(testPodUIDSystemd), "python3\n")
+	// Neither: a daemon that is not part of any job.
+	addProc(t, proc, 300, envBlockRaw("PATH=/usr/bin"),
+		podCgroup(testPodUIDSystemd), "crond\n")
 
 	events, stats := newFactSource("node-a", root).collect(1000)
 
-	if stats.GPUProcs != 1 || stats.NonGPU != 1 {
-		t.Errorf("gpu=%d nongpu=%d, want 1/1", stats.GPUProcs, stats.NonGPU)
+	if stats.GPUProcs != 2 || stats.NonGPU != 1 {
+		t.Errorf("gpu=%d nongpu=%d, want 2/1", stats.GPUProcs, stats.NonGPU)
 	}
-	var ranks []*event.Event
-	for _, e := range events {
-		if e.Metric == "rank" {
-			ranks = append(ranks, e)
-		}
+	ranks := eventsWithMetric(events, "rank")
+	if len(ranks) != 2 {
+		t.Fatalf("rank events = %d, want 2 (the rank-bearing launcher counts)", len(ranks))
 	}
-	if len(ranks) != 1 {
-		t.Fatalf("rank events = %d, want 1 (only the accelerator process)", len(ranks))
+	got := []int{}
+	for _, r := range ranks {
+		got = append(got, int(r.Value.Numeric))
 	}
-	if ranks[0].Value.Numeric != 1 {
-		t.Errorf("rank = %v, want 1", ranks[0].Value.Numeric)
+	sort.Ints(got)
+	if len(got) != 2 || got[0] != 1 || got[1] != 7 {
+		t.Errorf("ranks = %v, want [1 7]", got)
 	}
 }
 

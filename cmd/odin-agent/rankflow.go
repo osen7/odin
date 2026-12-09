@@ -329,7 +329,13 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// A node carries a few thousand other processes -- pytest runs, shells,
 		// build daemons -- and giving them a share of the per-round budget is
 		// what made a node with 819 accelerator processes drop 594 of them.
-		if !b.Accelerator {
+		// A process is relevant if it is in an accelerator context OR if it
+		// claims a rank. The second half matters because a launcher can own a
+		// rank without owning a card: measured on the infra pool, rank 0 of a
+		// 32-rank job was a Ray WorkerDict with RANK=0, WORLD_SIZE=32 and no
+		// CUDA_VISIBLE_DEVICES at all, so the environment-only gate dropped it
+		// and the job looked like it was missing a rank.
+		if !b.Accelerator && b.Rank < 0 {
 			stats.NonGPU++
 			continue
 		}
