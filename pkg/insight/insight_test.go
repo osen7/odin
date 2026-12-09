@@ -261,8 +261,8 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 	if spec.JobType != jobTypeRayJob {
 		t.Errorf("jobType = %q, want RayJob", spec.JobType)
 	}
-	if spec.Framework != "verl" {
-		t.Errorf("framework = %q, want verl (the rl.* metric is the signal)", spec.Framework)
+	if spec.Framework != "verl(orch)" {
+		t.Errorf("framework = %q, want verl on the orchestration layer", spec.Framework)
 	}
 	if got, want := strings.Join(spec.Nodes, ","), "node-a,node-b"; got != want {
 		t.Errorf("nodes = %s, want %s", got, want)
@@ -789,8 +789,15 @@ func TestStepIndexFromTheNodeLogReachesTheView(t *testing.T) {
 func TestFrameworkComesFromTheNodesEvidence(t *testing.T) {
 	v := single(t, observe(t, New(Options{}), roundOpts{frameworkFact: "megatron+sglang+verl"}))
 
-	if v.Spec.Framework != "megatron+sglang+verl" {
-		t.Errorf("framework = %q, want the evidence set", v.Spec.Framework)
+	// Layer order, outermost first: the orchestrator, then the rollout engine,
+	// then the training backend. A flat set could not show that these are not
+	// competing for one slot.
+	want := "verl(orch) sglang(rollout) megatron(train)"
+	if v.Spec.Framework != want {
+		t.Errorf("framework = %q, want %q", v.Spec.Framework, want)
+	}
+	if v.Spec.Intent != "rl-posttrain" {
+		t.Errorf("intent = %q, want rl-posttrain from verl alone", v.Spec.Intent)
 	}
 }
 

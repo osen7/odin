@@ -52,7 +52,8 @@ import (
 // +kubebuilder:printcolumn:name="SID",type=string,JSONPath=`.spec.sid`,priority=1
 // +kubebuilder:printcolumn:name="USER",type=string,JSONPath=`.spec.user`
 // +kubebuilder:printcolumn:name="TYPE",type=string,JSONPath=`.spec.jobType`
-// +kubebuilder:printcolumn:name="FRAMEWORK",type=string,JSONPath=`.spec.framework`
+// +kubebuilder:printcolumn:name="STACK",type=string,JSONPath=`.spec.framework`
+// +kubebuilder:printcolumn:name="INTENT",type=string,JSONPath=`.spec.intent`
 // RANKS, STEP, GPU, FETCH and NET are status strings because a column cannot
 // compute "31/32": CRD printer columns evaluate one JSONPath and support no
 // arithmetic. The fields they render are spec.ranksObserved/ranksExpected,
@@ -119,7 +120,15 @@ type JobInsightSpec struct {
 	// workload, pod or sid name is the owner's own claim. Neither is a
 	// guarantee -- a Megatron job named "verl-baseline" would be read as verl
 	// -- so unknown is kept for "nothing said", and the note says which.
+	// Framework is the stack with each component on the layer it occupies, for
+	// example "verl(orch) sglang(rollout) megatron(train)". The flat set it
+	// replaced read as five competing frameworks rather than one orchestrator
+	// and its parts.
 	Framework string `json:"framework,omitempty"`
+	// Intent is what the job is for, inferred from the stack and labelled as
+	// such: "agentic-rl", "rl-posttrain", "pretrain-sft", "inference". Empty
+	// when the stack says nothing.
+	Intent string `json:"intent,omitempty"`
 
 	// Namespace is where the job's pods run. The object is created there, so
 	// the person who can see the job can see its insight.

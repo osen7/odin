@@ -427,6 +427,9 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 
 	framework := f.framework(wl.Name)
+	// The intent and its evidence stay out of notes: a healthy job must not
+	// carry a note, and the INTENT column already says what the stack implies.
+	intent, _ := intentOf(framework, f.hasStep)
 	if framework == frameworkUnknown {
 		notes = append(notes, "framework unknown: no framework evidence in the process environment, its mapped objects, or the config")
 	}
@@ -739,7 +742,8 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			SID:           f.sid,
 			User:          user,
 			JobType:       jobType,
-			Framework:     framework,
+			Framework:     stackDisplay(framework),
+			Intent:        intent,
 			Namespace:     namespace,
 			Nodes:         sortedKeys(f.nodes),
 			RanksObserved: observed,
@@ -1028,4 +1032,95 @@ func joinSceneIDs(scenes []string) string {
 		ids = append(ids[:3], "+"+itoa(len(ids)-3)+" more")
 	}
 	return strings.Join(ids, ", ")
+}
+
+// stackComponent is one name a job's evidence turned up, placed on the layer it
+// actually occupies.
+//
+// The flat set was unreadable: "megatron+sglang+tokenflow+uni-agent+verl" reads
+// like five frameworks competing for one slot, and a reader has to know the
+// ecosystem to see that it is one orchestrator, two of its pluggable backends, an
+// agent layer on top and a cache plugin underneath. The layer is the part that
+// makes the list mean something.
+type stackComponent struct {
+	Name string
+	Role string
+	// Rank orders the display from the outermost layer inward. It is the same
+	// order in every job, so two jobs can be compared by eye.
+	Rank int
+}
+
+var stackRegistry = map[string]stackComponent{
+	"uni-agent":          {Role: "agent", Rank: 0},
+	"verl":               {Role: "orch", Rank: 1},
+	"deepspeed":          {Role: "orch", Rank: 1},
+	"torchrun":           {Role: "orch", Rank: 1},
+	"sglang":             {Role: "rollout", Rank: 2},
+	"vllm":               {Role: "rollout", Rank: 2},
+	"tokenflow":          {Role: "kv", Rank: 3},
+	"megatron":           {Role: "train", Rank: 4},
+	"transformer_engine": {Role: "kernel", Rank: 5},
+}
+
+// stackDisplay renders the evidence set as "layer(role)" in stack order.
+//
+// A name the registry does not know is printed without a role rather than
+// dropped: an unknown stack is information, and hiding it would make the column
+// claim the job runs nothing but the parts we recognise.
+func stackDisplay(set string) string {
+	if set == "" || set == frameworkUnknown {
+		return set
+	}
+	parts := strings.Split(set, "+")
+	known := make([]stackComponent, 0, len(parts))
+	unknown := make([]string, 0, len(parts))
+	for _, name := range parts {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if c, ok := stackRegistry[name]; ok {
+			c.Name = name
+			known = append(known, c)
+		} else {
+			unknown = append(unknown, name)
+		}
+	}
+	sort.SliceStable(known, func(i, j int) bool {
+		if known[i].Rank != known[j].Rank {
+			return known[i].Rank < known[j].Rank
+		}
+		return known[i].Name < known[j].Name
+	})
+	out := make([]string, 0, len(known)+len(unknown))
+	for _, c := range known {
+		out = append(out, c.Name+"("+c.Role+")")
+	}
+	for _, name := range unknown {
+		out = append(out, name)
+	}
+	return strings.Join(out, " ")
+}
+
+// intentOf states what the job is for, from what the stack contains.
+//
+// The vocabulary is deliberately small and every case names its evidence in a
+// note, because "this job is doing agentic RL" is a claim about intent and the
+// only thing we can see is which pieces it loaded.
+func intentOf(set string, hasSteps bool) (string, string) {
+	has := func(name string) bool {
+		return strings.Contains("+"+set+"+", "+"+name+"+")
+	}
+	switch {
+	case has("uni-agent") && has("verl"):
+		return "agentic-rl", "intent from the stack: verl orchestrating with the uni-agent layer on top"
+	case has("verl"):
+		return "rl-posttrain", "intent from the stack: verl is the orchestrator"
+	case (has("vllm") || has("sglang")) && !has("megatron") && !has("deepspeed") && !hasSteps:
+		return "inference", "intent from the stack: a serving engine with no training backend and no step data"
+	case has("megatron") || has("deepspeed") || has("torchrun"):
+		return "pretrain-sft", "intent from the stack: a training backend with no RL orchestrator"
+	default:
+		return "", ""
+	}
 }

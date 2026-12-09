@@ -51,9 +51,12 @@ spec:
         - name: TYPE
           type: string
           jsonPath: .spec.jobType
-        - name: FRAMEWORK
+        - name: STACK
           type: string
           jsonPath: .spec.framework
+        - name: INTENT
+          type: string
+          jsonPath: .spec.intent
         - name: RANKS
           type: string
           jsonPath: .status.ranks
@@ -112,6 +115,9 @@ spec:
                 jobType:
                   type: string
                   description: RayJob / PyTorchJob / unknown(RayCluster 归到 RayJob)
+                intent:
+                  type: string
+                  description: 从技术栈推断的作业意图;栈里看不出来就是空
                 framework:
                   type: string
                   description: verl / megatron / torchrun / deepspeed / unknown,无法判定时为 unknown
