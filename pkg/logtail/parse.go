@@ -245,7 +245,17 @@ func (Megatron) Parse(line string) (StepLine, bool) {
 // role get to declare it first.
 type Generic struct{}
 
-var reGenericStep = regexp.MustCompile(`(?i)(step|iter|iteration)\s*[:=]?\s*(\d+)`)
+// Two patterns, not one, because the same suffix means different things.
+//
+// global_step is a training counter wherever it appears, including inside
+// "training/global_step:128". A bare step/iter token only counts at the start of
+// a word: "training_step=0" is a rollout status field that was measured on a real
+// node, printed once a minute, and a word-boundary rule is what tells it apart
+// from a trainer's own counter.
+var (
+	reGlobalStep  = regexp.MustCompile(`(?i)global_step\s*[:=]?\s*(\d+)`)
+	reGenericStep = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])(step|iter|iteration)\s*[:=]?\s*(\d+)`)
+)
 
 func (Generic) Name() string { return "generic" }
 
@@ -254,6 +264,11 @@ func (Generic) Parse(line string) (StepLine, bool) {
 	// otherwise break the match, and the trainers that write to a terminal leave
 	// those escapes in the file.
 	clean := logsrc.StripANSI(line)
+	if m := reGlobalStep.FindStringSubmatchIndex(clean); m != nil {
+		if step, err := strconv.Atoi(clean[m[2]:m[3]]); err == nil {
+			return StepLine{Step: step, Rest: strings.TrimLeft(clean[m[1]:], " :=-")}, true
+		}
+	}
 	m := reGenericStep.FindStringSubmatchIndex(clean)
 	if m == nil {
 		return StepLine{}, false

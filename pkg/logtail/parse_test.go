@@ -227,3 +227,24 @@ func TestParseLineTruncatesTokens(t *testing.T) {
 		t.Fatalf("Tokens = %d, want 1234", sl.Tokens)
 	}
 }
+
+func TestParseLineGenericRejectsRolloutStatus(t *testing.T) {
+	// Measured on a training node: a clustered job's status line, printed once
+	// a minute, carries "training_step=0". The generic parser must not read that
+	// as a training step -- it is a field in a status report, and treating it as
+	// a step produced a sequence stuck at zero.
+	line := `[RolloutServerStatus] time=2026-12-09T13:30:00 sample=1 training_step=0 queued=0`
+	if got, ok := (Generic{}).Parse(line); ok {
+		t.Errorf("ParseLine(%q) = %+v, want rejected", line, got)
+	}
+	// A real trainer counter still parses, in both spellings.
+	for _, l := range []string{
+		"iteration 128/ 500 | consumed samples: 1024",
+		"training/global_step:128 - rl.reward_mean:0.7",
+		"global_step=42",
+	} {
+		if _, ok := (Generic{}).Parse(l); !ok {
+			t.Errorf("ParseLine(%q) rejected, want a step", l)
+		}
+	}
+}

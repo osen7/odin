@@ -405,7 +405,15 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// cards its children inherited. A rank de-duplicated onto another
 		// process stays a target too, because the wrapper may be the one that
 		// opened the device before it spawned the child.
-		tailTargets = append(tailTargets, tailTarget{binding: b, entity: entity, job: jobOf(b, entity)})
+		//
+		// Log tailing uses a narrower set: only processes that claim a rank.
+		// The wider accelerator set includes GPU daemons, and their logs are
+		// large and useless -- measured on one training node, nv-hostengine.log
+		// alone took 614 MB of the per-round read budget and could never
+		// contain a training step.
+		if b.Rank >= 0 {
+			tailTargets = append(tailTargets, tailTarget{binding: b, entity: entity, job: jobOf(b, entity)})
+		}
 
 		if len(devTargets) < maxDevProcsPerRound {
 			devTargets = append(devTargets, devTarget{binding: b, entity: entity})
