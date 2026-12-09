@@ -273,7 +273,17 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 	} else if tmp.Value.Kind == ValueText && tmp.Kind == KindErrorNet {
 		tmp.Value = Value{Kind: ValueNetError, NetError: ClassifyNetError(tmp.Value.Text)}
 	} else if tmp.Value.Kind == ValueText && tmp.Kind == KindProcessState {
-		tmp.Value = Value{Kind: ValueProcState, ProcState: ClassifyProcState(tmp.Value.Text)}
+		// Only a text that reads as a process state is a legacy payload. An
+		// unrecognised text is a different fact that happens to share the
+		// Kind -- the node agent's thread wait channel is one, e.g.
+		// "ep_poll×8,futex_wait×2" -- and classifying every string to
+		// procstate=unknown would keep the Kind and lose the answer. The
+		// values a legacy producer sends ("running", "zombie", "stalled", the
+		// single letters) still classify, so nothing that relied on this
+		// upgrade changes.
+		if ps := ClassifyProcState(tmp.Value.Text); ps != ProcUnknown {
+			tmp.Value = Value{Kind: ValueProcState, ProcState: ps}
+		}
 	}
 	*e = Event(tmp)
 	return nil

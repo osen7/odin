@@ -260,6 +260,12 @@ type factStats struct {
 	// "this node has training processes but its logs yielded no steps" is a
 	// statement an operator has to be able to make from one line.
 	Tail tailStats `json:"tail"`
+
+	// Wchan is the thread wait-channel read. It is the only source here that
+	// answers "stuck where" rather than "is it progressing", and its counters
+	// are what tell "no ranked process on this node" (procs=0) from "ranked
+	// processes the /proc walk could not read" (procs=8, read_failed=256).
+	Wchan wchanStats `json:"wchan"`
 }
 
 // String renders the counters on one line for /healthz.
@@ -286,11 +292,12 @@ func (s factStats) String() string {
 	}
 	// Always present, even when zero: an operator comparing two nodes wants
 	// the same keys on both, and cfg_read_ok=0 next to pids=400 is the line
-	// that says the config read is not working on that node. The tail counters
-	// are appended for the same reason: tail_sources=0 next to pids=400 says
-	// the log read is not finding anything, which is a different fault from
-	// tail_sources=0 on an idle node.
-	return line + " " + s.Config.String() + " " + s.Tail.String()
+	// that says the config read is not working on that node. The tail and
+	// wchan counters are appended for the same reason: tail_sources=0 next to
+	// pids=400 says the log read is not finding anything, which is a different
+	// fault from tail_sources=0 on an idle node, and wchan_threads=0 next to
+	// wchan_procs=8 says the threads were read but none was asleep.
+	return line + " " + s.Wchan.String() + " " + s.Config.String() + " " + s.Tail.String()
 }
 
 // collect runs one round.
@@ -478,6 +485,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// lets one flow.ReadMany parse /proc/net/tcp{,6} once for all of them
 	// instead of once per process.
 	peerTargets := make([]peerTarget, 0, len(candidates)+len(unranked))
+	// wchanTargets is the round's thread-wait work, one process per published
+	// rank fact. It is collected here rather than from the bindings because a
+	// rank fact is the thing the hub counts ("8 of 32 ranks"), so a process the
+	// round did not publish must not contribute a wait channel: a wrapper whose
+	// rank the child claimed would otherwise make one rank look like two.
+	wchanTargets := make([]wchanTarget, 0, maxWchanProcsPerRound)
 	for i, c := range candidates {
 		if joblessScheduler(c.binding) {
 			stats.RankNoJob++
@@ -499,6 +512,14 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 
 		out = append(out, f.rankEvent(ts, c.binding, c.entity))
 		stats.RankEvents++
+		if len(wchanTargets) < maxWchanProcsPerRound {
+			wchanTargets = append(wchanTargets, wchanTarget{binding: c.binding, entity: c.entity})
+		} else {
+			// Past the round's thread budget. The process is not read, so its
+			// wait channel is unknown; the truncation counter says the node's
+			// wchan picture is partial rather than that this rank is running.
+			stats.Wchan.Truncated++
+		}
 		peerTargets = append(peerTargets, peerTarget{
 			binding: c.binding,
 			entity:  c.entity,
@@ -537,6 +558,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 
 	// Which card each identified process holds, from the same scan.
 	out = append(out, f.deviceEvents(ts, devTargets, fds, &stats)...)
+
+	// Where each rank's threads are asleep. It is read last among the /proc
+	// facts because it costs one small file per thread rather than one walk per
+	// process, and a slow node must not delay the rank facts the rest of the
+	// view is built on.
+	out = append(out, f.wchanEvents(ts, wchanTargets, &stats)...)
 
 	// The same bindings are the config read's input: the walk has already said
 	// which process is in which pod and which hostjob entity names a host

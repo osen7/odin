@@ -75,6 +75,17 @@ func defaultOptions() Options {
 	}
 }
 
+// stuckIdleRounds is how many consecutive rounds of "every card idle while the
+// ranks block in one wait channel" make a job degraded.
+//
+// Three rounds and not one, because a single observation cannot tell a stuck
+// job from a healthy one caught at the wrong instant: every synchronisation
+// point empties the cards for a moment, a checkpoint stalls them for seconds,
+// and a sample taken between two steps sees zero. Three rounds is the shortest
+// run that outlives those, and it is the same three the finish rule uses for
+// the same reason -- one missed scrape is not a conclusion.
+const stuckIdleRounds = 3
+
 // Options are the thresholds and bounds one aggregator runs with.
 //
 // Zero fields are replaced by defaults, so a test can set the one threshold it
@@ -139,13 +150,14 @@ type View struct {
 	State     string
 	Spec      v1alpha1.JobInsightSpec
 
-	// Ranks, Step, GPU, Fetch and Net are the printer-column renderings of
-	// Spec.
+	// Ranks, Step, GPU, Fetch, Net and Stuck are the printer-column renderings
+	// of Spec.
 	Ranks string
 	Step  string
 	GPU   string
 	Fetch string
 	Net   string
+	Stuck string
 }
 
 // Ref identifies one object by name, for the lifecycle decisions that do not
@@ -211,6 +223,12 @@ type jobState struct {
 	// finished is true once the object was marked Finished, so the patch is
 	// written once instead of every round.
 	finished bool
+
+	// idleStuck counts consecutive rounds in which every card was idle while
+	// at least one of the job's ranks reported a wait channel. It survives
+	// rounds because one round is not evidence; see stuckIdleRounds. Which
+	// channel and how many ranks are in the note, not in the counter.
+	idleStuck int
 
 	namespace string
 	name      string
@@ -326,6 +344,11 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 			continue
 		}
 		st.missing++
+		// A round the job was not in is not a round of evidence for the
+		// idle-and-blocked streak: it breaks the run rather than extending it.
+		// A round whose absence was not trusted never reaches here, so a hub
+		// without discovery does not reset the counter every round.
+		st.idleStuck = 0
 		ref := Ref{SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing}
 		if !st.finished && st.missing >= a.opt.FinishAfterRounds {
 			st.finished = true
@@ -474,6 +497,56 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			" no framebuffer while the job's other cards do")
 	}
 
+	// --- where the ranks are blocked -------------------------------------
+	//
+	// The wait channel is the layer below every other signal here: the cards
+	// being idle says the job is not computing, and this says what it is
+	// waiting for. It is filled from the node agent's wchan facts, which are
+	// per process and one per rank; stuckWchan reduces them to the one answer a
+	// job-level view can carry, preferring each rank's own thread over the
+	// busiest thread in its pool.
+	stuckWchan, stuckRanks, mainThread := f.stuckWchan()
+	switch {
+	case stuckWchan != "" && observed > 0:
+		note := itoa(stuckRanks) + " of " + itoa(observed) + " ranks wait in " +
+			stuckWchan + " (" + wchanEvidence(mainThread) + ")"
+		// When the column reports the main thread, the distribution's answer is
+		// still worth stating: it is usually a different channel, and "why is
+		// the column not futex_wait_queue" is the first question a reader has.
+		if mainThread {
+			if extra := f.busiestThreadNote(); extra != "" {
+				note += "; " + extra
+			}
+		}
+		notes = append(notes, note)
+	case stuckWchan != "":
+		// A wchan fact whose rank fact was unreadable or unparsable: report
+		// the blocks without a denominator rather than as "1 of 0".
+		notes = append(notes, itoa(stuckRanks)+" rank(s) wait in "+stuckWchan+
+			" ("+wchanEvidence(mainThread)+")")
+	}
+
+	// The one rule in this file that needs history. A single round of idle
+	// cards and blocked ranks is what a synchronisation point looks like, so
+	// the observation only counts once it repeats: consecutive rounds increment,
+	// any round without both resets. When it has repeated enough, the state
+	// says degraded -- see the switch below for why that is the lowest-priority
+	// verdict here.
+	cardsIdle := len(utils) > 0 && p50 == 0
+	if len(utils) == 0 {
+		// No gr_engine_active sample: fall back to DCGM's SM counter, which is
+		// a different gauge but answers the same yes/no. A disagreement is not
+		// reachable here because utils is empty, which is the only case this
+		// branch runs in.
+		cardsIdle = f.smActiveIdle()
+	}
+	if cardsIdle && stuckWchan != "" {
+		st.idleStuck++
+	} else {
+		st.idleStuck = 0
+	}
+	idleStuck := st.idleStuck >= stuckIdleRounds
+
 	// --- the data path ----------------------------------------------------
 	//
 	// The eBPF probe is optional: it needs CAP_BPF and a kernel with BTF, and a
@@ -550,6 +623,15 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	if stalled && !stalledScene {
 		notes = append(notes, "last step "+silent.Round(time.Second).String()+" ago, stall threshold "+opt.StallAfter.String())
 	}
+	if idleStuck {
+		// The note states the evidence, not the verdict: which channel, how
+		// many ranks, where that answer came from, and that the cards were
+		// empty for the whole run the counter measured. The distribution is
+		// already on the rank note above, so it is not repeated here.
+		notes = append(notes, "cards are idle for "+itoa(st.idleStuck)+" rounds while "+
+			itoa(stuckRanks)+" rank(s) block in "+stuckWchan+
+			" ("+wchanEvidence(mainThread)+")")
+	}
 
 	// --- what is missing --------------------------------------------------
 	if !f.hasConfig {
@@ -607,6 +689,13 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		state = stateFailed
 	case stalled:
 		state = stateStalled
+	case idleStuck:
+		// Below failed and stalled on purpose: this rule is a lagging
+		// inference from "cards empty and ranks parked", which is weaker
+		// evidence than a job that has failed or produced no step for ten
+		// minutes. A job already known to be failed stays failed; the note
+		// above still records where its ranks were blocked.
+		state = stateDegraded
 	case len(otherScenes) > 0:
 		state = stateDegraded
 	case expected > 0 && observed != expected:
@@ -647,6 +736,8 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			GPULowCards:      low,
 			TCPRetrans:       retrans,
 			TCPRetransMax10s: retransPeak,
+			StuckWchan:       stuckWchan,
+			StuckRanks:       stuckRanks,
 			State:            state,
 			Notes:            notes,
 		},
@@ -655,6 +746,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		GPU:   gpuDisplay(p50, p99, low, len(utils) > 0),
 		Fetch: fetchDisplay(fetchP50US, fetchP99US),
 		Net:   netDisplay(retrans, retransPeak, hasTCP),
+		Stuck: stuckDisplay(stuckWchan, stuckRanks),
 	}
 }
 

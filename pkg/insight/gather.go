@@ -41,6 +41,26 @@ const (
 	metricUser      = "user"
 	metricGPUDevice = "gpu_device"
 
+	// metricWchan is the node agent's per-process thread wait-channel summary:
+	// "ep_poll×8,futex_wait×2", from cmd/odin-agent/wchanfact.go. It is the one
+	// fact that says where a rank is blocked rather than whether it is
+	// progressing, and it carries the pid and pod the agent's rank facts carry,
+	// so the same join attributes it.
+	metricWchan = "wchan"
+
+	// metricWchanSelf is the same process's own thread's wait channel -- the
+	// one whose tid is the pid. It is the answer the view prefers: a training
+	// process's thread pool sits in futex whenever it is idle, so the busiest
+	// channel across its threads is the pool and not the block. See
+	// jobFacts.stuckWchan.
+	metricWchanSelf = "wchan_self"
+
+	// metricSM is DCGM's SM activity per card. It is read only as a fallback
+	// for "are the cards idle": gr_engine_active is the gauge to trust (see
+	// metricGRUtil), but a cluster that exports only the SM counter still has
+	// to be able to answer the question.
+	metricSM = "sm_active"
+
 	// ebpfIOSource is the node agent's eBPF probe (see
 	// cmd/odin-agent/ebpffact_ebpf.go). Its facts carry a pid and no pod, so
 	// they are the one family that cannot go through podIndex.resolve: the
@@ -115,6 +135,19 @@ type jobFacts struct {
 	devices map[string]struct{}
 	util    map[string]float64
 	fbUsed  map[string]float64
+	// smActive is the same cards' SM activity, keyed like util. It is the
+	// fallback idle signal when no gr_engine_active sample arrived.
+	smActive map[string]float64
+
+	// wchan is the job's blocks this round, keyed by kernel wait channel. It is
+	// per channel rather than per process because the question is job-wide:
+	// which channel most of the ranks are asleep in. See blockedWchan.
+	wchan map[string]*wchanReport
+	// wchanSelf is the same, restricted to the ranks' own threads. It is kept
+	// apart from wchan because the two carry different evidence: wchanSelf is
+	// where the process waits, wchan is where its threads wait, and the second
+	// is dominated by idle pools. See stuckWchan.
+	wchanSelf map[string]*wchanReport
 
 	// agentCards are the devices the node agent saw a process of this job hold,
 	// keyed "<node>/<device name>". They are a fallback for Cards only: the
@@ -158,8 +191,11 @@ func newJobFacts(sid string) *jobFacts {
 		devices:    make(map[string]struct{}),
 		util:       make(map[string]float64),
 		fbUsed:     make(map[string]float64),
+		smActive:   make(map[string]float64),
 		agentCards: make(map[string]struct{}),
 		ioPIDs:     make(map[pidKey]struct{}),
+		wchan:      make(map[string]*wchanReport),
+		wchanSelf:  make(map[string]*wchanReport),
 	}
 }
 
@@ -378,7 +414,16 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 			f.agentCards[e.NodeID+"/"+dev] = struct{}{}
 		}
 
-	case metricFBUsed, metricGRUtil, metricGPUUtil:
+	case metricWchan:
+		// A wait channel needs no numeric value: the summary string is the
+		// fact. It is recorded per process, and the pid in the key is what
+		// keeps eight ranks from collapsing into one.
+		f.addWchanFact(e, f.wchan)
+
+	case metricWchanSelf:
+		f.addWchanSelfFact(e)
+
+	case metricFBUsed, metricGRUtil, metricGPUUtil, metricSM:
 		if e.Source != dcgmSourceName || e.EntityID == "" {
 			return
 		}
@@ -399,6 +444,11 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 			if _, seen := f.util[e.EntityID]; !seen {
 				f.util[e.EntityID] = v
 			}
+		case metricSM:
+			// Kept beside util rather than in it: sm_active is a different
+			// gauge, and mixing the two in one map would make the utilisation
+			// percentiles a mixture of two units.
+			f.smActive[e.EntityID] = v
 		}
 	}
 }
@@ -645,7 +695,7 @@ func (p *pidIndex) resolve(e *event.Event) (podRef, bool) {
 // fact names a device, not a process.
 func pidFact(e *event.Event) bool {
 	switch e.Metric {
-	case metricRank, metricUser, metricGPUDevice:
+	case metricRank, metricUser, metricGPUDevice, metricWchan, metricWchanSelf:
 		return true
 	}
 	return false
@@ -828,6 +878,25 @@ func (f *jobFacts) cardsWithoutFramebuffer() int {
 		return 0
 	}
 	return empty
+}
+
+// smActiveIdle reports whether every card reported zero SM activity.
+//
+// It is the fallback for "the cards are idle" when no gr_engine_active sample
+// arrived, and it is deliberately a max and not a median: the question is
+// whether any card is doing work, and one card at 0.4 while seven sit at zero
+// is a job that is running. A job with no sm_active sample at all is not idle;
+// it is unmeasured, and the caller keeps those apart.
+func (f *jobFacts) smActiveIdle() bool {
+	if len(f.smActive) == 0 {
+		return false
+	}
+	for _, v := range f.smActive {
+		if v > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sortedPods returns the job's pods in a stable order.
