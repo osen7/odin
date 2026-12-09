@@ -240,7 +240,7 @@ func (d *RankIntegrityDetector) Detect(events []*event.Event, topo *topology.Ind
 		return nil
 	}
 
-	rounds := d.groupByJob(rankEvs, topo)
+	rounds := d.groupByJob(rankEvs, events, topo)
 	d.applyWorldSizes(worldEvs, rounds, topo)
 
 	var scenes []*Scene
@@ -276,7 +276,7 @@ func collectRankFacts(events []*event.Event) (rankEvs, worldEvs []*event.Event) 
 
 // groupByJob files this round's claims under their job.
 func (d *RankIntegrityDetector) groupByJob(
-	rankEvs []*event.Event, topo *topology.Index,
+	rankEvs, all []*event.Event, topo *topology.Index,
 ) map[string]*rankRound {
 	rounds := make(map[string]*rankRound)
 	// Which job a pod belongs to is a fact, not a parse. The k8s-status source
@@ -286,7 +286,7 @@ func (d *RankIntegrityDetector) groupByJob(
 	// "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b", so every pod
 	// became its own "job" and its eight ranks were compared against the job's
 	// thirty-two -- four critical incidents per job, every round.
-	podSID := podToJob(rankEvs)
+	podSID := podToJob(all)
 	for _, e := range rankEvs {
 		id, podName, display, pod, hasPod := podIdentity(e, topo)
 		job := jobOfEvent(e, podName, id, podSID)
