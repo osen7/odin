@@ -279,9 +279,17 @@ func (d *RankIntegrityDetector) groupByJob(
 	rankEvs []*event.Event, topo *topology.Index,
 ) map[string]*rankRound {
 	rounds := make(map[string]*rankRound)
+	// Which job a pod belongs to is a fact, not a parse. The k8s-status source
+	// publishes one fact per pod whose entity is the job and whose PodName is
+	// the pod, so the mapping is already in the round. The name convention is
+	// the fallback, and on this platform it does not parse: a pod is called
+	// "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b", so every pod
+	// became its own "job" and its eight ranks were compared against the job's
+	// thirty-two -- four critical incidents per job, every round.
+	podSID := podToJob(rankEvs)
 	for _, e := range rankEvs {
 		id, podName, display, pod, hasPod := podIdentity(e, topo)
-		job := jobOfEvent(e, podName, id)
+		job := jobOfEvent(e, podName, id, podSID)
 		rr := rounds[job]
 		if rr == nil {
 			rr = &rankRound{claims: make(map[string]map[uint32]*rankClaim)}
@@ -854,14 +862,35 @@ func firstClaim(pids map[uint32]*rankClaim) *rankClaim {
 // With neither, the entity's own identity is the key. It groups the entity with
 // nothing, which is correct: merging unidentifiable processes into one job is
 // how a detector invents duplicates between two unrelated jobs.
-func jobOfEvent(e *event.Event, podName, id string) string {
+func jobOfEvent(e *event.Event, podName, id string, podSID map[string]string) string {
 	if e.JobID != "" {
 		return e.JobID
+	}
+	if sid := podSID[podName]; sid != "" {
+		return sid
 	}
 	if job := jobNameFromPod(podName); job != "" {
 		return job
 	}
 	return id
+}
+
+// podToJob builds the pod-to-job mapping the k8s-status source already publishes.
+//
+// A fact whose entity differs from its pod name is keyed by the job and names
+// the pod, which is the only place in the stream where the two are stated
+// together. Built once per round and only for the pods that appear in it.
+func podToJob(events []*event.Event) map[string]string {
+	out := make(map[string]string)
+	for _, e := range events {
+		if e == nil || e.PodName == "" || e.EntityID == "" || e.EntityID == e.PodName {
+			continue
+		}
+		if _, seen := out[e.PodName]; !seen {
+			out[e.PodName] = e.EntityID
+		}
+	}
+	return out
 }
 
 // jobRoleSuffixes are pod-name segments that name a replica's role rather than

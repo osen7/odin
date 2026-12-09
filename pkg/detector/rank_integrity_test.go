@@ -499,11 +499,29 @@ func TestJobNameFromPod_PidFallbackIsNotAJob(t *testing.T) {
 	if podName != "" {
 		t.Fatalf("podName = %q, want empty for an entity with no pod", podName)
 	}
-	if job := jobOfEvent(&event.Event{EntityID: "pid-4231"}, podName, id); job != id {
+	if job := jobOfEvent(&event.Event{EntityID: "pid-4231"}, podName, id, nil); job != id {
 		t.Errorf("jobOfEvent = %q, want the entity %q", job, id)
 	}
 	if job := jobNameFromPod("pid-4231"); job != "pid" {
 		t.Fatalf("expected the prefix rule to misread pid entities as %q "+
 			"(that is why they never reach it), got %q", "pid", job)
+	}
+}
+
+// A pod whose name carries a generated suffix does not parse into a job name,
+// so the only reliable grouping is the mapping the k8s-status source states
+// directly. Without it each pod becomes its own job and its share of the ranks
+// is compared against the whole job's world size -- a critical incident per pod,
+// every round, for a healthy job.
+func TestRankIntegrityGroupsPodsByTheJobFactNotTheName(t *testing.T) {
+	evs := []*event.Event{
+		// The join: entity is the job, PodName is the pod.
+		{EntityID: "bt-hzwen-1eacd4f2-c0cc", PodName: "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b"},
+	}
+	sid := jobOfEvent(
+		&event.Event{EntityID: "pid-1", PodName: "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b"},
+		"bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b", "pid-1", podToJob(evs))
+	if sid != "bt-hzwen-1eacd4f2-c0cc" {
+		t.Errorf("job = %q, want the job the pod belongs to", sid)
 	}
 }
