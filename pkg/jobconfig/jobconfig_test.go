@@ -403,3 +403,145 @@ func contains(haystack []string, needle string) bool {
 	}
 	return false
 }
+
+// A JSON document is a YAML document, and an environment dump is a JSON
+// document. The generic pass must read the keys a launcher dumps, at any
+// depth, and accept their string values: an env var is always text.
+func TestParseJSONEnvDocument(t *testing.T) {
+	const doc = `{
+	  "env_vars": {
+	    "WORLD_SIZE": "32",
+	    "TENSOR_MODEL_PARALLEL_SIZE": "8",
+	    "PP": "2",
+	    "cp": 4,
+	    "EP": "8",
+	    "SEQ_LENGTH": "4096",
+	    "MICRO_BATCH_SIZE": "1",
+	    "GLOBAL_BATCH_SIZE": "256",
+	    "TRAIN_ITERS": "30",
+	    "LR": "1.0e-06"
+	  },
+	  "worker_process_setup_hook": "ifly_worker_setup.setup"
+	}`
+	cfg, err := ParseHydra(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("ParseHydra: %v", err)
+	}
+	ints := []struct {
+		name string
+		got  int
+		want int
+	}{
+		{"WorldSize", cfg.WorldSize, 32},
+		{"TensorParallel", cfg.TensorParallel, 8},
+		{"PipelineParallel", cfg.PipelineParallel, 2},
+		{"ContextParallel", cfg.ContextParallel, 4},
+		{"ExpertParallel", cfg.ExpertParallel, 8},
+		{"SeqLength", cfg.SeqLength, 4096},
+		{"MicroBatchSize", cfg.MicroBatchSize, 1},
+		{"GlobalBatchSize", cfg.GlobalBatchSize, 256},
+		{"TotalSteps", cfg.TotalSteps, 30},
+	}
+	for _, tt := range ints {
+		if tt.got != tt.want {
+			t.Errorf("%s = %d, want %d", tt.name, tt.got, tt.want)
+		}
+	}
+	if !cfg.HasLR || cfg.LearningRate != 1.0e-06 {
+		t.Errorf("lr = (%g,%v), want (1e-06,true)", cfg.LearningRate, cfg.HasLR)
+	}
+	if got := cfg.FieldSources[fieldWorldSize]; got != "generic" {
+		t.Errorf("FieldSources[world_size] = %q, want generic", got)
+	}
+}
+
+// The structured pass wins over the generic one: a JSON document that also has
+// a verl branch must not have the actor's degree overwritten by a stray key.
+func TestGenericPassDoesNotOverrideHydra(t *testing.T) {
+	const doc = `
+tp: 99
+actor_rollout_ref:
+  actor:
+    megatron:
+      tensor_model_parallel_size: 2
+`
+	cfg, err := ParseHydra(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("ParseHydra: %v", err)
+	}
+	if cfg.TensorParallel != 2 {
+		t.Errorf("tp = %d, want the actor's 2, not the generic 99", cfg.TensorParallel)
+	}
+	if got := cfg.FieldSources[fieldTP]; got != "actor" {
+		t.Errorf("FieldSources[tp] = %q, want actor", got)
+	}
+}
+
+// The config's own statement of its engine is the strongest framework
+// evidence, and it is the only thing ParseHydra may set: the process evidence
+// is added by the discoverer.
+func TestParseHydraFramework(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"model_engine", "model_engine: megatron\n", "megatron"},
+		{"framework", "framework: verl\n", "verl"},
+		{"trainer as a scalar", "trainer: deepspeed\n", "deepspeed"},
+		{"unknown vocabulary", "model_engine: pytorch\n", ""},
+		{"trainer as a mapping", "trainer:\n  nnodes: 2\n", ""},
+		{"absent", "actor_rollout_ref:\n  actor: {}\n", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseHydra(strings.NewReader(tc.doc))
+			if err != nil {
+				t.Fatalf("ParseHydra: %v", err)
+			}
+			if cfg.Framework != tc.want {
+				t.Errorf("Framework = %q, want %q", cfg.Framework, tc.want)
+			}
+		})
+	}
+}
+
+// job.framework is a text fact, not a number, and it carries its own metric
+// name rather than a config. prefix.
+func TestEventsFramework(t *testing.T) {
+	cfg := Config{Framework: "megatron+sglang+verl"}
+	evs := cfg.Events("sid-1", 42)
+	if len(evs) != 1 {
+		t.Fatalf("Events = %d, want the framework only: %v", len(evs), evs)
+	}
+	ev := evs[0]
+	if ev.Metric != MetricFramework {
+		t.Errorf("metric = %q, want job.framework", ev.Metric)
+	}
+	if ev.Value.Kind != event.ValueText || ev.Value.Text != "megatron+sglang+verl" {
+		t.Errorf("value = %+v, want the text stack", ev.Value)
+	}
+	if ev.EntityID != "sid-1" || ev.Kind != event.KindConfigFact || ev.Source != SourceName {
+		t.Errorf("event = %+v, want a config fact attributed to sid-1", ev)
+	}
+}
+
+// An explicit world_size wins over nodes x gpus: the config states the number
+// of ranks directly, and multiplying a stale pair would report a different job.
+func TestEventsExplicitWorldSizeWins(t *testing.T) {
+	cfg := Config{WorldSize: 32, Nodes: 2, GPUsPerNode: 8}
+	evs := cfg.Events("sid-1", 1)
+	want := map[string]float64{
+		MetricWorldSize:   32,
+		MetricNodes:       2,
+		MetricGPUsPerNode: 8,
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("Events = %d, want %d: %v", len(evs), len(want), evs)
+	}
+	for _, ev := range evs {
+		if ev.Value.Numeric != want[ev.Metric] {
+			t.Errorf("%s = %v, want %v", ev.Metric, ev.Value.Numeric, want[ev.Metric])
+		}
+	}
+}

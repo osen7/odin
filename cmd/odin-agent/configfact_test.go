@@ -83,11 +83,16 @@ func TestFactSource_ConfigFacts(t *testing.T) {
 	if len(cfgs) != 11 {
 		t.Fatalf("config facts = %d, want 11: %v", len(cfgs), cfgs)
 	}
-	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != len(cfgs) {
-		t.Errorf("config stats = %s, want one pod read with %d events", stats.Config, len(cfgs))
+	// 11 config.* facts plus the job.framework text fact: a config that names
+	// no stack still says so once it was read.
+	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != len(cfgs)+1 {
+		t.Errorf("config stats = %s, want one pod read with %d events", stats.Config, len(cfgs)+1)
 	}
-	if stats.Config.NotFound != 0 || stats.Config.ReadFailed != 0 {
-		t.Errorf("config stats = %s, want a first-candidate hit", stats.Config)
+	if got := len(eventsWithMetric(events, jobconfig.MetricFramework)); got != 1 {
+		t.Errorf("job.framework events = %d, want 1", got)
+	}
+	if stats.Config.Reads != 2 || stats.Config.NotFound != 1 || stats.Config.ReadFailed != 0 {
+		t.Errorf("config stats = %s, want effective-config.yaml missed then the hydra file", stats.Config)
 	}
 
 	// One event per value, and the values are the ones in the file.
@@ -162,7 +167,7 @@ func TestFactSource_ConfigStatsOnHealthz(t *testing.T) {
 	if !strings.HasPrefix(string(body), "ok") {
 		t.Fatalf("healthz = %q, want it to start with ok", body)
 	}
-	for _, want := range []string{"cfg_pods=1", "cfg_read_ok=1", "cfg_events=11"} {
+	for _, want := range []string{"cfg_pods=1", "cfg_read_ok=1", "cfg_events=12"} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("healthz = %q, missing %s", body, want)
 		}
@@ -201,8 +206,8 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 			t.Errorf("%s attribution = pid %d node %q", e.Metric, e.PID, e.NodeID)
 		}
 	}
-	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != 11 {
-		t.Errorf("config stats = %s, want one host job read with 11 facts", stats.Config)
+	if stats.Config.Pods != 1 || stats.Config.ReadOK != 1 || stats.Config.Events != 12 {
+		t.Errorf("config stats = %s, want one host job read with 12 facts", stats.Config)
 	}
 }
 
@@ -230,10 +235,11 @@ func TestFactSource_ConfigMissingKeepsRankFacts(t *testing.T) {
 	if got := len(eventsWithMetric(events, "rank")); got != 1 {
 		t.Errorf("rank events = %d: a missing config voided the rank read", got)
 	}
-	// Four candidate paths, all absent: the read is counted, not retried
-	// inside the round, and the rank fact above still made it out. The fourth
-	// is effective-config.yaml, which is what a verl run actually writes.
-	if stats.Config.NotFound != 4 || stats.Config.ReadOK != 0 {
+	// Every candidate path (seven: effective-config.yaml, the four Hydra
+	// locations, and the two environment dumps) is absent. The read is
+	// counted, not retried inside the round, and the rank fact above still
+	// made it out.
+	if stats.Config.NotFound != 7 || stats.Config.ReadOK != 0 {
 		t.Errorf("config stats = %s, want every candidate missing", stats.Config)
 	}
 }

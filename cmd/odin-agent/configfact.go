@@ -5,7 +5,8 @@ import (
 	"github.com/osen7/odin/pkg/jobconfig"
 )
 
-// configSource publishes a job's own Hydra config as configuration facts.
+// configSource publishes a job's own config as configuration facts, plus the
+// job.framework text fact the config and the process name.
 //
 // The facts exist so a detector can tell a slow step from a late one: 400 ms at
 // step 400 of 500 is a job finishing, the same 400 ms at step 400 of 100,000 is
@@ -14,7 +15,10 @@ import (
 // filesystem, for a host job the host's, and either is reachable without an NFS
 // mount of the training cluster and without the platform database. jobconfig
 // does the resolving, reading, parsing and de-duplication; this type is the
-// wiring that gives it the round's jobs and puts the node on the events.
+// wiring that gives it the round's jobs and puts the node on the events. The
+// document may be Hydra's config.yaml, verl's effective-config.yaml, or a
+// launcher's environment dump; discovery decides which file exists and the
+// package says what it means.
 //
 // The targets are built from the same []rankinfo.Binding the rank and peer
 // facts come from, and from the same hostjob identities: no second /proc walk,
