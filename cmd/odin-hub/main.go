@@ -22,6 +22,7 @@ import (
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
+	"github.com/osen7/odin/pkg/insight"
 	"github.com/osen7/odin/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +45,7 @@ var (
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
+	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
 )
 
 // odinFallbackNamespace holds incidents that belong to no workload yet.
@@ -161,6 +163,18 @@ func run(ctx context.Context) error {
 		log.Printf("WARNING: could not adopt existing incidents, live faults may be duplicated: %v", err)
 	}
 
+	// The per-job view. It is constructed here, once, because its state is what
+	// one round cannot recover (when a job's last step was, how many rounds it
+	// has been missing); a per-tick construction would make every job look new
+	// every round. A missing CRD disables it on the first write instead of
+	// failing the hub: the incident path does not depend on it.
+	var insights *insight.Reconciler
+	if *jobInsightEnabled {
+		insights = insight.NewReconciler(k8s, insight.Options{})
+	} else {
+		log.Println("JobInsight aggregation disabled by -job-insight=false")
+	}
+
 	// Periodic detection loop
 	topoTicker := time.NewTicker(*topoInterval)
 	detectTicker := time.NewTicker(*detectInterval)
@@ -191,7 +205,7 @@ func run(ctx context.Context) error {
 			}
 
 		case <-detectTicker.C:
-			if err := runDetection(ctx, k8s, scrapers, detectors, topo, tracker); err != nil {
+			if err := runDetection(ctx, k8s, scrapers, detectors, topo, tracker, insights); err != nil {
 				log.Printf("detection failed: %v", err)
 			}
 		}
@@ -283,7 +297,8 @@ func ignoreTopo(f func(context.Context) ([]*event.Event, error)) scrape {
 }
 
 func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
-	detectors []detector.Detector, topo *topology.Index, tracker *incident.Tracker) error {
+	detectors []detector.Detector, topo *topology.Index, tracker *incident.Tracker,
+	insights *insight.Reconciler) error {
 
 	// Guard against nil topology during startup or rebuild failure
 	if topo == nil {
@@ -380,6 +395,26 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 
 	if n := tracker.Live(); n > 0 {
 		log.Printf("%d live conditions", n)
+	}
+
+	// The per-job view is written last, and deliberately so. A scene this
+	// round is an input to the view's state (a job with a job_failed scene is
+	// failed whether or not it is still stepping), so the aggregator must not
+	// run before the detectors; and it must not be able to hold them up
+	// either, which is why a failure here is logged and the cycle still ends
+	// successfully.
+	//
+	// nil means -job-insight=false. A cluster without the CRD disables it on
+	// the first write and says so once.
+	if insights != nil {
+		stats, err := insights.Run(ctx, allEvents, topo, allScenes)
+		if err != nil {
+			log.Printf("job insight: %v", err)
+		} else if stats.Jobs > 0 || stats.Finished > 0 || stats.Deleted > 0 {
+			log.Printf("job insight: %d view(s) (%d new, %d updated, %d unchanged, %d finished, %d deleted, %d failed)",
+				stats.Jobs, stats.Created, stats.Updated, stats.Unchanged,
+				stats.Finished, stats.Deleted, stats.Failed)
+		}
 	}
 
 	return nil

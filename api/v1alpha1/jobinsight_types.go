@@ -1,0 +1,262 @@
+// JobInsight: one training job's continuously updated view.
+//
+// Incident answers "what is broken". That is the wrong shape for the question
+// a training engineer actually starts from: "my job is slow / my job looks
+// odd -- is it me, the job, or the cluster?". Incident cannot answer it,
+// because an incident exists only after a detector has concluded something is
+// wrong, and a job that is merely underperforming produces no incident at all.
+//
+// A JobInsight is the opposite shape: exactly one object per running job,
+// rewritten every round, whether or not anything is wrong. It carries the
+// quantities a diagnosis starts with -- rank coverage, progress, step wall
+// time, throughput, the spread of GPU utilisation across the job's cards, and
+// the scenes currently attributed to it -- so "everything is fine" and "Odin
+// cannot see this job" are different, visible answers instead of the same
+// silence.
+//
+// # Why the spec and not just status
+//
+// The view is rewritten in place, and unlike an Incident there is no "the
+// diagnosis as it read when it opened" to protect: an insight is a snapshot by
+// definition. So the numbers live in spec alongside the identity, and status
+// carries only what describes Odin's handling of the object (when it was last
+// computed, whether the job still exists) plus the three preformatted display
+// strings a printer column cannot compute itself.
+//
+// # Missing data
+//
+// Every quantity that can be absent has a value that cannot be confused with a
+// real reading: -1 for stepLast, wps and fetchRatio; 0 for a count that is
+// genuinely zero (cards) is only written when the count is known to be zero,
+// otherwise the note says what was missing. The state is the summary of that:
+// "unknown" is a first-class answer, and healthy is never used to mean "we
+// could not see anything".
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// JobInsight is the per-job view. One object per sid, rewritten every round.
+//
+// +kubebuilder:object:root=true
+// +kubebuilder:resource:scope=Namespaced,shortName=jobinsight
+// Status is a subresource so the per-round status write cannot race with the
+// spec write the same round performs, and so a reader that patches status
+// (marking an object finished by hand, say) cannot rewrite the numbers.
+// +kubebuilder:subresource:status
+// The columns are chosen for `kubectl get jobinsights`, which is the only
+// human-readable view of a job that exists. NAME is the object name, which is
+// the sid normalised to a DNS name; SID keeps the exact value when the
+// normalisation changed it.
+// +kubebuilder:printcolumn:name="SID",type=string,JSONPath=`.spec.sid`,priority=1
+// +kubebuilder:printcolumn:name="USER",type=string,JSONPath=`.spec.user`
+// +kubebuilder:printcolumn:name="TYPE",type=string,JSONPath=`.spec.jobType`
+// +kubebuilder:printcolumn:name="FRAMEWORK",type=string,JSONPath=`.spec.framework`
+// RANKS, STEP and GPU are status strings because a column cannot compute
+// "31/32": CRD printer columns evaluate one JSONPath and support no
+// arithmetic. The fields they render are spec.ranksObserved/ranksExpected,
+// spec.stepLast/stepTotal and spec.gpuUtilP50/gpuUtilP99/gpuLowCards.
+// +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
+// +kubebuilder:printcolumn:name="STEP",type=string,JSONPath=`.status.step`
+// +kubebuilder:printcolumn:name="WALL",type=number,JSONPath=`.spec.trainWallMS`
+// +kubebuilder:printcolumn:name="WPS",type=number,JSONPath=`.spec.wps`
+// +kubebuilder:printcolumn:name="CARDS",type=integer,JSONPath=`.spec.cards`
+// +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu`
+// +kubebuilder:printcolumn:name="STATE",type=string,JSONPath=`.spec.state`
+// +kubebuilder:printcolumn:name="PHASE",type=string,JSONPath=`.status.phase`,priority=1
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+type JobInsight struct {
+	metav1.TypeMeta `json:",inline"`
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	// +optional
+	Spec JobInsightSpec `json:"spec,omitempty"`
+	// +optional
+	Status JobInsightStatus `json:"status,omitempty"`
+}
+
+// JobInsightSpec is one job's view for one round.
+//
+// It is written wholesale every round: the aggregator computes the whole spec
+// from that round's facts, so a field that was set once and never cleared is a
+// bug, not a feature. Nothing here is a running total except stepLast and
+// stepTotal, which are the trainer's own counters.
+type JobInsightSpec struct {
+	// SID is the platform job identity, shared by every object and pod of one
+	// submission. It is the identity the whole object is keyed on; the object
+	// name is this value normalised to a DNS-1123 subdomain.
+	SID string `json:"sid"`
+
+	// User is the account the job's processes run as, from the node agent's
+	// "user" fact. Empty when no user fact was attributable to the job.
+	User string `json:"user,omitempty"`
+
+	// JobType is the workload kind the job was submitted as: RayJob,
+	// PyTorchJob, or unknown.
+	//
+	// RayCluster maps to RayJob because a RayCluster is what a RayJob creates;
+	// a reader asking "what did somebody submit" means the RayJob. Anything
+	// that is neither is unknown rather than a raw kind, so the field stays a
+	// closed vocabulary a consumer can switch on.
+	JobType string `json:"jobType,omitempty"`
+
+	// Framework is the training stack: verl, megatron, torchrun, deepspeed, or
+	// unknown.
+	//
+	// No fact states it, so it is inferred, and the inference says so: the
+	// job's own metric names are evidence (the rl./perf./seq./pipe./mem.*
+	// vocabulary is verl's trainer line), and a framework token in the
+	// workload, pod or sid name is the owner's own claim. Neither is a
+	// guarantee -- a Megatron job named "verl-baseline" would be read as verl
+	// -- so unknown is kept for "nothing said", and the note says which.
+	Framework string `json:"framework,omitempty"`
+
+	// Namespace is where the job's pods run. The object is created there, so
+	// the person who can see the job can see its insight.
+	Namespace string `json:"namespace,omitempty"`
+
+	// Nodes are the nodes the job's pods are placed on, sorted.
+	Nodes []string `json:"nodes,omitempty"`
+
+	// RanksObserved is how many distinct ranks the node agents reported for
+	// this job this round. RanksExpected is what the job's own config says the
+	// world size is (config.world_size), or 0 when the config did not say.
+	//
+	// The pair is the honest way to state rank coverage: a job with 31 of 32
+	// ranks visible is neither healthy nor invisible, and a single number
+	// cannot say that.
+	RanksObserved int `json:"ranksObserved"`
+	RanksExpected int `json:"ranksExpected"`
+
+	// Parallelism is the model-parallel shape the config declared. Absent when
+	// the config stated no degree at all.
+	//
+	// DP is derived rather than read: no config fact carries it, so it is
+	// worldSize/(TP*PP*CP) when all four are known and the division is exact.
+	// A derived value is kept because "8 ways of TP and no DP" is not a
+	// topology anyone runs, but the note records that it was not stated.
+	Parallelism *Parallelism `json:"parallelism,omitempty"`
+
+	// StepLast is the trainer's own step counter, or -1 when no fact carried
+	// it. Zero is a real step number (a job that has just started), so it
+	// cannot double as "unknown".
+	StepLast int64 `json:"stepLast"`
+
+	// StepTotal is the configured step budget (config.total_steps), or 0 when
+	// the config did not state one. A progress bar needs the denominator, and
+	// "step 400" means something different out of 500 than out of 100,000.
+	StepTotal int64 `json:"stepTotal"`
+
+	// TrainWallMS is the median wall time of one training step in
+	// milliseconds, over this round's step_duration_ms samples. The median and
+	// not the mean: one 30-second outlier (a checkpoint, a slow collective
+	// retry) moves a mean of ten samples by 50% and says nothing about the
+	// step everybody is waiting for.
+	TrainWallMS float64 `json:"trainWallMS"`
+
+	// WPS is training tokens per second, or -1 when it cannot be computed.
+	// It needs both step_tokens (tokens in one step) and step_duration_ms;
+	// zero is a real throughput (a stalled job) and so is not the absent
+	// value.
+	WPS float64 `json:"wps"`
+
+	// FetchRatio is reserved for the fraction of each step spent waiting for
+	// data. Nothing produces it yet, so it is -1: a field that reads 0 would
+	// be read as "no time waiting for data", which is the opposite of a
+	// placeholder.
+	FetchRatio float64 `json:"fetchRatio"`
+
+	// Cards is how many accelerators the job holds: the sum of the scheduler's
+	// per-pod requests when the topology knows them, otherwise the number of
+	// distinct devices DCGM or the node agent attributed to the job.
+	Cards int `json:"cards"`
+
+	// GPUUtilP50, GPUUtilP99 and GPULowCards describe the job's cards as a
+	// distribution, not one number per card.
+	//
+	// A job runs tens to hundreds of cards, so per-card columns would be
+	// unreadable and a job-wide mean would hide exactly the case that matters:
+	// seven cards at 95% and one at 40% is a straggler, and its mean is 88%.
+	// The percentiles say how wide the spread is, and GPULowCards says how many
+	// cards sit below 60% of the job's median utilisation -- the count of
+	// "cards that are not pulling their weight".
+	//
+	// The values are fractions in [0,1] (gr_engine_active), the same unit DCGM
+	// reports, not percentages.
+	GPUUtilP50  float64 `json:"gpuUtilP50"`
+	GPUUtilP99  float64 `json:"gpuUtilP99"`
+	GPULowCards int     `json:"gpuLowCards"`
+
+	// TCPRetrans is reserved for the job's TCP retransmit count. Nothing
+	// produces it yet, so it is 0 and carries no claim.
+	TCPRetrans int64 `json:"tcpRetrans"`
+
+	// State: healthy / degraded / stalled / failed / unknown.
+	//
+	// It summarises what Odin knows, not what it hopes: unknown means the
+	// inputs a state needs were not there, and the notes say which.
+	// +kubebuilder:validation:Enum=healthy;degraded;stalled;failed;unknown
+	State string `json:"state"`
+
+	// Notes say what this view is missing and why the state is what it is:
+	// "config missing", "1 rank not observed", "no step data". They are the
+	// difference between a field that is zero because the answer is zero and a
+	// field that is zero because nothing measured it.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// Parallelism is the model-parallel shape of one job.
+//
+// Every degree is a count, and a degree of one is normal (no parallelism in
+// that dimension), so 0 means "not stated" rather than "one". A consumer must
+// read the enclosing pointer to tell "no parallelism information" from "a fully
+// serial job".
+type Parallelism struct {
+	TP int `json:"tp,omitempty"` // tensor parallel
+	PP int `json:"pp,omitempty"` // pipeline parallel
+	CP int `json:"cp,omitempty"` // context parallel
+	EP int `json:"ep,omitempty"` // expert parallel
+	DP int `json:"dp,omitempty"` // data parallel (derived; see JobInsightSpec)
+}
+
+// JobInsightStatus describes Odin's handling of the object, not the job.
+type JobInsightStatus struct {
+	// LastUpdate is when the view was recomputed. A view that stops advancing
+	// is a view nobody should trust, so the aggregator writes it every round
+	// even when no number changed.
+	LastUpdate metav1.Time `json:"lastUpdate,omitempty"`
+
+	// Phase is Active while discovery still sees the job, Finished once it has
+	// been absent long enough that the job is over.
+	//
+	// It is separate from spec.state on purpose: a finished job's last view is
+	// kept (a job that ended while degraded is worth reading afterwards), and
+	// "finished" must not be confused with "healthy".
+	Phase string `json:"phase,omitempty"`
+
+	// Ranks, Step and GPU are the printer-column renderings of the spec
+	// numbers: "31/32", "1200/5000", "0.94/0.99/1".
+	//
+	// They exist because a CRD printer column evaluates exactly one JSONPath
+	// and cannot combine two fields, and "31/32" is the reading that makes a
+	// missing rank obvious at a glance. They are derived on every write and
+	// never read back by Odin, so they cannot disagree with the spec for
+	// longer than one round.
+	Ranks string `json:"ranks,omitempty"`
+	Step  string `json:"step,omitempty"`
+	GPU   string `json:"gpu,omitempty"`
+}
+
+// JobInsightList contains a list of JobInsight.
+// +kubebuilder:object:root=true
+type JobInsightList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []JobInsight `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&JobInsight{}, &JobInsightList{})
+}

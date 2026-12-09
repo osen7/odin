@@ -87,6 +87,16 @@ rules:
     resources: ["incidents/status"]
     verbs: ["get", "update", "patch"]
 
+  # JobInsight：每个活跃作业一份视图，Hub 每轮重写，作业消失后由 Hub 自己
+  # 标记 Finished 再删除，所以 delete 也要给。status 是子资源，写 phase 和
+  # 那三列展示值的路径与 spec 不同，必须单独授。
+  - apiGroups: ["odin.io"]
+    resources: ["jobinsights"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["odin.io"]
+    resources: ["jobinsights/status"]
+    verbs: ["get", "update", "patch"]
+
   # Operator CRD 权限：监听和更新 RemediationRequest
   - apiGroups: ["odin.io"]
     resources: ["remediationrequests"]

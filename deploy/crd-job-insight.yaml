@@ -1,0 +1,198 @@
+# JobInsight:一个作业一份持续更新的视图。
+#
+# Incident 说的是"什么坏了",只在检测器判出一个场景后才存在。诊断的第一步
+# 问的是"我这个作业现在怎么样"——多少 rank、跑到第几步、一步多快、卡用得
+# 均不均匀、有没有离群。作业只是慢、或者一半 rank 看不见的时候,Incident
+# 什么都不会有,所以需要另一种对象:每个活跃作业一个,每轮重写。
+#
+# 这份 schema 必须与 api/v1alpha1/jobinsight_types.go 的 json tag 一致。
+# 结构化 schema 会静默裁掉它不认识的字段——不报错,写进去读出来就没了。
+# 改结构体时这里要跟着改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: jobinsights.odin.io
+spec:
+  group: odin.io
+  scope: Namespaced
+  names:
+    plural: jobinsights
+    singular: jobinsight
+    kind: JobInsight
+    listKind: JobInsightList
+    shortNames:
+      - jobinsight
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        # Status 是子资源:每轮的 status 写入(phase / lastUpdate / 展示列)
+        # 不会和同一轮的 spec 写入互相覆盖,人工改 status 也改不动数字。
+        status: {}
+      # `kubectl get jobinsights` 是这套视图唯一的人可读出口,所以列必须能
+      # 在不加参数的情况下回答"谁的作业、几个 rank、跑到哪、卡均不均匀"。
+      #
+      # NAME 是对象名,也就是规范化后的 sid。RANKS / STEP / GPU 指向 status
+      # 里的字符串,因为 CRD 的 printcolumn 只能求值一个 JSONPath,做不了
+      # "31/32" 这种拼接:拼接出来的那三列由 aggregator 每轮算好写进 status,
+      # 对应字段仍是 spec 里的整数(ranksObserved/ranksExpected 等)。
+      #
+      # 不做"单卡百分比"列:一个作业几十上百张卡,一列一个百分比既读不了,
+      # 也恰好藏掉了最该看的东西——离群。
+      additionalPrinterColumns:
+        - name: SID
+          type: string
+          jsonPath: .spec.sid
+          priority: 1
+        - name: USER
+          type: string
+          jsonPath: .spec.user
+        - name: TYPE
+          type: string
+          jsonPath: .spec.jobType
+        - name: FRAMEWORK
+          type: string
+          jsonPath: .spec.framework
+        - name: RANKS
+          type: string
+          jsonPath: .status.ranks
+        - name: STEP
+          type: string
+          jsonPath: .status.step
+        - name: WALL
+          type: number
+          jsonPath: .spec.trainWallMS
+        - name: WPS
+          type: number
+          jsonPath: .spec.wps
+        - name: CARDS
+          type: integer
+          jsonPath: .spec.cards
+        - name: GPU
+          type: string
+          jsonPath: .status.gpu
+        - name: STATE
+          type: string
+          jsonPath: .spec.state
+        - name: PHASE
+          type: string
+          jsonPath: .status.phase
+          priority: 1
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [sid, state]
+              properties:
+                sid:
+                  type: string
+                  description: 平台作业 id;对象名是它规范化到 DNS-1123 的结果
+                user:
+                  type: string
+                  description: 作业进程的运行账号,来自 agent 的 user 事实
+                jobType:
+                  type: string
+                  description: RayJob / PyTorchJob / unknown(RayCluster 归到 RayJob)
+                framework:
+                  type: string
+                  description: verl / megatron / torchrun / deepspeed / unknown,无法判定时为 unknown
+                namespace:
+                  type: string
+                  description: 作业 pod 所在 namespace,对象也建在这里
+                nodes:
+                  type: array
+                  description: 作业 pod 落在的节点,已排序
+                  items:
+                    type: string
+                # 一对数字而不是一个比例:31/32 既不是健康也不是看不见,单值
+                # 表达不了。expected 来自 config.world_size,拿不到就是 0。
+                ranksObserved:
+                  type: integer
+                  description: 本轮观察到的不同 rank 数
+                ranksExpected:
+                  type: integer
+                  description: config.world_size;配置没写就是 0(未知,不是 0 个)
+                parallelism:
+                  type: object
+                  description: 模型并行形状。整个对象缺省表示配置一个并行度都没写
+                  properties:
+                    tp:
+                      type: integer
+                    pp:
+                      type: integer
+                    cp:
+                      type: integer
+                    ep:
+                      type: integer
+                    dp:
+                      type: integer
+                      description: 推导值:world_size/(tp*pp*cp),配置里没有 dp 事实
+                # stepLast / wps / fetchRatio 用 -1 表示"没有这个事实"。
+                # 0 是合法读数(刚起步的作业是第 0 步,卡住的作业是 0 tokens/s),
+                # 所以不能兼任"未知"。
+                stepLast:
+                  type: integer
+                  format: int64
+                  description: 训练器自己的 step 计数,没有 step_index 事实时为 -1
+                stepTotal:
+                  type: integer
+                  format: int64
+                  description: config.total_steps,配置没写就是 0
+                trainWallMS:
+                  type: number
+                  description: 单步墙钟中位数(ms),取本轮 step_duration_ms 样本的 p50
+                wps:
+                  type: number
+                  description: tokens/秒;缺 step_tokens 或 step_duration_ms 时为 -1
+                fetchRatio:
+                  type: number
+                  description: 预留字段(每步等数据的比例),现在恒为 -1
+                cards:
+                  type: integer
+                  description: 作业占的卡数。优先用调度器给每个 pod 的 placement 求和
+                gpuUtilP50:
+                  type: number
+                  description: 作业各卡利用率的 p50,取值 [0,1]
+                gpuUtilP99:
+                  type: number
+                  description: 作业各卡利用率的 p99,取值 [0,1]。离群卡在这里露头
+                gpuLowCards:
+                  type: integer
+                  description: 利用率低于作业中位数 60% 的卡数
+                tcpRetrans:
+                  type: integer
+                  format: int64
+                  description: 预留字段(TCP 重传计数),现在恒为 0,不代表"没有重传"
+                state:
+                  type: string
+                  description: healthy / degraded / stalled / failed / unknown
+                  enum: [healthy, degraded, stalled, failed, unknown]
+                notes:
+                  type: array
+                  description: 这份视图缺什么、状态为什么是这样。"看不见"写在这里,而不是写成健康
+                  items:
+                    type: string
+            status:
+              type: object
+              properties:
+                lastUpdate:
+                  type: string
+                  format: date-time
+                  description: 这份视图最后一次重算的时间
+                phase:
+                  type: string
+                  description: Active(作业还在)/ Finished(作业已消失,保留最后一轮视图)
+                # 三列展示值,由 aggregator 每轮从 spec 算好写入,例如
+                # "31/32"、"1200/5000"、"0.94/0.99/1"。只写不读。
+                ranks:
+                  type: string
+                step:
+                  type: string
+                gpu:
+                  type: string

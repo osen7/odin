@@ -1,0 +1,799 @@
+// Package insight turns one detection round's facts into one JobInsight per
+// active training job.
+//
+// # Why this exists
+//
+// Incident is a fault object: it exists only after a detector has concluded
+// that something is wrong. That is the right shape for paging and the wrong
+// shape for diagnosis, because the question a training engineer starts from is
+// "is my job ok, and if not, how?" -- and a job that is merely slow, or whose
+// ranks are half invisible, produces no incident at all. The view that answers
+// it has to exist whether or not anything is detected, and it has to exist for
+// every job, not for the ones Odin happened to have an opinion about.
+//
+// # Inputs
+//
+// Nothing here collects. The hub already scrapes DCGM, the node agent, the K8s
+// lifecycle source and the training-log pipeline into one []*event.Event per
+// round, and runs the detectors over it. This package reads that slice, the
+// round's scenes, and the topology index, and computes one view per sid. That
+// keeps the cost of a new view at zero scrapes, and it keeps this package
+// testable against a hand-written round with no cluster behind it.
+//
+// What survives across rounds is only what one round cannot recover: the
+// timestamp of the last step (so silence can be measured at all), how many
+// consecutive rounds a job has been missing, and the object's name. Everything
+// else is recomputed from scratch, which is what makes a restart harmless.
+//
+// # The pod -> sid join
+//
+// Most facts are about a process or a pod, not a job: rank, user and gpu_device
+// name a pod or a pid, and DCGM labels a device with a pod. Only the K8s
+// lifecycle source publishes both halves -- its facts carry the sid as entity
+// and the pod name as pod -- so that is the join, and it is the reason a JobInsight
+// has ranks and GPU numbers only while -k8s-status is on. When the join is
+// unavailable the fields stay empty and the note says so; a fabricated rank
+// count would be worse than a missing one.
+package insight
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/osen7/odin/api/v1alpha1"
+	"github.com/osen7/odin/pkg/detector"
+	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/jobconfig"
+	"github.com/osen7/odin/pkg/topology"
+)
+
+// Object lifecycle phases. They are written to .status.phase and describe the
+// object, not the job: a job that ended while degraded keeps state=degraded and
+// gets phase=Finished, so "finished" is never read as "healthy".
+const (
+	phaseActive   = "Active"
+	phaseFinished = "Finished"
+)
+
+// fallbackNamespace holds the insight for a job whose namespace nothing in the
+// round revealed. Odin's own namespace, for the same reason incidents without a
+// workload go there: it is a place operators look, and it is not a namespace
+// Odin has no business writing to.
+const fallbackNamespace = "odin-system"
+
+// defaultOptions is what a hub runs with. See Options for what each threshold
+// decides.
+func defaultOptions() Options {
+	return Options{
+		StallAfter:        10 * time.Minute,
+		LowCardRatio:      0.6,
+		FinishAfterRounds: 3,
+		DeleteAfterRounds: 120,
+		MaxJobs:           4096,
+	}
+}
+
+// Options are the thresholds and bounds one aggregator runs with.
+//
+// Zero fields are replaced by defaults, so a test can set the one threshold it
+// exercises and leave the rest alone.
+type Options struct {
+	// StallAfter is how long a job discovery still sees may go without a new
+	// step before the view says stalled. It matches the stalled detector's
+	// threshold and for the same reason: the training-log producer needs two
+	// step lines in one window, and the measured cadence is one line every
+	// 2-5 minutes.
+	StallAfter time.Duration
+
+	// LowCardRatio is the fraction of the job's median GPU utilisation below
+	// which a card counts as a low card. 0.6 is deliberately loose: a card
+	// between phases is legitimately idle for a moment, and a tight threshold
+	// would make GPULowCards noise instead of a straggler count.
+	LowCardRatio float64
+
+	// FinishAfterRounds is how many consecutive rounds a job may be missing
+	// before its object is marked Finished. Three rounds is ninety seconds at
+	// the default interval: one missed scrape is not an ended job.
+	FinishAfterRounds int
+
+	// DeleteAfterRounds is how many further rounds a Finished object is kept
+	// before it is deleted. A finished job's last view is useful for a while
+	// (a job that died degraded is worth reading afterwards) and useless
+	// forever; without a bound the cluster accumulates one object per job ever
+	// run.
+	DeleteAfterRounds int
+
+	// MaxJobs bounds how many jobs one round may produce. It exists so a
+	// pathological API server cannot make one detect cycle unbounded.
+	MaxJobs int
+}
+
+// withDefaults fills every zero field.
+func (o Options) withDefaults() Options {
+	d := defaultOptions()
+	if o.StallAfter <= 0 {
+		o.StallAfter = d.StallAfter
+	}
+	if o.LowCardRatio <= 0 || o.LowCardRatio >= 1 {
+		o.LowCardRatio = d.LowCardRatio
+	}
+	if o.FinishAfterRounds <= 0 {
+		o.FinishAfterRounds = d.FinishAfterRounds
+	}
+	if o.DeleteAfterRounds <= o.FinishAfterRounds {
+		o.DeleteAfterRounds = d.DeleteAfterRounds
+	}
+	if o.MaxJobs <= 0 {
+		o.MaxJobs = d.MaxJobs
+	}
+	return o
+}
+
+// View is one job's computed view for one round, plus the identity its object
+// is stored under.
+type View struct {
+	SID       string
+	Namespace string
+	State     string
+	Spec      v1alpha1.JobInsightSpec
+
+	// Ranks, Step and GPU are the printer-column renderings of Spec.
+	Ranks string
+	Step  string
+	GPU   string
+}
+
+// Ref identifies one object by name, for the lifecycle decisions that do not
+// involve a view this round.
+type Ref struct {
+	SID       string
+	Namespace string
+	Name      string
+	Missing   int
+}
+
+// Round is everything one Observe call decided.
+type Round struct {
+	// Views are the jobs seen this round, sorted by sid.
+	Views []View
+
+	// Finished are jobs that have now been missing long enough to declare
+	// over; their objects keep their last view and get phase=Finished.
+	Finished []Ref
+
+	// Purged are jobs whose Finished objects have been kept long enough; the
+	// objects are to be deleted.
+	Purged []Ref
+
+	// Authoritative reports whether absence was trusted this round. When it is
+	// false, nothing was aged: a round that carried no heartbeat cannot tell
+	// "no jobs" from "discovery is broken", and marking every live job
+	// finished on a failed list would be the same mistake as reporting an
+	// empty cluster as healthy.
+	Authoritative bool
+}
+
+// Aggregator computes the per-job views. It is stateful across rounds and not
+// safe for concurrent use: the hub calls it once from the detection loop.
+type Aggregator struct {
+	opt Options
+
+	// jobs is the per-sid state. Bounded by opt.MaxJobs.
+	jobs map[string]*jobState
+
+	// sawHeartbeat records that discovery has produced at least one heartbeat
+	// in some round. It is what lets the aggregator distinguish a cluster with
+	// no training jobs from a hub whose discovery path is not configured: only
+	// in the former can absence be trusted.
+	sawHeartbeat bool
+
+	// rounds counts Observe calls, for diagnostics.
+	rounds uint64
+}
+
+// jobState is the little that must survive a round.
+type jobState struct {
+	// lastStepTS is the newest valid step_duration_ms timestamp seen for this
+	// sid in any round. It is the only way to measure silence: a stalled job
+	// produces no step event, so the round that would report it has none.
+	lastStepTS uint64
+	// everStep is false until a valid step sample has been seen. A job that
+	// has never stepped is starting, not stalled.
+	everStep bool
+
+	// missing counts consecutive rounds the job was absent from.
+	missing int
+	// finished is true once the object was marked Finished, so the patch is
+	// written once instead of every round.
+	finished bool
+
+	namespace string
+	name      string
+}
+
+// New returns an aggregator. opt's zero fields take their defaults.
+func New(opt Options) *Aggregator {
+	return &Aggregator{opt: opt.withDefaults(), jobs: make(map[string]*jobState)}
+}
+
+// Adopt seeds the per-sid state from an object a previous process left behind.
+//
+// Without it a restarted hub does not know that the object exists, so it cannot
+// finish or delete it when the job ends, and every restart leaves one orphan per
+// job that has already finished.
+func (a *Aggregator) Adopt(sid, namespace, name string) {
+	if sid == "" || name == "" {
+		return
+	}
+	st := a.stateFor(sid)
+	st.namespace, st.name = namespace, name
+}
+
+// stateFor returns the sid's state, creating it and evicting if at the bound.
+func (a *Aggregator) stateFor(sid string) *jobState {
+	if st, ok := a.jobs[sid]; ok {
+		return st
+	}
+	if len(a.jobs) >= a.opt.MaxJobs {
+		a.evictOldest()
+	}
+	st := &jobState{}
+	a.jobs[sid] = st
+	return st
+}
+
+// evictOldest drops the job that has been missing longest, then the
+// lexicographically smallest sid. A deterministic victim matters: the same
+// input must produce the same eviction, or one job flickers in and out of
+// existence on a hub that runs for months.
+func (a *Aggregator) evictOldest() {
+	var (
+		victim string
+		worst  = -1
+		found  bool
+	)
+	for sid, st := range a.jobs {
+		if !found || st.missing > worst || (st.missing == worst && sid < victim) {
+			victim, worst, found = sid, st.missing, true
+		}
+	}
+	if found {
+		delete(a.jobs, victim)
+	}
+}
+
+// Observe computes one round's views and lifecycle decisions.
+//
+// now is the round's clock. It is passed in rather than read from the wall
+// clock so a test can drive the stall rule and so a hub whose clock differs
+// from its sources measures the sources' timestamps, not the skew.
+func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
+	scenes []*detector.Scene, now time.Time) Round {
+	a.rounds++
+	now = now.UTC()
+	round := Round{}
+
+	facts := gather(events, topo)
+	bySID := scenesByJob(scenes, facts)
+
+	// A job becomes an object only when the hub has evidence it is running:
+	// discovery saw it, or a pod of it reported a fact this round. Config
+	// facts alone are not enough -- the node agent reads Hydra configs for
+	// host jobs too, and a host entity is not a Kubernetes job with ranks and
+	// cards.
+	sids := make([]string, 0, len(facts))
+	for sid, f := range facts {
+		// A sid with no DNS-1123 form cannot be an object name, and inventing
+		// one would file two jobs under the same key.
+		if !f.active() || objName(sid) == "" {
+			continue
+		}
+		sids = append(sids, sid)
+	}
+	sort.Strings(sids)
+	if len(sids) > a.opt.MaxJobs {
+		sids = sids[:a.opt.MaxJobs]
+	}
+
+	seen := make(map[string]struct{}, len(sids))
+	for _, sid := range sids {
+		f := facts[sid]
+		st := a.stateFor(sid)
+		st.observe(f)
+
+		v := a.view(f, st, topo, bySID[sid], now)
+		round.Views = append(round.Views, v)
+		seen[sid] = struct{}{}
+	}
+
+	round.Authoritative = a.absenceIsAuthoritative(facts)
+
+	// Age everything that was not in this round. Iterating the state map and
+	// deleting from it is safe in Go; the deletion is the purge decision, and
+	// it is recorded before the delete.
+	for sid, st := range a.jobs {
+		if _, ok := seen[sid]; ok {
+			st.missing = 0
+			st.finished = false
+			continue
+		}
+		if !round.Authoritative {
+			continue
+		}
+		st.missing++
+		ref := Ref{SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing}
+		if !st.finished && st.missing >= a.opt.FinishAfterRounds {
+			st.finished = true
+			round.Finished = append(round.Finished, ref)
+		}
+		if st.missing >= a.opt.DeleteAfterRounds {
+			round.Purged = append(round.Purged, ref)
+			delete(a.jobs, sid)
+		}
+	}
+	sortRefs(round.Finished)
+	sortRefs(round.Purged)
+	return round
+}
+
+// observe records that the job was present this round.
+func (st *jobState) observe(f *jobFacts) {
+	st.missing = 0
+	st.finished = false
+	if f.hasStep && f.lastStepTS >= st.lastStepTS {
+		st.lastStepTS = f.lastStepTS
+		st.everStep = true
+	}
+}
+
+// absenceIsAuthoritative decides whether a round's silence about a job means the
+// job is gone.
+//
+// A round with at least one heartbeat is a successful discovery that did not
+// include the missing sid, which is exactly the evidence needed. A round with
+// none is ambiguous -- no training jobs and a broken list look identical -- so
+// nothing is aged, unless discovery has never produced a heartbeat in this
+// process at all, in which case the heartbeat path is simply not deployed and
+// the per-job facts are the only signal there is.
+func (a *Aggregator) absenceIsAuthoritative(facts map[string]*jobFacts) bool {
+	heartbeats := 0
+	for _, f := range facts {
+		if f.heartbeat {
+			heartbeats++
+		}
+	}
+	if heartbeats > 0 {
+		a.sawHeartbeat = true
+		return true
+	}
+	return !a.sawHeartbeat
+}
+
+// view computes one job's spec.
+func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
+	hits []*detector.Scene, now time.Time) View {
+	opt := a.opt
+	var notes []string
+
+	// --- identity ---------------------------------------------------------
+	namespace := f.namespace
+	if namespace == "" {
+		namespace = fallbackNamespace
+	}
+	st.namespace = namespace
+	if st.name == "" {
+		st.name = objName(f.sid)
+	}
+
+	wl, hasWorkload := f.workload(topo)
+	jobType := jobTypeOf(wl.Kind)
+	if !hasWorkload {
+		notes = append(notes, "job type unknown: no pod of this job is in the topology index")
+	} else if jobType == jobTypeUnknown && wl.Kind != "" {
+		notes = append(notes, "job type unknown: pod owner kind "+wl.Kind+" is not a training CRD")
+	}
+
+	framework := f.framework(wl.Name)
+	if framework == frameworkUnknown {
+		notes = append(notes, "framework unknown: no framework metric and no framework name token")
+	}
+
+	user, userNote := f.user()
+	if userNote != "" {
+		notes = append(notes, userNote)
+	}
+
+	// --- ranks ------------------------------------------------------------
+	observed := len(f.ranks)
+	expected := int(f.config[jobconfig.MetricWorldSize])
+	if expected < 0 {
+		expected = 0
+	}
+
+	// --- parallelism ------------------------------------------------------
+	parallelism := f.parallelism(expected)
+
+	// --- progress ---------------------------------------------------------
+	wall := median(f.stepMS)
+	stepLast := f.stepIndex // -1 when no fact carried it
+	stepTotal := int64(f.config[jobconfig.MetricTotalSteps])
+	if stepTotal < 0 {
+		stepTotal = 0
+	}
+	wps := -1.0
+	if len(f.stepTokens) > 0 && wall > 0 {
+		wps = median(f.stepTokens) * 1000 / wall
+	}
+
+	// --- cards and their distribution -------------------------------------
+	cards, cardNote := f.cards(topo)
+	if cardNote != "" {
+		notes = append(notes, cardNote)
+	}
+	utils := make([]float64, 0, len(f.util))
+	for _, v := range f.util {
+		utils = append(utils, v)
+	}
+	sort.Float64s(utils)
+	p50, p99, low := 0.0, 0.0, 0
+	if len(utils) > 0 {
+		p50 = percentile(utils, 0.50)
+		p99 = percentile(utils, 0.99)
+		threshold := p50 * opt.LowCardRatio
+		for _, u := range utils {
+			if u < threshold {
+				low++
+			}
+		}
+		if len(f.devices) > len(utils) {
+			notes = append(notes, plural(len(f.devices)-len(utils),
+				"card has", "cards have")+" no utilisation sample")
+		}
+		if low > 0 {
+			notes = append(notes, plural(low, "card is", "cards are")+" below "+
+				strconv.FormatFloat(opt.LowCardRatio*100, 'f', 0, 64)+
+				"% of the job's median utilisation")
+		}
+	}
+
+	// A card holding no framebuffer while its siblings hold the model is the
+	// other straggler shape: allocated by the scheduler, never used by the
+	// trainer. It is a note and not a state because a card that has not
+	// allocated yet looks identical for a few seconds after a restart.
+	if emptyCards := f.cardsWithoutFramebuffer(); emptyCards > 0 {
+		notes = append(notes, plural(emptyCards, "card holds", "cards hold")+
+			" no framebuffer while the job's other cards do")
+	}
+
+	// --- what the state is made of ----------------------------------------
+	var (
+		failedScene  bool
+		stalledScene bool
+		otherScenes  []string
+	)
+	for _, s := range hits {
+		switch s.ID {
+		case detector.SceneJobFailed:
+			failedScene = true
+		case detector.SceneTrainingStalled:
+			stalledScene = true
+		default:
+			otherScenes = append(otherScenes, s.ID)
+		}
+	}
+	sort.Strings(otherScenes)
+
+	// Silence is measured against this job's own heartbeat, not against the
+	// wall clock: the heartbeat is the round's statement that discovery still
+	// sees the job, and a step older than it is the definition of a stall. The
+	// fallback keeps the rule usable when the heartbeat is absent.
+	//
+	// It is measured from st.lastStepTS, which survives rounds, and not from
+	// this round's step facts. A stalled job produces no step, so the round it
+	// stalls in carries none of its step events; a rule written against this
+	// round's facts could only fire for a job that was still stepping.
+	clock := f.heartbeatTS
+	if clock == 0 {
+		clock = uint64(now.UnixMilli())
+	}
+	var silent time.Duration
+	if st.everStep && clock > st.lastStepTS {
+		silent = time.Duration(clock-st.lastStepTS) * time.Millisecond
+	}
+	stalled := stalledScene || (f.heartbeat && st.everStep && silent > opt.StallAfter)
+
+	if failedScene {
+		notes = append(notes, "scene matched: "+detector.SceneJobFailed)
+	}
+	if stalledScene {
+		notes = append(notes, "scene matched: "+detector.SceneTrainingStalled)
+	}
+	if len(otherScenes) > 0 {
+		notes = append(notes, "scenes matched: "+strings.Join(otherScenes, ", "))
+	}
+	if stalled && !stalledScene {
+		notes = append(notes, "last step "+silent.Round(time.Second).String()+" ago, stall threshold "+opt.StallAfter.String())
+	}
+
+	// --- what is missing --------------------------------------------------
+	if !f.hasConfig {
+		notes = append(notes, "config missing: no config.* fact for this job, so ranks expected, step total and parallelism are unknown")
+	} else if expected == 0 {
+		notes = append(notes, "config.world_size missing: ranks expected unknown")
+	}
+	if !f.hasStep {
+		if st.everStep {
+			notes = append(notes, "no step data this round: last step_duration_ms event "+
+				silent.Round(time.Second).String()+" before this round's clock")
+		} else {
+			notes = append(notes, "no step data: this job has not produced a step_duration_ms fact since Odin started watching it")
+		}
+	}
+	if stepLast < 0 {
+		notes = append(notes, "no step counter: no step_index fact, so stepLast is -1")
+	}
+	if stepTotal == 0 && f.hasConfig {
+		notes = append(notes, "config.total_steps missing: step total unknown")
+	}
+	switch {
+	case expected > 0 && observed < expected:
+		notes = append(notes, plural(expected-observed, "rank is", "ranks are")+
+			" not observed: "+itoa(observed)+" of "+itoa(expected)+" expected"+
+			missingRanksNote(f.ranks, expected))
+	case expected > 0 && observed > expected:
+		notes = append(notes, plural(observed-expected, "rank is", "ranks are")+
+			" observed beyond config.world_size="+itoa(expected)+"; the config may be stale")
+	}
+	if !f.heartbeat {
+		notes = append(notes, "no job.active heartbeat this round: activity inferred from the job's other facts")
+	}
+	if len(utils) == 0 {
+		notes = append(notes, "no GPU utilisation: no gr_engine_active or gpu_util_ratio fact attributed to this job")
+	}
+	if wps < 0 {
+		notes = append(notes, "no step_tokens fact: WPS unavailable")
+	}
+
+	// --- the state --------------------------------------------------------
+	//
+	// The order is the order in which the answers are worth acting on: a
+	// failed job is not "stalled" as well, and a stalled job is not merely
+	// degraded. Beyond that, "healthy" claims that the job is stepping and
+	// that Odin could see what the job's config says it should look like, so
+	// it needs both. A job whose config is missing is unknown rather than
+	// healthy even when it is stepping: rank coverage and the step budget
+	// cannot be judged without the config, and a view that reads healthy while
+	// half its inputs are absent is the one failure this whole file exists to
+	// prevent.
+	state := stateHealthy
+	switch {
+	case failedScene:
+		state = stateFailed
+	case stalled:
+		state = stateStalled
+	case len(otherScenes) > 0:
+		state = stateDegraded
+	case expected > 0 && observed != expected:
+		state = stateDegraded
+	case !f.hasStep || !f.hasConfig:
+		state = stateUnknown
+	}
+
+	return View{
+		SID:       f.sid,
+		Namespace: namespace,
+		State:     state,
+		Spec: v1alpha1.JobInsightSpec{
+			SID:           f.sid,
+			User:          user,
+			JobType:       jobType,
+			Framework:     framework,
+			Namespace:     namespace,
+			Nodes:         sortedKeys(f.nodes),
+			RanksObserved: observed,
+			RanksExpected: expected,
+			Parallelism:   parallelism,
+			StepLast:      stepLast,
+			StepTotal:     stepTotal,
+			TrainWallMS:   wall,
+			WPS:           wps,
+			FetchRatio:    -1,
+			Cards:         cards,
+			GPUUtilP50:    p50,
+			GPUUtilP99:    p99,
+			GPULowCards:   low,
+			TCPRetrans:    0,
+			State:         state,
+			Notes:         notes,
+		},
+		Ranks: ranksDisplay(observed, expected),
+		Step:  stepDisplay(stepLast, stepTotal),
+		GPU:   gpuDisplay(p50, p99, low, len(utils) > 0),
+	}
+}
+
+// The closed state vocabulary. The CRD enum must list the same values.
+const (
+	stateHealthy  = "healthy"
+	stateDegraded = "degraded"
+	stateStalled  = "stalled"
+	stateFailed   = "failed"
+	stateUnknown  = "unknown"
+)
+
+// Job-type and framework vocabularies.
+const (
+	jobTypeUnknown    = "unknown"
+	jobTypeRayJob     = "RayJob"
+	jobTypePyTorchJob = "PyTorchJob"
+
+	frameworkUnknown = "unknown"
+)
+
+// jobTypeOf folds a pod owner kind onto the closed job-type vocabulary.
+//
+// RayCluster folds into RayJob because that is the object a user submitted --
+// the RayCluster is what KubeRay created to implement it. Any other owner is
+// unknown rather than the raw kind, so a consumer can switch on the field
+// without knowing every CRD a cluster might run.
+func jobTypeOf(kind string) string {
+	switch kind {
+	case "RayJob", "RayCluster":
+		return jobTypeRayJob
+	case "PyTorchJob":
+		return jobTypePyTorchJob
+	default:
+		return jobTypeUnknown
+	}
+}
+
+// ranksDisplay renders "31/32", or "31/?" when the config did not state a
+// world size. A dash is the honest placeholder: 31/0 would read as a vastly
+// over-provisioned job.
+func ranksDisplay(observed, expected int) string {
+	if expected <= 0 {
+		return itoa(observed) + "/?"
+	}
+	return itoa(observed) + "/" + itoa(expected)
+}
+
+// stepDisplay renders "1200/5000", with "?" for a half that is not known.
+func stepDisplay(last, total int64) string {
+	l, t := "?", "?"
+	if last >= 0 {
+		l = i64toa(last)
+	}
+	if total > 0 {
+		t = i64toa(total)
+	}
+	return l + "/" + t
+}
+
+// gpuDisplay renders "p50/p99/low" over the job's cards, or "-/-/-" when no
+// card had a utilisation sample. Zeroes would read as "every card is idle",
+// which is a measurement this cannot make.
+func gpuDisplay(p50, p99 float64, low int, hasData bool) string {
+	if !hasData {
+		return "-/-/-"
+	}
+	return ftoa(p50) + "/" + ftoa(p99) + "/" + itoa(low)
+}
+
+// objName normalises a sid onto an RFC 1123 subdomain, which is what an object
+// name must be.
+//
+// The conversion is the one dns1123Prefix in cmd/odin-hub performs, plus the
+// trailing trim a fixed name needs (GenerateName supplies its own suffix). A
+// sid is a platform identifier and may carry capitals, underscores or colons;
+// the API server rejects all three with a 422 rather than telling anyone what
+// is wrong.
+func objName(sid string) string {
+	out := make([]byte, 0, len(sid))
+	for i := 0; i < len(sid); i++ {
+		c := sid[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
+			out = append(out, c)
+		case c >= 'A' && c <= 'Z':
+			out = append(out, c+('a'-'A'))
+		default:
+			out = append(out, '-')
+		}
+	}
+	for len(out) > 0 && out[0] == '-' {
+		out = out[1:]
+	}
+	for len(out) > 0 && out[len(out)-1] == '-' {
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	// 253 is the subdomain limit; 200 leaves room for a hashing suffix if one
+	// is ever needed and keeps a name readable at a glance.
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return string(out)
+}
+
+// percentile is the nearest-rank percentile of a sorted slice: the smallest
+// value v such that at least p of the sample is <= v.
+//
+// Nearest rank rather than interpolation because these are measurements, not a
+// distribution fitted to them: "99% of the cards were at or below 0.99" is a
+// statement the numbers support, and an interpolated 0.972 between two sampled
+// cards is a number no card ever read.
+func percentile(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(float64(len(sorted))*p) - 1
+	if float64(idx+1) < float64(len(sorted))*p {
+		idx++
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+// median is the 50th percentile of a copy of values.
+func median(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	cp := make([]float64, len(values))
+	copy(cp, values)
+	sort.Float64s(cp)
+	return percentile(cp, 0.50)
+}
+
+// missingRanksNote lists which ranks are absent, capped so one job with a stale
+// world size cannot write a paragraph into every note.
+func missingRanksNote(observed map[int]struct{}, expected int) string {
+	const cap = 8
+	var missing []string
+	for r := 0; r < expected; r++ {
+		if _, ok := observed[r]; ok {
+			continue
+		}
+		if len(missing) == cap {
+			missing = append(missing, "...")
+			break
+		}
+		missing = append(missing, itoa(r))
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return " (missing " + strings.Join(missing, ",") + ")"
+}
+
+// sortedKeys returns the sorted keys of a set. An empty set is nil, which the
+// spec's omitempty turns into an absent list rather than an empty one.
+func sortedKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortRefs(refs []Ref) {
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].Namespace != refs[j].Namespace {
+			return refs[i].Namespace < refs[j].Namespace
+		}
+		return refs[i].Name < refs[j].Name
+	})
+}
