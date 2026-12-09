@@ -178,6 +178,10 @@ type collection struct {
 	rdma  *source.RDMASource
 	proc  *source.ProcSource
 	facts *factSource
+	// ebpf is the kernel-side probe. Empty without -tags ebpf, and its
+	// collection returns nothing rather than an error, so the rest of the round
+	// is unaffected on kernels that cannot attach it.
+	ebpf *ebpfIO
 
 	// vm is the metrics exporter, nil when -vm-url is empty. It is assigned
 	// once before serving and never reassigned, so /healthz can read its
@@ -208,6 +212,7 @@ func newCollection(node, root string, tailFromStart bool) *collection {
 		rdma:  source.NewRDMASourceAt(root, node),
 		proc:  source.NewProcSourceAt(root, node),
 		facts: newFactSource(node, root, tailFromStart),
+		ebpf:  newEBPFIO(),
 	}
 }
 
@@ -225,6 +230,9 @@ func (c *collection) refresh() {
 
 	events := append(c.rdma.Collect(), c.proc.Collect()...)
 	events = append(events, facts...)
+	// Kernel-side IO latency and retransmits. Attributed per pid, which is the
+	// only granularity the probe can promise; the hub maps pid to job.
+	events = append(events, c.ebpf.Collect(ts)...)
 
 	// The exporter's input is assembled from the same round, under the same
 	// timestamp, so a point in VictoriaMetrics and an event in the Hub describe
