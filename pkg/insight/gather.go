@@ -311,7 +311,10 @@ func jobScoped(e *event.Event) bool {
 	case e.Metric == detector.MetricJobActive:
 		return true
 	case e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config."):
-		return true
+		// The node reads the config from a process, so it publishes on the pod.
+		// A config fact is job-scoped only when nothing names a pod: the older
+		// producers keyed it by the job directly.
+		return !podScoped(e)
 	case e.Source == logpipe.SourceName:
 		return true
 	}
@@ -396,6 +399,13 @@ func (f *jobFacts) addLogpipeFact(e *event.Event) {
 // namespace/name: a rank fact arrives without a namespace and must still land on
 // the pod the lifecycle source already filed.
 func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
+	if strings.HasPrefix(e.Metric, "config.") {
+		if v, ok := numericOf(e); ok {
+			f.hasConfig = true
+			f.config[e.Metric] = v
+		}
+		return
+	}
 	if e.NodeID != "" {
 		f.nodes[e.NodeID] = struct{}{}
 	}
@@ -1007,4 +1017,18 @@ func (f *jobFacts) ownerKind() string {
 		}
 	}
 	return ""
+}
+
+// podScoped reports whether a fact belongs to a pod rather than to a job.
+//
+// Three separate fields were silently dropped for want of this test -- the
+// framework set, the step counter and now the config -- because the node
+// publishes on the pod it read the evidence from, and the view looked on the
+// job. The test is the entity's own shape, not a list of metric names, so a new
+// pod-scoped fact cannot reintroduce the same silence.
+func podScoped(e *event.Event) bool {
+	if e.PodName != "" {
+		return true
+	}
+	return strings.HasPrefix(e.EntityID, "pod-")
 }

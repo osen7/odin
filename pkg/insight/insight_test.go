@@ -35,6 +35,9 @@ type roundOpts struct {
 	world     int
 	skipRanks map[int]bool
 	noConfig  bool
+	// podConfig publishes the config on the pod, which is where the node reads
+	// it, instead of on the job.
+	podConfig bool
 	noSteps   bool
 	noStepIdx bool
 	// nodeStep emits the step counter the way the node publishes it: as a
@@ -146,6 +149,11 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 	// The job's own config: the only source of "how big is this job".
 	if !opt.noConfig {
 		config := func(metric string, v float64) {
+			if opt.podConfig {
+				e := add(now, event.KindConfigFact, "jobconfig", "train-0", metric, number(v))
+				e.PodName, e.NodeID = "train-0", factNode(0)
+				return
+			}
 			add(now, event.KindConfigFact, "jobconfig", sid, metric, number(v))
 		}
 		config(jobconfig.MetricTensorParallel, 2)
@@ -783,5 +791,19 @@ func TestFrameworkComesFromTheNodesEvidence(t *testing.T) {
 
 	if v.Spec.Framework != "megatron+sglang+verl" {
 		t.Errorf("framework = %q, want the evidence set", v.Spec.Framework)
+	}
+}
+
+// The node reads the job's config from a process, so it publishes on the pod.
+// Reading it on the job found nothing, and the view then reported "config
+// missing" for a job whose config had been read successfully every round.
+func TestConfigPublishedOnThePodStillReachesTheJob(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{world: 8, podConfig: true}))
+
+	if v.Spec.RanksExpected != 8 {
+		t.Errorf("ranksExpected = %d, want 8 from the pod-published config", v.Spec.RanksExpected)
+	}
+	if v.Spec.Parallelism == nil || v.Spec.Parallelism.TP != 2 {
+		t.Errorf("parallelism = %+v, want tp=2 from the pod-published config", v.Spec.Parallelism)
 	}
 }
