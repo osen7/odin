@@ -89,10 +89,13 @@ type jobFacts struct {
 
 	hasConfig bool
 	config    map[string]float64
-	// ownerKind is the pod controller kind from k8s-status (pod.owner_kind).
-	// It is preferred over the topology lookup, which needs the pod to be in the
-	// index and fails exactly when the CRD name and the sid differ.
-	ownerKind string
+	// ownerKinds is the set of pod controller kinds seen for this job, from
+	// k8s-status (pod.owner_kind). It is a set rather than a single value
+	// because one job has several kinds of pod: a RayJob spawns a submitter
+	// owned by a plain Job and workers owned by a RayCluster, and whichever
+	// arrived first used to decide the job's type. The type is chosen by
+	// priority instead, in ownerKind().
+	ownerKinds map[string]struct{}
 
 	ranks map[int]struct{}
 	nodes map[string]struct{}
@@ -220,8 +223,11 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 
 	switch {
 	case e.Metric == cluster.MetricPodOwnerKind:
-		if e.Value.Text != "" && f.ownerKind == "" {
-			f.ownerKind = e.Value.Text
+		if e.Value.Text != "" {
+			if f.ownerKinds == nil {
+				f.ownerKinds = make(map[string]struct{}, 2)
+			}
+			f.ownerKinds[e.Value.Text] = struct{}{}
 		}
 
 	case e.Metric == detector.MetricJobActive:
@@ -482,10 +488,10 @@ func podSID(facts map[string]*jobFacts, pod topology.PodKey) (string, bool) {
 
 // workload returns the pod owner the topology index knows for this job.
 func (f *jobFacts) workload(topo *topology.Index) (topology.WorkloadInfo, bool) {
-	// The owner kind from k8s-status wins: it comes from the pod itself rather
-	// than from an index that needs the CRD to be named after the sid.
-	if f.ownerKind != "" {
-		return topology.WorkloadInfo{Kind: f.ownerKind}, true
+	// The owner kinds from k8s-status win: they come from the pods themselves
+	// rather than from an index that needs the CRD to be named after the sid.
+	if kind := f.ownerKind(); kind != "" {
+		return topology.WorkloadInfo{Kind: kind}, true
 	}
 	if topo == nil {
 		return topology.WorkloadInfo{}, false
@@ -670,4 +676,22 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// ownerKind picks one kind from the set a job's pods report.
+//
+// Priority, not arrival order: a RayJob's submitter is owned by a plain Job and
+// its workers by a RayCluster, and taking whichever came first made the same job
+// report its type differently between rounds. A submitted training CRD outranks
+// the intermediate controller it creates, which outranks a bare Job.
+func (f *jobFacts) ownerKind() string {
+	if len(f.ownerKinds) == 0 {
+		return ""
+	}
+	for _, k := range []string{"PyTorchJob", "RayJob", "MPIJob", "JobSet", "RayCluster", "Job"} {
+		if _, ok := f.ownerKinds[k]; ok {
+			return k
+		}
+	}
+	return ""
 }
