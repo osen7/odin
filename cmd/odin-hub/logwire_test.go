@@ -343,7 +343,7 @@ func TestTrainingLogPipelineProducesIncident(t *testing.T) {
 	topo := &topology.Index{}
 
 	for i := 0; i < 3; i++ {
-		if err := runDetection(context.Background(), k8s, scrapers, detectors, topo, tracker); err != nil {
+		if err := runDetection(context.Background(), k8s, scrapers, detectors, topo, tracker, nil); err != nil {
 			t.Fatalf("runDetection cycle %d: %v", i, err)
 		}
 	}
@@ -401,7 +401,7 @@ func TestTrainingLogPipelineStallProducesIncident(t *testing.T) {
 	topo := &topology.Index{}
 	cycle := func() {
 		t.Helper()
-		if err := runDetection(context.Background(), k8s, scrapers, detectors, topo, tracker); err != nil {
+		if err := runDetection(context.Background(), k8s, scrapers, detectors, topo, tracker, nil); err != nil {
 			t.Fatalf("runDetection: %v", err)
 		}
 	}
@@ -641,7 +641,7 @@ func TestTrainingLogFailureDoesNotStopOtherScrapers(t *testing.T) {
 	rec := &recordingDetector{}
 	scrapers := []scraper{{"training-log", p.scrape}, other}
 	if err := runDetection(context.Background(), k8s, scrapers,
-		[]detector.Detector{rec}, &topology.Index{}, incident.NewTracker()); err != nil {
+		[]detector.Detector{rec}, &topology.Index{}, incident.NewTracker(), nil); err != nil {
 		t.Fatalf("runDetection: %v", err)
 	}
 	if rec.events != 2 {

@@ -12,6 +12,7 @@ resources:
   # 也就是说 Hub 部上去之后每写一个 incident 都会失败。
   - crd-incident.yaml
   - crd-remediation-request.yaml
+  - crd-job-insight.yaml
   - rbac.yaml
   - hub-deployment.yaml
   - agent-daemonset.yaml
