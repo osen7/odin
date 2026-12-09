@@ -413,12 +413,17 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// process stays a target too, because the wrapper may be the one that
 		// opened the device before it spawned the child.
 		//
-		// Log tailing uses a narrower set: only processes that claim a rank.
-		// The wider accelerator set includes GPU daemons, and their logs are
-		// large and useless -- measured on one training node, nv-hostengine.log
-		// alone took 614 MB of the per-round read budget and could never
-		// contain a training step.
-		if b.Rank >= 0 {
+		// Log tailing uses a narrower set than the accelerator one: processes
+		// that claim a rank, or that belong to a job pod. The accelerator set
+		// also holds GPU daemons, and their logs are large and useless --
+		// nv-hostengine.log alone took 614 MB of the per-round read budget and
+		// could never contain a training step.
+		//
+		// The pod case is not padding: the line that reports the trainer's step
+		// is printed by the job's task runner, which holds no rank. Narrowing
+		// this to ranks alone is what made the STEP column empty for exactly the
+		// rollout-style jobs the column exists for.
+		if b.Rank >= 0 || b.PodUID != "" {
 			tailTargets = append(tailTargets, tailTarget{binding: b, entity: entity, job: jobOf(b, entity)})
 		}
 
