@@ -428,7 +428,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 
 	framework := f.framework(wl.Name)
 	if framework == frameworkUnknown {
-		notes = append(notes, "framework unknown: no framework metric and no framework name token")
+		notes = append(notes, "framework unknown: no framework evidence in the process environment, its mapped objects, or the config")
 	}
 
 	user, userNote := f.user()

@@ -39,14 +39,17 @@ type roundOpts struct {
 	noStepIdx bool
 	// nodeStep emits the step counter the way the node publishes it: as a
 	// pod-scoped logtail fact rather than a job-scoped logpipe one.
-	nodeStep    float64
-	noTokens    bool
-	utils       []float64
-	stepAge     time.Duration
-	noHeartbeat bool
-	scenes      []*detector.Scene
-	sid         string
-	noWorkload  bool
+	nodeStep float64
+	// frameworkFact is the set the node derives from PYTHONPATH, the mapped
+	// objects and the config's model_engine.
+	frameworkFact string
+	noTokens      bool
+	utils         []float64
+	stepAge       time.Duration
+	noHeartbeat   bool
+	scenes        []*detector.Scene
+	sid           string
+	noWorkload    bool
 	// at is the round's clock. Zero means testNow.
 	at time.Time
 }
@@ -145,6 +148,10 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		config(jobconfig.MetricContextParallel, 1)
 		config(jobconfig.MetricWorldSize, float64(opt.world))
 		config(jobconfig.MetricTotalSteps, 5000)
+	}
+	if opt.frameworkFact != "" {
+		e := add(now, event.KindConfigFact, "jobconfig", sid, jobconfig.MetricFramework, text(opt.frameworkFact))
+		_ = e
 	}
 
 	// The training-log pipeline: step wall time, the step counter, throughput,
@@ -762,5 +769,16 @@ func TestStepIndexFromTheNodeLogReachesTheView(t *testing.T) {
 	}
 	if v.Step != "36/?" {
 		t.Errorf("step display = %q, want 36/?", v.Step)
+	}
+}
+
+// The node names the frameworks from what the process was started with. A job
+// running verl for orchestration, megatron for training and sglang for rollout
+// is one job, and a single value would have to throw two of them away.
+func TestFrameworkComesFromTheNodesEvidence(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{frameworkFact: "megatron+sglang+verl"}))
+
+	if v.Spec.Framework != "megatron+sglang+verl" {
+		t.Errorf("framework = %q, want the evidence set", v.Spec.Framework)
 	}
 }

@@ -114,8 +114,13 @@ type jobFacts struct {
 	// stepIndex is the trainer's step counter, -1 until a fact carries it.
 	stepIndex int64
 
-	hasConfig bool
-	config    map[string]float64
+	// frameworkFact is the framework set the node named from evidence: the
+	// PYTHONPATH it was started with, the shared objects it mapped, and the
+	// config's own model_engine. It is a set, not a choice: a colocated job
+	// legitimately runs verl, megatron and sglang at once.
+	frameworkFact string
+	hasConfig     bool
+	config        map[string]float64
 	// ownerKinds is the set of pod controller kinds seen for this job, from
 	// k8s-status (pod.owner_kind). It is a set rather than a single value
 	// because one job has several kinds of pod: a RayJob spawns a submitter
@@ -307,6 +312,10 @@ func jobScoped(e *event.Event) bool {
 		return true
 	case e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config."):
 		return true
+	case e.Metric == jobconfig.MetricFramework:
+		// A job-scoped fact whose name does not start with "config." because it
+		// is a set of names, not a number the config parser produced.
+		return true
 	case e.Source == logpipe.SourceName:
 		return true
 	}
@@ -324,6 +333,11 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 	f.observeCommon(e)
 
 	switch {
+	case e.Metric == jobconfig.MetricFramework:
+		if e.Value.Text != "" && f.frameworkFact == "" {
+			f.frameworkFact = e.Value.Text
+		}
+
 	case e.Metric == cluster.MetricPodOwnerKind:
 		if e.Value.Text != "" {
 			if f.ownerKinds == nil {
@@ -783,14 +797,18 @@ func (f *jobFacts) workload(topo *topology.Index) (topology.WorkloadInfo, bool) 
 // framework infers the training stack. See JobInsightSpec.Framework for why it
 // is inferred and what the two signals are.
 func (f *jobFacts) framework(workloadName string) string {
+	// Evidence beats inference. The node reads what the process was started
+	// with and what it mapped; a name search over the sid found "verl" in jobs
+	// that run three frameworks at once, and found nothing in jobs that do not
+	// advertise their stack in a name.
+	if f.frameworkFact != "" {
+		return f.frameworkFact
+	}
+	// The metric vocabulary is itself evidence: rl./perf./seq./pipe./mem. are
+	// verl's trainer line, and a job emitting them is running verl whatever its
+	// name says.
 	if f.logpipeMetrics {
 		return "verl"
-	}
-	haystack := strings.ToLower(f.sid + " " + workloadName)
-	for _, name := range []string{"verl", "megatron", "deepspeed", "torchrun"} {
-		if strings.Contains(haystack, name) {
-			return name
-		}
 	}
 	return frameworkUnknown
 }
