@@ -253,7 +253,9 @@ func TestDiscoverer_ReadsHydraConfig(t *testing.T) {
 		}
 	}
 
-	wantStats := DiscoverStats{Pods: 1, Reads: 1, ReadOK: 1, Events: len(events)}
+	// effective-config.yaml is tried first and is absent here; the Hydra file
+	// is the second attempt.
+	wantStats := DiscoverStats{Pods: 1, Reads: 2, NotFound: 1, ReadOK: 1, Events: len(events)}
 	if stats != wantStats {
 		t.Errorf("stats = %+v\nwant    %+v", stats, wantStats)
 	}
@@ -300,7 +302,7 @@ func TestDiscoverer_HostJobReadsHydraConfig(t *testing.T) {
 		}
 	}
 
-	wantStats := DiscoverStats{Pods: 1, Reads: 1, ReadOK: 1, Events: len(events)}
+	wantStats := DiscoverStats{Pods: 1, Reads: 2, NotFound: 1, ReadOK: 1, Events: len(events)}
 	if stats != wantStats {
 		t.Errorf("stats = %+v\nwant    %+v", stats, wantStats)
 	}
@@ -341,12 +343,27 @@ func TestDiscoverer_PodAndHostCoexist(t *testing.T) {
 		{PID: 200, HostEntity: hostEntity},
 	})
 
-	if len(events) != 2 {
-		t.Fatalf("config facts = %d, want one per job: %v", len(events), events)
-	}
-	byEntity := make(map[string]*event.Event, len(events))
+	// One tp fact and one framework fact per job: the framework is published
+	// even when the config does not name one, because "no evidence" is a
+	// result once a config was read.
+	configFacts := 0
 	for _, e := range events {
-		byEntity[e.EntityID] = e
+		if e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config.") {
+			configFacts++
+		}
+	}
+	if configFacts != 2 {
+		t.Fatalf("config facts = %d, want one per job: %v", configFacts, events)
+	}
+	byEntity := make(map[string]*event.Event, 2)
+	frameworks := make(map[string]string, 2)
+	for _, e := range events {
+		switch e.Metric {
+		case MetricTensorParallel:
+			byEntity[e.EntityID] = e
+		case MetricFramework:
+			frameworks[e.EntityID] = e.Value.Text
+		}
 	}
 	podFact := byEntity["train-0"]
 	if podFact == nil || podFact.PodUID != "uid-pod" || podFact.Value.Numeric != 2 {
@@ -356,8 +373,11 @@ func TestDiscoverer_PodAndHostCoexist(t *testing.T) {
 	if hostFact == nil || hostFact.PodUID != "" || hostFact.Value.Numeric != 4 {
 		t.Errorf("host fact = %+v", hostFact)
 	}
+	if len(frameworks) != 2 || frameworks["train-0"] != frameworkUnknown || frameworks[hostEntity] != frameworkUnknown {
+		t.Errorf("frameworks = %v, want unknown for both jobs", frameworks)
+	}
 
-	if stats.Pods != 2 || stats.ReadOK != 2 || stats.Events != 2 {
+	if stats.Pods != 2 || stats.ReadOK != 2 || stats.Events != len(events) {
 		t.Errorf("stats = %+v, want two jobs read", stats)
 	}
 }
@@ -391,9 +411,12 @@ func TestDiscoverer_HostJobUnreadableCountsNoEvent(t *testing.T) {
 	}
 }
 
-// The fallbacks exist because the run root is not always the directory Hydra
-// wrote to. The order is part of the contract: a hit stops the walk, and the
+// The fallbacks exist because a run directory is not always where Hydra wrote
+// its config. The order is part of the contract: a hit stops the walk, and the
 // reads counted are the ones actually attempted.
+//
+// measured on this platform, a verl run has effective-config.yaml and no .hydra
+// directory, so the resolved config comes first and the Hydra locations follow.
 func TestDiscoverer_CandidateOrder(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -402,30 +425,39 @@ func TestDiscoverer_CandidateOrder(t *testing.T) {
 		wantReads int
 	}{
 		{
-			name: "run/.hydra wins",
+			name: "effective-config.yaml wins",
 			files: map[string]string{
-				"/work/job-1/run/.hydra/config.yaml": hydraWithTP(2),
-				"/work/job-1/run/config.yaml":        hydraWithTP(3),
+				"/work/job-1/effective-config.yaml":  hydraWithTP(2),
+				"/work/job-1/run/.hydra/config.yaml": hydraWithTP(3),
 			},
 			wantTP:    2,
 			wantReads: 1,
 		},
 		{
-			name: "run/config.yaml is the second choice",
+			name: "run/.hydra is the second choice",
+			files: map[string]string{
+				"/work/job-1/run/.hydra/config.yaml": hydraWithTP(2),
+				"/work/job-1/.hydra/config.yaml":     hydraWithTP(3),
+			},
+			wantTP:    2,
+			wantReads: 2,
+		},
+		{
+			name: ".hydra comes before run/config.yaml",
 			files: map[string]string{
 				"/work/job-1/run/config.yaml":    hydraWithTP(3),
 				"/work/job-1/.hydra/config.yaml": hydraWithTP(4),
 			},
-			wantTP:    3,
-			wantReads: 2,
-		},
-		{
-			name: ".hydra/config.yaml is the last",
-			files: map[string]string{
-				"/work/job-1/.hydra/config.yaml": hydraWithTP(4),
-			},
 			wantTP:    4,
 			wantReads: 3,
+		},
+		{
+			name: "config.yaml is the last YAML",
+			files: map[string]string{
+				"/work/job-1/config.yaml": hydraWithTP(5),
+			},
+			wantTP:    5,
+			wantReads: 5,
 		},
 	}
 	for _, tc := range cases {
@@ -689,11 +721,11 @@ func TestDiscoverer_ReadsPodOnce(t *testing.T) {
 	}
 
 	first, stats := d.Collect(1000, targets)
-	if stats.Reads != 1 || stats.ReadOK != 1 || stats.Cached != 0 {
-		t.Fatalf("first round stats = %+v, want one read", stats)
+	if stats.Reads != 2 || stats.ReadOK != 1 || stats.Cached != 0 {
+		t.Fatalf("first round stats = %+v, want one config read", stats)
 	}
-	if len(first) != 11 {
-		t.Fatalf("first round events = %d, want 11", len(first))
+	if got := len(configValues(first)); got != 11 {
+		t.Fatalf("first round config facts = %d, want 11", got)
 	}
 
 	second, stats := d.Collect(2000, targets)
@@ -897,5 +929,177 @@ func TestDiscoverStats_String(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Errorf("%q does not contain %s", line, want)
 		}
+	}
+}
+
+// The measured feijie4 shape: the job is started through a keep-alive shell, so
+// cwd is "/" and the only pointer to the run directory is PWD in the
+// environment. The config is the launcher's environment dump, a JSON object
+// whose values are strings and whose keys are upper case.
+func TestDiscoverer_PWDAndDriverEnvJSON(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	dir := filepath.Join(proc, "100")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "cmdline"), "/bin/bash\x00run.sh\x00")
+	if err := os.Symlink("/", filepath.Join(dir, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "environ"),
+		"PWD=/xj-home/user/job-1\x00"+
+			"PYTHONPATH=/frozen-source/verl:/frozen-source/uni-agent\x00")
+	writeTestFile(t, filepath.Join(dir, "maps"),
+		"7f00-7f01 r-xp 00000000 00:3b 1 /opt/cache/spark_megatron_sglang/python/bin/python3.12\n")
+	writeTestFile(t, filepath.Join(dir, "root", "xj-home", "user", "job-1", "driver_env.json"), `{
+	  "WORLD_SIZE": "32",
+	  "TP": "8",
+	  "PIPELINE_MODEL_PARALLEL_SIZE": "2",
+	  "CP": "4",
+	  "EP": "8",
+	  "SEQ_LENGTH": "4096",
+	  "MICRO_BATCH_SIZE": "1",
+	  "GLOBAL_BATCH_SIZE": "256",
+	  "TRAIN_ITERS": "30",
+	  "LR": "1.0e-06"
+	}`)
+
+	events, stats := NewDiscoverer(proc).Collect(7, []Target{{PID: 100, HostEntity: "ray:abc"}})
+
+	want := map[string]float64{
+		MetricWorldSize:        32,
+		MetricTensorParallel:   8,
+		MetricPipelineParallel: 2,
+		MetricContextParallel:  4,
+		MetricExpertParallel:   8,
+		MetricSeqLength:        4096,
+		MetricMicroBatchSize:   1,
+		MetricGlobalBatchSize:  256,
+		MetricTotalSteps:       30,
+		MetricLearningRate:     1.0e-06,
+	}
+	got := configValues(events)
+	if len(got) != len(want) {
+		t.Fatalf("config facts = %v, want %v", got, want)
+	}
+	for metric, value := range want {
+		if got[metric] != value {
+			t.Errorf("%s = %v, want %v", metric, got[metric], value)
+		}
+	}
+	if stats.ReadOK != 1 {
+		t.Errorf("stats = %+v, want the driver_env.json read", stats)
+	}
+
+	// cwd was "/", which names no run directory; the file was found through
+	// PWD. The framework is the union of PYTHONPATH and the mapped modules.
+	var framework string
+	for _, e := range events {
+		if e.Metric == MetricFramework {
+			framework = e.Value.Text
+		}
+	}
+	if want := "megatron+sglang+uni-agent+verl"; framework != want {
+		t.Errorf("job.framework = %q, want %q", framework, want)
+	}
+}
+
+// Framework evidence describes the process, not a file: a job whose config
+// cannot be found still gets a job.framework fact when its environment or its
+// mappings name a stack. There is no config.* fact to go with it.
+func TestDiscoverer_FrameworkWithoutConfigFile(t *testing.T) {
+	proc := fakeProc(t, 100, "/usr/bin/python3\x00-m\x00train\x00", nil)
+	writeTestFile(t, filepath.Join(proc, "100", "environ"), "PYTHONPATH=/opt/verl\x00")
+
+	events, stats := NewDiscoverer(proc).Collect(1, []Target{{PID: 100, PodUID: "uid-1"}})
+	if got := len(configValues(events)); got != 0 {
+		t.Fatalf("config facts = %d, want none: %v", got, events)
+	}
+	if len(events) != 1 || events[0].Metric != MetricFramework || events[0].Value.Text != "verl" {
+		t.Fatalf("events = %+v, want one job.framework=verl", events)
+	}
+	if stats.ReadOK != 0 || stats.NoRunRoot != 1 {
+		t.Errorf("stats = %+v, want no config read", stats)
+	}
+}
+
+// A job with no config file and no process evidence produces nothing: no
+// config fact, no framework fact, and no error. The missing file is a counter.
+func TestDiscoverer_NoConfigNoFacts(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	dir := filepath.Join(proc, "100")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "cmdline"), "/bin/bash\x00run.sh\x00")
+	if err := os.MkdirAll(filepath.Join(root, "run"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "run"), filepath.Join(dir, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "environ"), "PWD="+filepath.Join(root, "run")+"\x00")
+
+	events, stats := NewDiscoverer(proc).Collect(1, []Target{{PID: 100, HostEntity: "ray:def"}})
+	if len(events) != 0 {
+		t.Fatalf("emitted %d events for a job with no config and no evidence", len(events))
+	}
+	if stats.Reads != len(configPaths) || stats.NotFound != len(configPaths) {
+		t.Errorf("stats = %+v, want every candidate missing", stats)
+	}
+	if stats.ReadOK != 0 || stats.ParseFailed != 0 || stats.ReadFailed != 0 {
+		t.Errorf("stats = %+v, want no read and no failure", stats)
+	}
+}
+
+// PWD and PYTHONPATH are not always in the same process: the launcher wrapper
+// can carry the run directory while the python rank behind it carries the
+// import path. The framework evidence must come from the process that has it,
+// not only from the first readable environment.
+func TestDiscoverer_FrameworkAcrossProcesses(t *testing.T) {
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	run := "/xj-home/user/job-1"
+
+	wrapper := filepath.Join(proc, "100")
+	if err := os.MkdirAll(wrapper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(wrapper, "cmdline"), "/bin/bash\x00run.sh\x00")
+	writeTestFile(t, filepath.Join(wrapper, "environ"), "PWD="+run+"\x00")
+	writeTestFile(t, filepath.Join(wrapper, "maps"),
+		"7f00-7f01 r-xp 00000000 00:3b 1 /bin/bash\n")
+
+	worker := filepath.Join(proc, "101")
+	if err := os.MkdirAll(worker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(worker, "cmdline"), "/usr/bin/python3\x00-m\x00train\x00")
+	writeTestFile(t, filepath.Join(worker, "environ"), "PYTHONPATH=/frozen-source/verl\x00")
+	writeTestFile(t, filepath.Join(worker, "maps"),
+		"7f02-7f03 r-xp 00000000 00:3b 1 /opt/cache/spark_megatron_sglang/python/bin/python3.12\n")
+	// The PWD base is interpreted against the process that supplied it: in a
+	// pod every rank shares one root, so the wrapper's root is the right place.
+	writeTestFile(t, filepath.Join(wrapper, "root", "xj-home", "user", "job-1", "driver_env.json"),
+		`{"WORLD_SIZE": "8"}`)
+
+	events, _ := NewDiscoverer(proc).Collect(1, []Target{
+		{PID: 100, PodUID: "uid-1"},
+		{PID: 101, PodUID: "uid-1"},
+	})
+
+	var framework string
+	for _, e := range events {
+		if e.Metric == MetricFramework {
+			framework = e.Value.Text
+		}
+	}
+	if want := "megatron+sglang+verl"; framework != want {
+		t.Errorf("job.framework = %q, want %q", framework, want)
+	}
+	if got := configValues(events)[MetricWorldSize]; got != 8 {
+		t.Errorf("world_size = %v, want 8", got)
 	}
 }

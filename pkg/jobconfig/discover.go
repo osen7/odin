@@ -15,9 +15,12 @@ import (
 	"github.com/osen7/odin/pkg/event"
 )
 
-// This file is the other half of the package: jobconfig.go parses a Hydra
-// config it is handed, and this file finds one in a running training process
-// and hands it over.
+// This file is the other half of the package: jobconfig.go parses the config
+// document it is handed, and this file finds one in a running training process
+// and hands it over. The document is not always Hydra's: a verl run writes an
+// effective-config.yaml and a launcher writes environment dumps, and the base
+// directory is not always the entry script's (a keep-alive shell keeps cwd "/"
+// and names the run directory only in PWD). Both are covered below.
 //
 // # Why /proc/<pid>/root
 //
@@ -129,22 +132,56 @@ const (
 	// maxConfigBytesCeiling clamps a configured MaxBytes. A caller asking for
 	// a gigabyte is not asking for a bounded read.
 	maxConfigBytesCeiling int64 = 64 << 20
+
+	// maxEnvironBytes bounds /proc/<pid>/environ. The block can reach ARG_MAX
+	// (2 MiB); a real launcher environment is a few KiB, and the keys this
+	// package reads (PWD, PYTHONPATH) are small.
+	maxEnvironBytes = 256 << 10
+
+	// maxMapsBytes bounds /proc/<pid>/maps for framework evidence. The
+	// interpreter and the loaded extension modules are at the front of the
+	// file; 64 KiB covers several hundred mappings.
+	maxMapsBytes = 64 << 10
+
+	// maxConfigBases bounds how many distinct directories one job is searched
+	// under. A job's ranks normally resolve one or two; the cap keeps a
+	// pathological job from turning one scrape into thousands of opens.
+	maxConfigBases = 8
+
+	// maxEnvironProbes bounds how many processes' environments are read while
+	// looking for PWD. Every rank of a job is launched with the same
+	// environment, so one is normally enough; the small cap covers a wrapper
+	// whose environment is stripped without paying a read per rank.
+	maxEnvironProbes = 4
 )
 
-// configPaths are the places a run root may keep its resolved Hydra config,
-// relative to the run root, in priority order. The first one that reads and
-// parses wins; the rest are not opened. All three are container paths: they are
+// configPaths are the places a run directory may keep its resolved config,
+// relative to a base candidate, in priority order. The first one that reads and
+// parses wins; the rest are not opened. All are process-visible paths: they are
 // joined under <procroot>/<pid>/root, never under the agent's own root, because
 // the agent has no mount of that filesystem.
+//
+// The order is the one measured on the platform, not the one Hydra documents:
+//
+//   - verl dumps the fully resolved config next to its output. Measured on a
+//     Ray job: 45 KiB of nested YAML named effective-config.yaml, with no
+//     .hydra directory anywhere.
+//   - Hydra's own locations come next. run/.hydra is what a Hydra app that
+//     chdirs into run/ writes; .hydra is what the launch-from-here layout
+//     writes; config.yaml is a resolved config some launchers copy to the root.
+//     run/config.yaml is kept from the first version of this list.
+//   - The two environment dumps come last because they carry no parallelism on
+//     their own. They are candidates because a run directory that has neither
+//     a Hydra config nor an effective-config still says how many ranks it was
+//     given, and a launcher's env dump is where that number lives.
 var configPaths = []string{
-	"run/.hydra/config.yaml",
-	"run/config.yaml",
-	".hydra/config.yaml",
-	// verl dumps the fully resolved config next to its output, and on this
-	// platform that file -- not a .hydra directory -- is what a run actually
-	// has. Measured on a Ray job: 45 KiB of nested YAML under the working
-	// directory.
 	"effective-config.yaml",
+	"run/.hydra/config.yaml",
+	".hydra/config.yaml",
+	"run/config.yaml",
+	"config.yaml",
+	"driver_env.json",
+	"runtime_env.yaml",
 }
 
 var (
@@ -254,10 +291,12 @@ type Discoverer struct {
 
 // entry is the cached outcome for one job.
 //
-// ok means a config parsed and its events can be re-published. done means no
-// further read will be attempted: either the config was read, or a file was
-// found and was not YAML, which re-reading will not change. retryAt is when an
-// I/O failure may be retried; it is zero for a job that has not been tried.
+// ok means there is something to publish: a config parsed, a framework was
+// determined, or both. done means no further read will be attempted: either
+// the config was read, a file was found and was not YAML, or the decision
+// rested on a process environment that does not change while the process
+// lives. retryAt is when an I/O failure may be retried; it is zero for a job
+// that has not been tried.
 //
 // entity is what the events name as their subject: the pod name (or
 // "pod-<uid>") for a pod job, the hostjob entity for a host job. podUID stays
@@ -394,8 +433,8 @@ type DiscoverStats struct {
 
 	// OverCap counts jobs skipped by MaxPodsPerRound, Budget counts jobs
 	// skipped because RoundBudget was spent, and Empty counts configs that
-	// parsed into no facts at all (no parallelism, no plan: a job that does
-	// not use any of the keys this package reads).
+	// parsed into no facts at all (no parallelism, no plan and no framework:
+	// a file that does not use any of the keys this package reads).
 	OverCap int `json:"over_cap"`
 	Budget  int `json:"budget"`
 	Empty   int `json:"empty"`
@@ -500,13 +539,37 @@ func (d *Discoverer) takeJob(jobsLeft *int, deadline time.Time, stats *DiscoverS
 	return true
 }
 
-// read resolves one job's run root, reads the first candidate that parses, and
-// returns the entry to cache. Every failure is recorded in stats and turned
-// into an entry that says when (or whether) to try again.
+// read resolves the directories one job may keep its config in, reads the
+// first candidate that parses, and returns the entry to cache. Every failure
+// is recorded in stats and turned into an entry that says when (or whether) to
+// try again.
+//
+// Resolution order is base candidates then file candidates. The entry script's
+// directory stays first because that is the contract a Hydra pod has always
+// had; after it come the process's working directory, the PWD it was launched
+// with, and the directory of the first .py on its command line. PWD is not
+// redundant with cwd: a job started through `su -c` keeps cwd "/" while its
+// environment still names the run directory, and that was the only pointer a
+// measured production run had.
+//
+// The framework is read from the same probe as PWD: PYTHONPATH from the
+// process environment and the loaded modules from /proc/<pid>/maps. It is
+// computed even when no config file parses, because it describes the process,
+// not the file.
 func (d *Discoverer) read(key string, targets []Target, now time.Time, deadline time.Time, stats *DiscoverStats) *entry {
-	runroot, podName, pid := d.resolveRunRoot(targets, deadline, stats)
+	probe := d.probe(targets, deadline, stats)
 
-	e := &entry{seen: now, podName: podName, pid: pid}
+	podName := ""
+	for _, t := range targets {
+		if t.PodName != "" {
+			podName = t.PodName
+			break
+		}
+	}
+	e := &entry{seen: now, podName: podName}
+	if len(probe.envs) > 0 {
+		e.pid = probe.envs[0].pid
+	}
 	if len(targets) > 0 && targets[0].PodUID != "" {
 		e.podUID = key
 		e.entity = podName
@@ -518,56 +581,83 @@ func (d *Discoverer) read(key string, targets []Target, now time.Time, deadline 
 		// the event subject the rank and peer facts use.
 		e.entity = key
 	}
-	if runroot == "" {
-		// No launcher script in any command line. A Ray job does not have one:
-		// the pod runs raylet and the workers are forked with a rewritten argv.
-		// What it does have is a working directory, and verl writes the fully
-		// resolved config there. Nothing to configure -- the directory is read
-		// from the process itself.
-		runroot, pid = d.cwdRunRoot(targets, deadline, stats)
-	}
-	if runroot == "" {
-		// Asking again next round costs one cmdline read per process and
-		// cannot succeed before the job's launcher restarts, so the job waits
-		// out the retry window like any other failure.
-		e.retryAt = now.Add(d.RetryAfter)
-		return e
+
+	// The stack the processes name. PYTHONPATH says what was put on the import
+	// path; maps says what was actually mapped. Both are needed: on a measured
+	// run PYTHONPATH named verl, uni-agent and tokenflow while the mapped
+	// extensions named megatron and sglang, and the job runs all of them. Both
+	// are collected from every environment that was read, because the process
+	// that carries PWD and the process that carries PYTHONPATH are not always
+	// the same one.
+	frameworks := frameworkSet{}
+	for _, ep := range probe.envs {
+		for _, dir := range strings.Split(ep.env["PYTHONPATH"], string(os.PathListSeparator)) {
+			frameworks.addPath(dir)
+		}
+		d.addMappedFrameworks(ep.pid, deadline, frameworks)
 	}
 
-	base := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(pid), 10), "root")
+	var cfg Config
+	parsed := false
 	badYAML := false
-	for _, rel := range configPaths {
-		path, ok := joinUnder(base, runroot, rel)
-		if !ok {
-			// Unreachable while cleanRunRoot holds, and checked anyway: this
-			// join is the one place a path from another process becomes a file
-			// this one opens.
-			stats.UnsafeRunRoot++
-			continue
+	for _, cand := range probe.bases {
+		base := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(cand.pid), 10), "root")
+		for _, rel := range configPaths {
+			path, ok := joinUnder(base, cand.dir, rel)
+			if !ok {
+				// Unreachable while cleanRunRoot holds, and checked anyway:
+				// this join is the one place a path from another process
+				// becomes a file this one opens.
+				stats.UnsafeRunRoot++
+				continue
+			}
+			stats.Reads++
+			raw, err := readFileBounded(path, d.MaxBytes, clampTimeout(d.Timeout, deadline))
+			if err != nil {
+				stats.countReadError(err)
+				continue
+			}
+			c, err := ParseHydra(bytes.NewReader(raw))
+			if err != nil {
+				// A file that parses into no YAML mapping is not this run's
+				// config. Try the next candidate once; if none parses, stop
+				// reading this job entirely, because the bytes cannot change
+				// while the job lives.
+				badYAML = true
+				stats.ParseFailed++
+				continue
+			}
+			stats.ReadOK++
+			cfg, parsed = c, true
+			e.pid = cand.pid
+			break
 		}
-		stats.Reads++
-		raw, err := readFileBounded(path, d.MaxBytes, clampTimeout(d.Timeout, deadline))
-		if err != nil {
-			stats.countReadError(err)
-			continue
+		if parsed {
+			break
 		}
-		cfg, err := ParseHydra(bytes.NewReader(raw))
-		if err != nil {
-			// A file that parses into no YAML mapping is not this run's config.
-			// Try the next candidate once; if none parses, stop reading this pod
-			// entirely, because the bytes cannot change while the pod lives.
-			badYAML = true
-			stats.ParseFailed++
-			continue
+	}
+
+	if parsed {
+		for _, word := range strings.Split(cfg.Framework, "+") {
+			frameworks.add(word)
 		}
-		stats.ReadOK++
-		if len(cfg.FieldSources) == 0 {
+	}
+	framework := frameworks.String()
+	if framework == "" && parsed && len(cfg.FieldSources) > 0 {
+		// The config stated numbers, so this was a training config; the
+		// environment and the mappings named no stack in it. Publish the
+		// negative result rather than leaving a consumer to guess.
+		framework = frameworkUnknown
+	}
+	cfg.Framework = framework
+
+	if parsed || framework != "" {
+		e.cfg, e.ok, e.done = cfg, true, true
+		if parsed && framework == "" {
 			stats.Empty++
 		}
-		e.cfg, e.ok, e.done = cfg, true, true
 		return e
 	}
-
 	if badYAML {
 		e.done = true
 		return e
@@ -576,19 +666,50 @@ func (d *Discoverer) read(key string, targets []Target, now time.Time, deadline 
 	return e
 }
 
-// resolveRunRoot walks a job's processes until one command line names an entry
-// script. It is per process because only the launcher has that line; the
-// workers' command lines are `python ...` and say nothing about the run root.
-// The result is a container path for a pod job and a host path for a host job;
-// either way it is joined under that process's /proc/<pid>/root.
-func (d *Discoverer) resolveRunRoot(targets []Target, deadline time.Time, stats *DiscoverStats) (string, string, uint32) {
-	podName := ""
+// baseCandidate is one directory to look for a config in, and the process whose
+// /proc/<pid>/root must be used to interpret it. The two travel together
+// because a PWD or cwd read from one process describes that process's
+// filesystem, not whichever rank happened to be first.
+type baseCandidate struct {
+	dir string
+	pid uint32
+}
+
+// envProbe is one process whose environment was read, kept with its pid so the
+// mappings the framework evidence comes from are the readings of the same
+// process.
+type envProbe struct {
+	pid uint32
+	env map[string]string
+}
+
+// probeResult is one job's candidate bases and the environments read while
+// looking for PWD and PYTHONPATH.
+type probeResult struct {
+	bases []baseCandidate
+	envs  []envProbe
+}
+
+// probe collects the directories a job's processes name and reads one
+// process's environment, which supplies both the PWD base and the PYTHONPATH
+// framework evidence.
+//
+// It walks the job's processes separately for each source because each source
+// succeeds on a different process: the entry script exists only in the
+// launcher's command line, the working directory exists in every process, and
+// PWD exists in the environment. The environment walk stops at the first
+// readable environment that carries a PWD: one run directory and one import
+// path describe the whole job.
+func (d *Discoverer) probe(targets []Target, deadline time.Time, stats *DiscoverStats) probeResult {
+	var res probeResult
+	var entryBases, cwdBases, pwdBases, scriptBases []baseCandidate
 	unsafe := false
 	readable := 0
+
+	// One pass over the command lines yields both the entry script's run root
+	// and the first .py script's directory, so a 64 KiB read per process is
+	// paid once rather than twice.
 	for _, t := range targets {
-		if podName == "" {
-			podName = t.PodName
-		}
 		path := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(t.PID), 10), "cmdline")
 		raw, err := readFileBounded(path, maxCmdlineBytes, clampTimeout(d.Timeout, deadline))
 		if err != nil {
@@ -601,25 +722,189 @@ func (d *Discoverer) resolveRunRoot(targets []Target, deadline time.Time, stats 
 			continue
 		}
 		readable++
-		root, err := RunRootFromCmdline(raw)
-		if err != nil {
-			if errors.Is(err, ErrUnsafeRunRoot) {
-				unsafe = true
-			}
+		if root, err := RunRootFromCmdline(raw); err == nil {
+			entryBases = append(entryBases, baseCandidate{dir: root, pid: t.PID})
+		} else if errors.Is(err, ErrUnsafeRunRoot) {
+			unsafe = true
+		}
+		if dir := firstScriptDir(raw); dir != "" {
+			scriptBases = append(scriptBases, baseCandidate{dir: dir, pid: t.PID})
+		}
+	}
+
+	// cwd is a symlink, so it is read with readlink rather than as a file.
+	for _, t := range targets {
+		link := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(t.PID), 10), "cwd")
+		target, err := os.Readlink(link)
+		if err != nil || !strings.HasPrefix(target, "/") {
 			continue
 		}
-		return root, podName, t.PID
+		cwdBases = append(cwdBases, baseCandidate{dir: target, pid: t.PID})
 	}
-	switch {
-	case unsafe:
-		stats.UnsafeRunRoot++
-	case readable > 0:
-		// The command lines were readable and none named an entry script: this
-		// pod does not launch through one. A pod whose command lines were all
-		// gone says nothing about its launcher, so it is counted as gone only.
-		stats.NoRunRoot++
+
+	// PWD and PYTHONPATH are not necessarily in the same process: measured on
+	// a measured Ray job the first target was a wrapper whose environment
+	// carried neither the run directory nor the import path, while the python
+	// rank behind it carried both. So up to maxEnvironProbes environments are
+	// kept, not only the first one, and the walk stops once both a PWD and a
+	// PYTHONPATH have been seen. The cap is what keeps a job with a hundred
+	// stripped ranks from costing a hundred 256 KiB reads.
+	probes := 0
+	havePWD, havePythonPath := false, false
+	for _, t := range targets {
+		if probes >= maxEnvironProbes || (havePWD && havePythonPath) {
+			break
+		}
+		probes++
+		env, err := d.readEnviron(t.PID, deadline)
+		if err != nil {
+			continue
+		}
+		res.envs = append(res.envs, envProbe{pid: t.PID, env: env})
+		if !havePWD {
+			if pwd := env["PWD"]; pwd != "" && strings.HasPrefix(pwd, "/") {
+				pwdBases = append(pwdBases, baseCandidate{dir: pwd, pid: t.PID})
+				havePWD = true
+			}
+		}
+		if env["PYTHONPATH"] != "" {
+			havePythonPath = true
+		}
 	}
-	return "", podName, 0
+
+	// The order is the contract: entry script (the Hydra layout), then cwd,
+	// then PWD, then the script directory. A base is cleaned and de-duplicated
+	// before it is kept, and the list is capped so one pathological job cannot
+	// turn a scrape into thousands of opens.
+	seen := make(map[string]bool, 4)
+	addBases := func(list []baseCandidate) {
+		for _, b := range list {
+			if len(res.bases) >= maxConfigBases {
+				return
+			}
+			cleaned, err := cleanRunRoot(b.dir)
+			if err != nil {
+				// PWD is attacker-controlled environment; refusing it is the
+				// same check the run root gets.
+				unsafe = true
+				continue
+			}
+			if seen[cleaned] {
+				continue
+			}
+			seen[cleaned] = true
+			res.bases = append(res.bases, baseCandidate{dir: cleaned, pid: b.pid})
+		}
+	}
+	addBases(entryBases)
+	addBases(cwdBases)
+	addBases(pwdBases)
+	addBases(scriptBases)
+
+	if len(res.bases) == 0 {
+		switch {
+		case unsafe:
+			stats.UnsafeRunRoot++
+		case readable > 0:
+			// The command lines were readable and no source named a usable
+			// directory: this job does not launch through an entry script and
+			// has no cwd, PWD or script path we can use.
+			stats.NoRunRoot++
+		}
+	}
+	return res
+}
+
+// firstScriptDir returns the directory of the first absolute .py argument on a
+// command line, which is where a run launched as `python <runroot>/driver.py`
+// keeps its config. A relative path names no directory that can be resolved
+// from here, and a bare script name is argv noise; both are skipped.
+func firstScriptDir(cmdline []byte) string {
+	for _, arg := range strings.Split(string(cmdline), "\x00") {
+		if !strings.HasSuffix(arg, ".py") {
+			continue
+		}
+		end := strings.LastIndexByte(arg, '/')
+		if end < 0 {
+			continue
+		}
+		dir := arg[:end]
+		if dir == "" {
+			dir = "/"
+		}
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		return dir
+	}
+	return ""
+}
+
+// readEnviron reads and parses one process's environment block.
+//
+// The block can be up to ARG_MAX (2 MiB); the cap is far below that and still
+// far above any real environment. A truncated block yields the entries that fit
+// and is not an error: the keys this package looks for are small and near the
+// front of every launcher's environment.
+func (d *Discoverer) readEnviron(pid uint32, deadline time.Time) (map[string]string, error) {
+	path := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(pid), 10), "environ")
+	raw, err := readFilePrefix(path, maxEnvironBytes, clampTimeout(d.Timeout, deadline))
+	if err != nil {
+		return nil, err
+	}
+	return parseEnviron(raw), nil
+}
+
+// parseEnviron splits the kernel's environment block: NUL-terminated
+// KEY=VALUE entries with no trailing newline. Only the first '=' separates key
+// from value; an entry with an empty key is ignored, and a repeated key keeps
+// its last value.
+func parseEnviron(raw []byte) map[string]string {
+	env := make(map[string]string)
+	for len(raw) > 0 {
+		var entry []byte
+		if i := bytes.IndexByte(raw, 0); i >= 0 {
+			entry, raw = raw[:i], raw[i+1:]
+		} else {
+			entry, raw = raw, nil
+		}
+		if len(entry) == 0 {
+			continue
+		}
+		eq := bytes.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		env[string(entry[:eq])] = string(entry[eq+1:])
+	}
+	return env
+}
+
+// addMappedFrameworks adds the framework words named by the files a process
+// has mapped.
+//
+// Only the first maxMapsBytes are read. The interpreter and the extension
+// modules are at the front of a process's mappings (the python binary is the
+// first executable mapping, the loaded .so files follow), and 64 KiB covers
+// several hundred entries, which is far more than a training rank maps before
+// the extensions this looks for. Reading the whole file would make one scrape
+// proportional to the process's address space -- the opposite of a bound.
+func (d *Discoverer) addMappedFrameworks(pid uint32, deadline time.Time, set frameworkSet) {
+	path := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(pid), 10), "maps")
+	raw, err := readFilePrefix(path, maxMapsBytes, clampTimeout(d.Timeout, deadline))
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		// address perms offset dev inode pathname -- the pathname is the sixth
+		// field and is the only one that can name a framework. It may contain
+		// spaces, so the rest of the line is joined back together.
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		set.addPath(strings.Join(fields[5:], " "))
+	}
 }
 
 // joinUnder joins a container-relative candidate under the process root and
@@ -784,6 +1069,25 @@ func readFileBounded(path string, max int64, timeout time.Duration) ([]byte, err
 	return awaitRead(ch, timeout)
 }
 
+// readFilePrefix reads at most max bytes from the front of path. Unlike
+// readFileBounded it does not treat a longer file as an error: /proc files
+// report a zero size and are unbounded by nature, and the caller here wants a
+// prefix, not the whole address space.
+func readFilePrefix(path string, max int64, timeout time.Duration) ([]byte, error) {
+	ch := make(chan readResult, 1)
+	go func() {
+		f, err := os.Open(path)
+		if err != nil {
+			ch <- readResult{err: err}
+			return
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, max))
+		ch <- readResult{data: raw, err: err}
+	}()
+	return awaitRead(ch, timeout)
+}
+
 // readResult carries one background read's outcome.
 type readResult struct {
 	data []byte
@@ -853,28 +1157,4 @@ func checkSizeAndType(fi os.FileInfo, max int64) error {
 		return errTooLarge
 	}
 	return nil
-}
-
-// cwdRunRoot returns a process's working directory as the place to look for a
-// config, which is where a Ray-launched job keeps it.
-//
-// It requires an absolute path and nothing else: the directory is used as the
-// base for a bounded set of relative candidates, and every candidate still goes
-// through joinUnder, so a cwd of "/" cannot widen the search.
-func (d *Discoverer) cwdRunRoot(targets []Target, deadline time.Time, stats *DiscoverStats) (string, uint32) {
-	for _, t := range targets {
-		dir := filepath.Join(d.procRoot(), strconv.FormatUint(uint64(t.PID), 10))
-		// cwd is a symlink, so it is read with readlink rather than as a file.
-		target, err := os.Readlink(filepath.Join(dir, "cwd"))
-		if err != nil || !strings.HasPrefix(target, "/") {
-			continue
-		}
-		cleaned, err := cleanRunRoot(target)
-		if err != nil {
-			stats.UnsafeRunRoot++
-			continue
-		}
-		return cleaned, t.PID
-	}
-	return "", 0
 }
