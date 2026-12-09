@@ -66,6 +66,11 @@ import (
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu`
 // +kubebuilder:printcolumn:name="FETCH",type=string,JSONPath=`.status.fetch`
 // +kubebuilder:printcolumn:name="NET",type=string,JSONPath=`.status.net`
+// STUCK is the wait channel most of the job's ranks are blocked in. It is a
+// status string for the same reason RANKS is: the column reads
+// "ep_poll×8", which is spec.stuckWchan and spec.stuckRanks rendered together,
+// and a printer column cannot join two fields.
+// +kubebuilder:printcolumn:name="STUCK",type=string,JSONPath=`.status.stuck`
 // +kubebuilder:printcolumn:name="STATE",type=string,JSONPath=`.spec.state`
 // +kubebuilder:printcolumn:name="PHASE",type=string,JSONPath=`.status.phase`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
@@ -219,6 +224,24 @@ type JobInsightSpec struct {
 	TCPRetrans       int64 `json:"tcpRetrans"`
 	TCPRetransMax10s int64 `json:"tcpRetransMax10s"`
 
+	// StuckWchan is the kernel wait channel the most of this job's ranks are
+	// blocked in this round, and StuckRanks is how many ranks report it.
+	//
+	// A wait channel is the one answer /proc gives to "stuck where": it
+	// distinguishes a rank waiting on a socket (ep_poll), on a lock
+	// (futex_wait), on a child process (do_wait), on a network filesystem
+	// (nfs_*), and on the driver (an nvidia ioctl), which no utilisation,
+	// progress or log fact can tell apart. The value is the kernel symbol as
+	// /proc reports it, so it is a name rather than a closed vocabulary: the
+	// kernel decides what to print, and a symbol Odin has never seen is still
+	// a correct answer.
+	//
+	// StuckWchan is empty when no wchan fact reached the job, which means "not
+	// measured" and never "no rank is blocked". StuckRanks is the count of
+	// ranks behind that answer, not a count of threads.
+	StuckWchan string `json:"stuckWchan,omitempty"`
+	StuckRanks int    `json:"stuckRanks,omitempty"`
+
 	// State: healthy / degraded / stalled / failed / unknown.
 	//
 	// It summarises what Odin knows, not what it hopes: unknown means the
@@ -262,8 +285,9 @@ type JobInsightStatus struct {
 	// "finished" must not be confused with "healthy".
 	Phase string `json:"phase,omitempty"`
 
-	// Ranks, Step, GPU, Fetch and Net are the printer-column renderings of the
-	// spec numbers: "31/32", "1200/5000", "0.94/0.99/1", "3/400ms", "12/7".
+	// Ranks, Step, GPU, Fetch, Net and Stuck are the printer-column renderings
+	// of the spec numbers: "31/32", "1200/5000", "0.94/0.99/1", "3/400ms",
+	// "12/7", "ep_poll×8".
 	//
 	// They exist because a CRD printer column evaluates exactly one JSONPath
 	// and cannot combine two fields, and "31/32" is the reading that makes a
@@ -277,6 +301,11 @@ type JobInsightStatus struct {
 	// "-" when the eBPF probe delivered nothing for the job.
 	Fetch string `json:"fetch,omitempty"`
 	Net   string `json:"net,omitempty"`
+
+	// Stuck is the wait-channel column: "ep_poll×8" when eight ranks are
+	// blocked in ep_poll, "-" when no wchan fact reached the job. The dash is
+	// the same statement Fetch and Net print it for: nothing was measured.
+	Stuck string `json:"stuck,omitempty"`
 }
 
 // JobInsightList contains a list of JobInsight.

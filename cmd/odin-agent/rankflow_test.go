@@ -316,6 +316,10 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 		PeerRanked:       2,
 		PeerGone:         1, // pid 300, read for peers despite having no rank
 		PeerEvents:       2,
+		// Both ranked processes are walked for their wait channels, and this
+		// fixture has no task tree for either: two processes attempted, two
+		// reads that could not be made, and no fact invented from it.
+		Wchan: wchanStats{Procs: 2, ReadFailed: 2},
 		// Three pod processes share one pod UID and none has a cmdline in
 		// this fixture: one pod, three gone command lines, no config read.
 		Config: jobconfig.DiscoverStats{
@@ -750,6 +754,9 @@ func TestFactSource_OneBadProcessDoesNotStopTheRound(t *testing.T) {
 		// be. pid 200 exited, and that is churn for both reads rather than a
 		// failure of either.
 		GPUFDFailed: 1,
+		// Same fixture, same missing task tree: the two readable ranks are
+		// walked and their thread state cannot be read.
+		Wchan: wchanStats{Procs: 2, ReadFailed: 2},
 		Config: jobconfig.DiscoverStats{
 			Pods:        1,
 			CmdlineGone: 2,
