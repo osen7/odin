@@ -11,6 +11,7 @@ import (
 
 	"github.com/osen7/odin/pkg/event"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -43,6 +44,24 @@ func statusPod(name, namespace, sid string, phase corev1.PodPhase) *corev1.Pod {
 		Spec:   corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{Phase: phase},
 	}
+}
+
+func statusNode(name string) *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+}
+
+// statusGPUContainer is one container requesting GPU devices. useLimits picks
+// the shape: limits is what a training job sets, and requests-only is the
+// fallback the source has to tolerate.
+func statusGPUContainer(name string, gpu int64, useLimits bool) corev1.Container {
+	q := *resource.NewQuantity(gpu, resource.DecimalSI)
+	c := corev1.Container{Name: name}
+	if useLimits {
+		c.Resources.Limits = corev1.ResourceList{gpuResourceName: q}
+	} else {
+		c.Resources.Requests = corev1.ResourceList{gpuResourceName: q}
+	}
+	return c
 }
 
 func statusEvent(name string, pod *corev1.Pod, reason, message string, ts time.Time) *corev1.Event {
@@ -211,6 +230,89 @@ func TestK8sStatusScope(t *testing.T) {
 		if e.PodName == "coredns" {
 			t.Fatal("a kube-system pod with no training owner was collected")
 		}
+	}
+}
+
+// node.gpu_allocated is the scheduler's accounting: every pod on every node,
+// limits before requests, and a zero fact for a node with no GPU pods.
+func TestK8sStatusGPUAllocatedPerNode(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	// Two containers, two limits: the pod asks for four plus four.
+	multi := statusPod("multi", "training", "sid-a", corev1.PodRunning)
+	multi.Spec.NodeName = "node-a"
+	multi.Spec.Containers = []corev1.Container{
+		statusGPUContainer("trainer", 4, true),
+		statusGPUContainer("dataloader", 4, true),
+	}
+	// No GPU request at all: common, and contributes nothing.
+	cpuOnly := statusPod("cpu-only", "training", "sid-b", corev1.PodRunning)
+	cpuOnly.Spec.NodeName = "node-a"
+	cpuOnly.Spec.Containers = []corev1.Container{{Name: "trainer"}}
+
+	// Requests only: still a device the scheduler booked.
+	requestsOnly := statusPod("requests-only", "training", "sid-c", corev1.PodRunning)
+	requestsOnly.Spec.NodeName = "node-b"
+	requestsOnly.Spec.Containers = []corev1.Container{statusGPUContainer("trainer", 3, false)}
+
+	// A non-job pod is in scope for allocation: the device plugin does not care
+	// which label a pod carries.
+	system := statusPod("gpu-daemon", "kube-system", "", corev1.PodRunning)
+	system.Spec.NodeName = "node-b"
+	system.Spec.Containers = []corev1.Container{statusGPUContainer("daemon", 1, true)}
+
+	// Not scheduled: consumes nothing anywhere.
+	unbound := statusPod("pending", "training", "sid-d", corev1.PodPending)
+	unbound.Spec.NodeName = ""
+	unbound.Spec.Containers = []corev1.Container{statusGPUContainer("trainer", 8, true)}
+
+	src := NewK8sStatusSource(newStatusTestClient(t,
+		statusNode("node-a"), statusNode("node-b"), statusNode("node-c"),
+		multi, cpuOnly, requestsOnly, system, unbound))
+	got := scrapeStatus(t, src, now)
+
+	for node, want := range map[string]float64{"node-a": 8, "node-b": 4, "node-c": 0} {
+		fact := statusFact(t, got, node, "", MetricNodeGPUAllocated)
+		if fact.Kind != event.KindConfigFact {
+			t.Errorf("%s: Kind = %v, want KindConfigFact", node, fact.Kind)
+		}
+		if fact.Value.Kind != event.ValueNumeric || fact.Value.Numeric != want {
+			t.Errorf("%s: value = %+v, want numeric %v", node, fact.Value, want)
+		}
+		if fact.NodeID != node {
+			t.Errorf("%s: NodeID = %q, want the node", node, fact.NodeID)
+		}
+	}
+}
+
+// The scheduler charges a pod max(sum(app containers), max(init container)):
+// init containers run one at a time, so their request is a floor, not an
+// addition.
+func TestK8sStatusGPUAllocatedInitContainerIsAFloor(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	appWins := statusPod("app-wins", "training", "sid-a", corev1.PodRunning)
+	appWins.Spec.NodeName = "node-a"
+	appWins.Spec.InitContainers = []corev1.Container{statusGPUContainer("prepare", 2, false)}
+	appWins.Spec.Containers = []corev1.Container{
+		statusGPUContainer("trainer", 3, true),
+		statusGPUContainer("dataloader", 3, true),
+	}
+
+	initWins := statusPod("init-wins", "training", "sid-b", corev1.PodRunning)
+	initWins.Spec.NodeName = "node-b"
+	initWins.Spec.InitContainers = []corev1.Container{statusGPUContainer("prepare", 8, false)}
+	initWins.Spec.Containers = []corev1.Container{statusGPUContainer("trainer", 4, true)}
+
+	src := NewK8sStatusSource(newStatusTestClient(t,
+		statusNode("node-a"), statusNode("node-b"), appWins, initWins))
+	got := scrapeStatus(t, src, now)
+
+	if v := statusFact(t, got, "node-a", "", MetricNodeGPUAllocated).Value.Numeric; v != 6 {
+		t.Errorf("node-a allocation = %v, want 6 (app containers add up)", v)
+	}
+	if v := statusFact(t, got, "node-b", "", MetricNodeGPUAllocated).Value.Numeric; v != 8 {
+		t.Errorf("node-b allocation = %v, want 8 (init request is a floor)", v)
 	}
 }
 

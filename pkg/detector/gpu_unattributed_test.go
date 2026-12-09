@@ -30,6 +30,21 @@ func testFBUsed(ts uint64, node string, gpu int, bytes float64, pod, namespace s
 	}
 }
 
+// testGPUAllocated is the per-node scheduler accounting pkg/cluster publishes:
+// how many GPUs the pods on the node requested this round. Zero is a fact and
+// has to be distinguishable from a missing fact.
+func testGPUAllocated(ts uint64, node string, count int) *event.Event {
+	return &event.Event{
+		TS:       ts,
+		Kind:     event.KindConfigFact,
+		Source:   "k8s",
+		EntityID: node,
+		Metric:   MetricNodeGPUAllocated,
+		NodeID:   node,
+		Value:    event.Value{Kind: event.ValueNumeric, Numeric: float64(count)},
+	}
+}
+
 // testHostRankEvent is a host job's rank fact: the agent's "rank" metric under
 // the "host:<uid>:<path>" entity, the shape rank_integrity_test.go uses.
 func testHostRankEvent(ts uint64, node, entity string, pid uint32, rank int) *event.Event {
@@ -62,13 +77,18 @@ func testHostGPUDeviceEvent(ts uint64, node, entity string, pid uint32, device s
 
 func gpuTestDetail(s *Scene) string { return strings.Join(s.Detail, "\n") }
 
-// A series that names a pod belongs to that pod's allocation. The scheduler
-// admitted it, so it is not invisible and must not be reported.
+// A series that names a pod resolved the process: the exporter attributed it,
+// so the device is not part of "in use without attribution". This stays true
+// even when the scheduler's accounting says no pod requested anything -- the
+// label is still evidence when it is present, only not proof when it is absent.
 func TestGPUUnattributed_AttributedIsSilent(t *testing.T) {
 	d := &GPUUnattributedDetector{}
 	for round := 0; round < 4; round++ {
 		ts := uint64(1000 + round*30000)
-		evs := []*event.Event{testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "train-0", "default")}
+		evs := []*event.Event{
+			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "train-0", "default"),
+			testGPUAllocated(ts, gpuTestNode, 0),
+		}
 		if scenes := d.Detect(evs, nil); len(scenes) != 0 {
 			t.Fatalf("round %d: got %d scenes on a pod-attributed device, want 0: %+v",
 				round, len(scenes), scenes)
@@ -82,7 +102,10 @@ func TestGPUUnattributed_BelowThresholdIsSilent(t *testing.T) {
 	d := &GPUUnattributedDetector{}
 	for round := 0; round < 4; round++ {
 		ts := uint64(1000 + round*30000)
-		evs := []*event.Event{testFBUsed(ts, gpuTestNode, 0, 5*testGiB, "", "")}
+		evs := []*event.Event{
+			testFBUsed(ts, gpuTestNode, 0, 5*testGiB, "", ""),
+			testGPUAllocated(ts, gpuTestNode, 0),
+		}
 		if scenes := d.Detect(evs, nil); len(scenes) != 0 {
 			t.Fatalf("round %d: got %d scenes at 5 GiB, want 0: %+v", round, len(scenes), scenes)
 		}
@@ -92,8 +115,14 @@ func TestGPUUnattributed_BelowThresholdIsSilent(t *testing.T) {
 // The floor is inclusive: exactly 20 GiB is a report.
 func TestGPUUnattributed_ThresholdIsInclusive(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	d.Detect([]*event.Event{testFBUsed(1000, gpuTestNode, 0, gpuUnattributedMinBytes, "", "")}, nil)
-	scenes := d.Detect([]*event.Event{testFBUsed(31000, gpuTestNode, 0, gpuUnattributedMinBytes, "", "")}, nil)
+	d.Detect([]*event.Event{
+		testFBUsed(1000, gpuTestNode, 0, gpuUnattributedMinBytes, "", ""),
+		testGPUAllocated(1000, gpuTestNode, 0),
+	}, nil)
+	scenes := d.Detect([]*event.Event{
+		testFBUsed(31000, gpuTestNode, 0, gpuUnattributedMinBytes, "", ""),
+		testGPUAllocated(31000, gpuTestNode, 0),
+	}, nil)
 	if len(scenes) != 1 {
 		t.Fatalf("got %d scenes at exactly %.0f GiB, want 1: %+v",
 			len(scenes), gpuUnattributedMinBytes/testGiB, scenes)
@@ -103,16 +132,25 @@ func TestGPUUnattributed_ThresholdIsInclusive(t *testing.T) {
 	}
 }
 
-// The incident's shape: 92.5 GiB with no pod, two rounds in a row.
+// The incident's shape: 92.5 GiB with no pod, two rounds in a row, and no pod
+// on the node requested a GPU.
 func TestGPUUnattributed_ReportedAfterTwoRounds(t *testing.T) {
 	d := &GPUUnattributedDetector{}
 	first := uint64(1000)
-	if scenes := d.Detect([]*event.Event{testFBUsed(first, gpuTestNode, 3, 92.5*testGiB, "", "")}, nil); len(scenes) != 0 {
+	firstEvents := []*event.Event{
+		testFBUsed(first, gpuTestNode, 3, 92.5*testGiB, "", ""),
+		testGPUAllocated(first, gpuTestNode, 0),
+	}
+	if scenes := d.Detect(firstEvents, nil); len(scenes) != 0 {
 		t.Fatalf("round 1: reported before the condition was confirmed: %+v", scenes)
 	}
 
 	second := uint64(31000)
-	scenes := d.Detect([]*event.Event{testFBUsed(second, gpuTestNode, 3, 92.5*testGiB, "", "")}, nil)
+	secondEvents := []*event.Event{
+		testFBUsed(second, gpuTestNode, 3, 92.5*testGiB, "", ""),
+		testGPUAllocated(second, gpuTestNode, 0),
+	}
+	scenes := d.Detect(secondEvents, nil)
 	if len(scenes) != 1 {
 		t.Fatalf("got %d scenes after two rounds, want 1: %+v", len(scenes), scenes)
 	}
@@ -151,23 +189,168 @@ func TestGPUUnattributed_ReportedAfterTwoRounds(t *testing.T) {
 	}
 }
 
+// gpuUsageRound builds one round of used unlabelled cards plus the scheduler's
+// accounting, the two sides of the detector's comparison.
+func gpuUsageRound(ts uint64, node string, used int, bytes float64, allocated int) []*event.Event {
+	evs := make([]*event.Event, 0, used+1)
+	for i := 0; i < used; i++ {
+		evs = append(evs, testFBUsed(ts, node, i, bytes, "", ""))
+	}
+	return append(evs, testGPUAllocated(ts, node, allocated))
+}
+
+// The production false positive: eight cards are in use by K8s jobs whose
+// series carry no pod label, and the scheduler booked all eight. The counts
+// agree, so the cards are accounted for and nothing is reported.
+func TestGPUUnattributed_AllocationCoversUsageIsSilent(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	for round := 0; round < 3; round++ {
+		ts := uint64(1000 + round*30000)
+		if scenes := d.Detect(gpuUsageRound(ts, gpuTestNode, 8, 92.5*testGiB, 8), nil); len(scenes) != 0 {
+			t.Fatalf("round %d: got %d scenes when pods requested every card in use: %+v",
+				round, len(scenes), scenes)
+		}
+	}
+}
+
+// No pod on the node requested a GPU while eight are in use: every one is
+// outside the scheduler's books, and the scene is critical.
+func TestGPUUnattributed_NoAllocationIsCritical(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	d.Detect(gpuUsageRound(1000, gpuTestNode, 8, 92.5*testGiB, 0), nil)
+	scenes := d.Detect(gpuUsageRound(31000, gpuTestNode, 8, 92.5*testGiB, 0), nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if s.Severity != event.SeverityCritical {
+		t.Errorf("Severity = %v, want Critical: 92.5 GiB in use and nothing requested", s.Severity)
+	}
+	detail := gpuTestDetail(s)
+	for _, want := range []string{
+		"8 GPU(s) in use with no pod attribution, but pods on this node only requested 0",
+		"8 GPU(s) were not requested by any pod",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("Detail = %q, want %q", detail, want)
+		}
+	}
+}
+
+// Half the cards are booked and half are not: the scene states both numbers and
+// the gap, so an operator sees four invisible cards rather than eight.
+func TestGPUUnattributed_PartialAllocationReportsTheGap(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	d.Detect(gpuUsageRound(1000, gpuTestNode, 8, 30*testGiB, 4), nil)
+	scenes := d.Detect(gpuUsageRound(31000, gpuTestNode, 8, 30*testGiB, 4), nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+	}
+	detail := gpuTestDetail(scenes[0])
+	for _, want := range []string{
+		"8 GPU(s) in use with no pod attribution, but pods on this node only requested 4",
+		"4 GPU(s) were not requested by any pod",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("Detail = %q, want %q", detail, want)
+		}
+	}
+}
+
+// More cards are booked than are in use. Requests are a ceiling and a job can
+// reserve cards it has not touched yet, so the cards in use are covered.
+func TestGPUUnattributed_OverAllocationIsSilent(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	for round := 0; round < 3; round++ {
+		ts := uint64(1000 + round*30000)
+		if scenes := d.Detect(gpuUsageRound(ts, gpuTestNode, 4, 92.5*testGiB, 8), nil); len(scenes) != 0 {
+			t.Fatalf("round %d: got %d scenes when the allocation exceeded the cards in use: %+v",
+				round, len(scenes), scenes)
+		}
+	}
+}
+
+// An old hub or a failed list sends no node.gpu_allocated fact. The framebuffer
+// is still unattributed, but there is no evidence of a conflict, so the scene
+// is a warning and says the number is unknown.
+func TestGPUUnattributed_MissingAllocationIsWarning(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	round := func(ts uint64) []*event.Event {
+		evs := gpuUsageRound(ts, gpuTestNode, 8, 92.5*testGiB, 0)
+		return evs[:len(evs)-1] // drop the allocation fact
+	}
+	d.Detect(round(1000), nil)
+	scenes := d.Detect(round(31000), nil)
+	if len(scenes) != 1 {
+		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
+	}
+	s := scenes[0]
+	if s.Severity != event.SeverityWarning {
+		t.Errorf("Severity = %v without an allocation fact, want Warning", s.Severity)
+	}
+	detail := gpuTestDetail(s)
+	if !strings.Contains(detail, "allocated unknown") {
+		t.Errorf("Detail = %q, want it to say the allocation is unknown", detail)
+	}
+	if !strings.Contains(detail, "8 GPU(s) in use") {
+		t.Errorf("Detail = %q, want the usage count", detail)
+	}
+}
+
+// A covered round between two unaccounted rounds resets the streak. At teardown
+// the scheduler's allocation disappears a round before the processes release
+// the framebuffer, and that one-round gap must not be confirmed as a conflict.
+func TestGPUUnattributed_CoveredRoundBreaksTheStreak(t *testing.T) {
+	d := &GPUUnattributedDetector{}
+	rounds := [][]*event.Event{
+		gpuUsageRound(1000, gpuTestNode, 1, 92.5*testGiB, 0),
+		gpuUsageRound(31000, gpuTestNode, 1, 92.5*testGiB, 1),
+		gpuUsageRound(61000, gpuTestNode, 1, 92.5*testGiB, 0),
+	}
+	for i, evs := range rounds {
+		if scenes := d.Detect(evs, nil); len(scenes) != 0 {
+			t.Fatalf("round %d: got %d scenes, want 0: %+v", i+1, len(scenes), scenes)
+		}
+	}
+	if scenes := d.Detect(gpuUsageRound(91000, gpuTestNode, 1, 92.5*testGiB, 0), nil); len(scenes) != 1 {
+		t.Fatalf("got %d scenes after the gap was covered and then reopened, want 1: %+v",
+			len(scenes), scenes)
+	}
+}
+
 // One round is one scrape, and a scrape is allowed to be wrong.
 func TestGPUUnattributed_OneRoundIsNotEnough(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	if scenes := d.Detect([]*event.Event{testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", "")}, nil); len(scenes) != 0 {
+	evs := []*event.Event{
+		testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+		testGPUAllocated(1000, gpuTestNode, 0),
+	}
+	if scenes := d.Detect(evs, nil); len(scenes) != 0 {
 		t.Fatalf("got %d scenes after one round, want 0: %+v", len(scenes), scenes)
 	}
 }
 
-// A pod attribution between two unattributed rounds means the condition did not
-// hold consecutively; the streak starts over.
+// A pod attribution between two unattributed rounds means the node's condition
+// did not hold consecutively; the streak starts over.
 func TestGPUUnattributed_PodAttributionBetweenRoundsBreaksStreak(t *testing.T) {
 	d := &GPUUnattributedDetector{}
 	rounds := [][]*event.Event{
-		{testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", "")},
-		{testFBUsed(31000, gpuTestNode, 0, 92.5*testGiB, "train-0", "default")},
-		{testFBUsed(61000, gpuTestNode, 0, 92.5*testGiB, "", "")},
-		{testFBUsed(91000, gpuTestNode, 0, 92.5*testGiB, "", "")},
+		{
+			testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(1000, gpuTestNode, 0),
+		},
+		{
+			testFBUsed(31000, gpuTestNode, 0, 92.5*testGiB, "train-0", "default"),
+			testGPUAllocated(31000, gpuTestNode, 0),
+		},
+		{
+			testFBUsed(61000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(61000, gpuTestNode, 0),
+		},
+		{
+			testFBUsed(91000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(91000, gpuTestNode, 0),
+		},
 	}
 	for i, evs := range rounds {
 		scenes := d.Detect(evs, nil)
@@ -182,16 +365,30 @@ func TestGPUUnattributed_PodAttributionBetweenRoundsBreaksStreak(t *testing.T) {
 }
 
 // A missing round observes nothing, so it cannot extend a confirmation. The
-// next unattributed round starts a new streak.
+// next observed round starts a new streak.
 func TestGPUUnattributed_MissingRoundBreaksStreak(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	d.Detect([]*event.Event{testFBUsed(1000, gpuTestNode, 0, 30*testGiB, "", "")}, nil)
-	// The node's device is absent this round; another node is not a substitute.
-	d.Detect([]*event.Event{testFBUsed(31000, "other-node", 0, 30*testGiB, "", "")}, nil)
-	if scenes := d.Detect([]*event.Event{testFBUsed(61000, gpuTestNode, 0, 30*testGiB, "", "")}, nil); len(scenes) != 0 {
+	d.Detect([]*event.Event{
+		testFBUsed(1000, gpuTestNode, 0, 30*testGiB, "", ""),
+		testGPUAllocated(1000, gpuTestNode, 0),
+	}, nil)
+	// The node is absent this round; another node is not a substitute.
+	d.Detect([]*event.Event{
+		testFBUsed(31000, "other-node", 0, 30*testGiB, "", ""),
+		testGPUAllocated(31000, "other-node", 0),
+	}, nil)
+	third := []*event.Event{
+		testFBUsed(61000, gpuTestNode, 0, 30*testGiB, "", ""),
+		testGPUAllocated(61000, gpuTestNode, 0),
+	}
+	if scenes := d.Detect(third, nil); len(scenes) != 0 {
 		t.Fatalf("reported after a gap reset the streak: %+v", scenes)
 	}
-	if scenes := d.Detect([]*event.Event{testFBUsed(91000, gpuTestNode, 0, 30*testGiB, "", "")}, nil); len(scenes) != 1 {
+	fourth := []*event.Event{
+		testFBUsed(91000, gpuTestNode, 0, 30*testGiB, "", ""),
+		testGPUAllocated(91000, gpuTestNode, 0),
+	}
+	if scenes := d.Detect(fourth, nil); len(scenes) != 1 {
 		t.Fatalf("got %d scenes after two consecutive rounds, want 1: %+v", len(scenes), scenes)
 	}
 }
@@ -199,8 +396,14 @@ func TestGPUUnattributed_MissingRoundBreaksStreak(t *testing.T) {
 // Below 50 GiB the scene is real but not urgent enough to page.
 func TestGPUUnattributed_WarningBelowCritical(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	d.Detect([]*event.Event{testFBUsed(1000, gpuTestNode, 1, 30*testGiB, "", "")}, nil)
-	scenes := d.Detect([]*event.Event{testFBUsed(31000, gpuTestNode, 1, 30*testGiB, "", "")}, nil)
+	d.Detect([]*event.Event{
+		testFBUsed(1000, gpuTestNode, 1, 30*testGiB, "", ""),
+		testGPUAllocated(1000, gpuTestNode, 0),
+	}, nil)
+	scenes := d.Detect([]*event.Event{
+		testFBUsed(31000, gpuTestNode, 1, 30*testGiB, "", ""),
+		testGPUAllocated(31000, gpuTestNode, 0),
+	}, nil)
 	if len(scenes) != 1 {
 		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
 	}
@@ -218,6 +421,7 @@ func TestGPUUnattributed_TwoDevicesOnOneNodeAreOneScene(t *testing.T) {
 		return []*event.Event{
 			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "", ""),
 			testFBUsed(ts, gpuTestNode, 1, 30*testGiB, "", ""),
+			testGPUAllocated(ts, gpuTestNode, 0),
 		}
 	}
 	d.Detect(round(1000), nil)
@@ -256,6 +460,7 @@ func TestGPUUnattributed_HostRankHolderInDetail(t *testing.T) {
 		podRank.NodeID = gpuTestNode // a pod process on the same node, not a host: fact
 		return []*event.Event{
 			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(ts, gpuTestNode, 0),
 			testHostRankEvent(ts, gpuTestNode, entity, 277533, 0),
 			testHostRankEvent(ts, "another-node", otherEntity, 1, 0),
 			podRank,
@@ -293,6 +498,7 @@ func TestGPUUnattributed_GPUDeviceFactTolerated(t *testing.T) {
 	round := func(ts uint64) []*event.Event {
 		return []*event.Event{
 			testFBUsed(ts, gpuTestNode, 2, 60*testGiB, "", ""),
+			testGPUAllocated(ts, gpuTestNode, 0),
 			testHostGPUDeviceEvent(ts, gpuTestNode, entity, 277534, "nvidia3"),
 		}
 	}
@@ -312,8 +518,14 @@ func TestGPUUnattributed_GPUDeviceFactTolerated(t *testing.T) {
 // exist yet and not every host process is identifiable.
 func TestGPUUnattributed_NoHostFactsStillReports(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	d.Detect([]*event.Event{testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", "")}, nil)
-	scenes := d.Detect([]*event.Event{testFBUsed(31000, gpuTestNode, 0, 92.5*testGiB, "", "")}, nil)
+	d.Detect([]*event.Event{
+		testFBUsed(1000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+		testGPUAllocated(1000, gpuTestNode, 0),
+	}, nil)
+	scenes := d.Detect([]*event.Event{
+		testFBUsed(31000, gpuTestNode, 0, 92.5*testGiB, "", ""),
+		testGPUAllocated(31000, gpuTestNode, 0),
+	}, nil)
 	if len(scenes) != 1 {
 		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
 	}
@@ -334,6 +546,7 @@ func TestGPUUnattributed_AnyAttributedSeriesSuppressesTheDevice(t *testing.T) {
 		return []*event.Event{
 			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "", ""),
 			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "train-0", "default"),
+			testGPUAllocated(ts, gpuTestNode, 0),
 		}
 	}
 	d.Detect(round(1000), nil)
@@ -376,8 +589,8 @@ func TestGPUUnattributed_EntitySuffixIsNodeFallback(t *testing.T) {
 	second := testFBUsed(31000, "node-z", 2, 30*testGiB, "", "")
 	second.NodeID = ""
 
-	d.Detect([]*event.Event{first}, nil)
-	scenes := d.Detect([]*event.Event{second}, nil)
+	d.Detect([]*event.Event{first, testGPUAllocated(1000, "node-z", 0)}, nil)
+	scenes := d.Detect([]*event.Event{second, testGPUAllocated(31000, "node-z", 0)}, nil)
 	if len(scenes) != 1 {
 		t.Fatalf("got %d scenes, want 1: %+v", len(scenes), scenes)
 	}
@@ -395,6 +608,7 @@ func TestGPUUnattributed_HolderProcessesMergeByEntity(t *testing.T) {
 	round := func(ts uint64) []*event.Event {
 		return []*event.Event{
 			testFBUsed(ts, gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(ts, gpuTestNode, 0),
 			testHostRankEvent(ts, gpuTestNode, entity, 277533, 0),
 			testHostRankEvent(ts, gpuTestNode, entity, 277534, 1),
 			testHostGPUDeviceEvent(ts, gpuTestNode, entity, 0, "nvidia3"),
@@ -415,28 +629,28 @@ func TestGPUUnattributed_HolderProcessesMergeByEntity(t *testing.T) {
 	}
 }
 
-// The state is bounded. More devices than the cap may arrive in one round; the
+// The state is bounded. More nodes than the cap may arrive in one round; the
 // oldest are dropped and the map stops growing.
 func TestGPUUnattributed_StateIsBounded(t *testing.T) {
 	d := &GPUUnattributedDetector{}
-	evs := make([]*event.Event, 0, maxGPUUnattributedPairs+2)
-	for i := 0; i < maxGPUUnattributedPairs+2; i++ {
-		node := fmt.Sprintf("node-%04d", i/8)
-		evs = append(evs, testFBUsed(1000, node, i%8, 5*testGiB, "", ""))
+	evs := make([]*event.Event, 0, maxGPUUnattributedNodes+2)
+	for i := 0; i < maxGPUUnattributedNodes+2; i++ {
+		node := fmt.Sprintf("node-%04d", i)
+		evs = append(evs, testFBUsed(1000, node, 0, 5*testGiB, "", ""))
 	}
 
 	if scenes := d.Detect(evs, nil); len(scenes) != 0 {
 		t.Fatalf("below-threshold devices produced %d scenes", len(scenes))
 	}
-	if got := len(d.pairs); got != maxGPUUnattributedPairs {
-		t.Fatalf("tracked pairs = %d, want the cap %d", got, maxGPUUnattributedPairs)
+	if got := len(d.nodes); got != maxGPUUnattributedNodes {
+		t.Fatalf("tracked nodes = %d, want the cap %d", got, maxGPUUnattributedNodes)
 	}
 
 	// A second round must not grow it either.
 	d.Detect(evs, nil)
-	if got := len(d.pairs); got != maxGPUUnattributedPairs {
-		t.Fatalf("tracked pairs after a second round = %d, want the cap %d",
-			got, maxGPUUnattributedPairs)
+	if got := len(d.nodes); got != maxGPUUnattributedNodes {
+		t.Fatalf("tracked nodes after a second round = %d, want the cap %d",
+			got, maxGPUUnattributedNodes)
 	}
 }
 
@@ -446,6 +660,7 @@ func TestGPUUnattributedNamesTheHolderAccount(t *testing.T) {
 	for round := 0; round < 2; round++ {
 		events := []*event.Event{
 			testFBUsed(uint64(round), gpuTestNode, 0, 92.5*testGiB, "", ""),
+			testGPUAllocated(uint64(round), gpuTestNode, 0),
 			{
 				TS: uint64(round), Kind: event.KindConfigFact, Source: "procfs",
 				EntityID: "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh",
