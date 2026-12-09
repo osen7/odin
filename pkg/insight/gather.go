@@ -312,10 +312,6 @@ func jobScoped(e *event.Event) bool {
 		return true
 	case e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config."):
 		return true
-	case e.Metric == jobconfig.MetricFramework:
-		// A job-scoped fact whose name does not start with "config." because it
-		// is a set of names, not a number the config parser produced.
-		return true
 	case e.Source == logpipe.SourceName:
 		return true
 	}
@@ -333,11 +329,6 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 	f.observeCommon(e)
 
 	switch {
-	case e.Metric == jobconfig.MetricFramework:
-		if e.Value.Text != "" && f.frameworkFact == "" {
-			f.frameworkFact = e.Value.Text
-		}
-
 	case e.Metric == cluster.MetricPodOwnerKind:
 		if e.Value.Text != "" {
 			if f.ownerKinds == nil {
@@ -411,6 +402,15 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 	f.pods[pod] = struct{}{}
 
 	switch e.Metric {
+	case jobconfig.MetricFramework:
+		// The node publishes this on the pod, because that is where the
+		// evidence lives: the environment and the mapped objects belong to a
+		// process, not to a job. The pod-to-job join is what makes it a job's
+		// framework.
+		if e.Value.Text != "" {
+			f.frameworkFact = e.Value.Text
+		}
+
 	case metricStepIndex:
 		// The node reads the trainer's step counter from the log file, so this
 		// fact arrives on the pod's entity rather than the job's. It is the only

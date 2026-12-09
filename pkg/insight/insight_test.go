@@ -132,6 +132,11 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		e = add(now, event.KindComputeMem, "dcgm", device, "fb_used_bytes", number(60*1024*1024*1024))
 		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
 
+		if opt.frameworkFact != "" && i == 0 {
+			e = add(now, event.KindConfigFact, "jobconfig", pod, jobconfig.MetricFramework, text(opt.frameworkFact))
+			e.PodName, e.NodeID = pod, node
+		}
+
 		if opt.nodeStep > 0 {
 			e = add(now, event.KindComputeUtil, "logtail", pod, "step_index", number(opt.nodeStep))
 			e.PodName, e.NodeID = pod, node
@@ -150,8 +155,6 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		config(jobconfig.MetricTotalSteps, 5000)
 	}
 	if opt.frameworkFact != "" {
-		e := add(now, event.KindConfigFact, "jobconfig", sid, jobconfig.MetricFramework, text(opt.frameworkFact))
-		_ = e
 	}
 
 	// The training-log pipeline: step wall time, the step counter, throughput,
