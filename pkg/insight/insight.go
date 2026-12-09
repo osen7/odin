@@ -719,8 +719,14 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		state = stateDegraded
 	case len(otherScenes) > 0:
 		state = stateDegraded
+		// A state without a reason is a riddle. Whatever put the job here is
+		// named, in the same words the incident uses, so the reader can go to
+		// that object instead of guessing.
+		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
 	case expected > 0 && observed != expected:
 		state = stateDegraded
+		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
+			itoa(expected)+" expected")
 	case !f.hasStep || !f.hasConfig:
 		state = stateUnknown
 	}
@@ -1005,4 +1011,21 @@ func wallDisplay(ms float64) string {
 		return "-"
 	}
 	return strconv.FormatFloat(ms/1000, 'f', 1, 64) + "s"
+}
+
+// joinSceneIDs renders the scenes that put a job in its state, sorted and
+// bounded: a job with twelve scenes would otherwise push the useful notes out of
+// a describe output.
+func joinSceneIDs(scenes []string) string {
+	ids := make([]string, 0, len(scenes))
+	for _, id := range scenes {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) > 3 {
+		ids = append(ids[:3], "+"+itoa(len(ids)-3)+" more")
+	}
+	return strings.Join(ids, ", ")
 }
