@@ -1,6 +1,7 @@
 package insight
 
 import (
+	"github.com/osen7/odin/pkg/cluster"
 	"math"
 	"sort"
 	"strconv"
@@ -57,6 +58,7 @@ const stepMetricSpan = "step_span"
 // which is the only join between "a process reported a rank" and "this is job
 // X" in the whole fact stream.
 var k8sStatusPodMetrics = map[string]struct{}{
+	cluster.MetricPodOwnerKind:    {},
 	"pod.phase":                   {},
 	"pod.scheduled":               {},
 	"pod.restarts":                {},
@@ -87,6 +89,10 @@ type jobFacts struct {
 
 	hasConfig bool
 	config    map[string]float64
+	// ownerKind is the pod controller kind from k8s-status (pod.owner_kind).
+	// It is preferred over the topology lookup, which needs the pod to be in the
+	// index and fails exactly when the CRD name and the sid differ.
+	ownerKind string
 
 	ranks map[int]struct{}
 	nodes map[string]struct{}
@@ -213,6 +219,11 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 	f.observeCommon(e)
 
 	switch {
+	case e.Metric == cluster.MetricPodOwnerKind:
+		if e.Value.Text != "" && f.ownerKind == "" {
+			f.ownerKind = e.Value.Text
+		}
+
 	case e.Metric == detector.MetricJobActive:
 		f.heartbeat = true
 		if e.TS > f.heartbeatTS {
@@ -471,6 +482,11 @@ func podSID(facts map[string]*jobFacts, pod topology.PodKey) (string, bool) {
 
 // workload returns the pod owner the topology index knows for this job.
 func (f *jobFacts) workload(topo *topology.Index) (topology.WorkloadInfo, bool) {
+	// The owner kind from k8s-status wins: it comes from the pod itself rather
+	// than from an index that needs the CRD to be named after the sid.
+	if f.ownerKind != "" {
+		return topology.WorkloadInfo{Kind: f.ownerKind}, true
+	}
 	if topo == nil {
 		return topology.WorkloadInfo{}, false
 	}

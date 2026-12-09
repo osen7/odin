@@ -40,7 +40,13 @@ import (
 const (
 	k8sStatusSource = "k8s-status"
 
-	metricPodPhase                  = "pod.phase"
+	metricPodPhase = "pod.phase"
+	// MetricPodOwnerKind is the controller kind from the pod's
+	// ownerReferences. It is the only place a job's controller type is knowable
+	// without guessing from a name: on this cluster a PyTorchJob is named
+	// "<sid>-train-300-ptjob", so matching a CRD by the sid never succeeds, and a
+	// naming convention is one cluster's convention.
+	MetricPodOwnerKind              = "pod.owner_kind"
 	metricPodScheduled              = "pod.scheduled"
 	metricPodRestarts               = "pod.restarts"
 	metricContainerWaitingReason    = "container.waiting_reason"
@@ -325,6 +331,9 @@ func podStatusFacts(p *k8sStatusPod, ts uint64) []*event.Event {
 	}
 	out := []*event.Event{
 		base(metricPodPhase, event.Value{Kind: event.ValueText, Text: phase}),
+		// One fact, the kind only: which CRD implements a job is a fact, what the
+		// job is called inside it is that cluster's convention.
+		base(MetricPodOwnerKind, event.Value{Kind: event.ValueText, Text: ownerKindOf(pod)}),
 		base(metricPodScheduled, event.Value{Kind: event.ValueNumeric, Numeric: boolNumber(podScheduled(pod))}),
 		base(metricPodRestarts, event.Value{Kind: event.ValueNumeric, Numeric: float64(podRestarts(pod))}),
 	}
@@ -669,4 +678,23 @@ func nodeTrainingPodEvents(pods []k8sStatusPod, ts time.Time) []*event.Event {
 		})
 	}
 	return out
+}
+
+// ownerKindOf returns the controller kind that owns a pod, preferring a training
+// controller over an intermediate one. KubeRay inserts a RayCluster between a
+// RayJob and its workers, so a pod can have a chain; the outermost training kind
+// is the one a user submitted.
+func ownerKindOf(pod *corev1.Pod) string {
+	best := ""
+	for _, owner := range pod.OwnerReferences {
+		switch owner.Kind {
+		case "RayJob", "PyTorchJob":
+			return owner.Kind
+		case "RayCluster", "Job", "JobSet", "MPIJob":
+			if best == "" {
+				best = owner.Kind
+			}
+		}
+	}
+	return best
 }
