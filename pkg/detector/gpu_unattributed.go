@@ -16,26 +16,50 @@ import (
 //
 // DCGM publishes DCGM_FI_DEV_FB_USED as fb_used_bytes, one series per GPU. The
 // exporter labels the series with the pod and namespace of the process holding
-// the device. A process that is not in a pod -- a job launched from a login
-// session, a leaked CUDA context, a daemon outside Kubernetes -- is published
-// with pod="" and namespace="". The bytes are real: the framebuffer is
-// allocated. But kubelet and the device plugin account for GPUs by the pod
-// requests they admitted, not by framebuffer in use, so the same card can look
-// free to the scheduler while 92.5 GiB of it is occupied. The scheduler then
-// places a job whose allocation cannot fit, and the failure surfaces as that
-// job's own allocation error, far from the process that caused it.
+// the device. A series with pod="" and namespace="" is the exporter saying it
+// could not resolve the process to a pod -- which is not the same statement as
+// "no pod owns this device". The exporter resolves a process through its
+// cgroup, and a job's cgroup that it cannot parse is published with the same
+// empty labels as a Docker container started outside Kubernetes. On this fleet,
+// seven nodes with eight GPUs legitimately leased to K8s jobs carry no pod
+// label; judging on the label reported all eight as unattributed.
 //
-// # Why "no pod attribution" and not utilisation
+// # The scheduler's accounting, not the pod label
 //
-// Utilisation answers "is the GPU working", not "who owns the memory". A pod
+// The question this detector exists to answer is "did the scheduler hand out
+// this device?" The scheduler's own answer is the number of nvidia.com/gpu the
+// pods on the node requested, published as node.gpu_allocated. It does not
+// depend on the exporter resolving a cgroup, and it is the number the device
+// plugin admits pods against.
+//
+// So the test is an inequality, not an equality:
+//
+//	cards in use without a pod label   vs   GPUs requested by pods on the node
+//
+//	requested >= in use  -> every card in use is accounted for: no report
+//	requested <  in use  -> (in use - requested) cards are outside the
+//	                        scheduler's books: report
+//
+// Equality on the label was the bug: pod="" has two meanings ("there is no
+// pod" and "the exporter did not resolve the pod") and the field cannot
+// distinguish them. The inequality does not need to. A card the scheduler
+// booked is accounted for even when its series names no pod.
+//
+// The per-device label is still useful evidence. When a series names a pod or a
+// namespace, the exporter did resolve the process, and that device is not part
+// of "in use without attribution" whatever the allocation says. The label is
+// useful when present; it is only useless as proof of absence.
+//
+// # Why "in use" and not utilisation
+//
+// Utilisation answers "is the GPU working", not "who holds the memory". A pod
 // can legitimately run a GPU at 100%, and a host process holding 90 GiB can be
 // at 0% -- waiting on a barrier, checkpointing, or simply leaked. A rule on
 // utilisation would fire on healthy training and stay silent on exactly the
 // idle-but-full card that starves the next job. The failure this detector
 // exists for is an allocation failure, and the resource an allocation consumes
-// is framebuffer. Pod attribution is the one field in the series that states
-// ownership, so an empty attribution is the direct contradiction between what
-// DCGM measured and what the scheduler believes.
+// is framebuffer. The scheduler allocates whole devices, not bytes of
+// framebuffer, so the comparison counts devices.
 //
 // # Why two consecutive rounds
 //
@@ -46,9 +70,14 @@ import (
 // a held allocation, and framebuffer held by a host process persists for
 // minutes to hours, so the delay costs little. Waiting longer would delay the
 // signal past the point where a job has already been scheduled onto the card.
-// A round in which the device is absent from the input breaks the streak: an
-// unobserved round is not an observed-good round, but it cannot confirm
-// anything either.
+//
+// The streak is per node, because the inequality is per node. A round in which
+// the node is absent from the input breaks the streak: an unobserved round is
+// not an observed-good round, but it cannot confirm anything either. A round in
+// which the node's allocation covers every card in use also resets the streak.
+// At teardown the allocation disappears when the pods are deleted, a moment
+// before the processes release the framebuffer; that short gap must not read as
+// a new conflict.
 //
 // # Thresholds
 //
@@ -89,16 +118,26 @@ import (
 //
 // # What this reports that is not a fault, and what it misses
 //
-//   - A pod's memory can be published with an empty pod label when the
-//     exporter cannot resolve its cgroup: a scrape racing pod creation or
-//     deletion, or a sharing mode (MPS, time slicing) where one device has
-//     several owners the label cannot name. Those scenes come with an empty
-//     holders line, which is the clue that the memory may be attributable after
-//     all.
+//   - The comparison counts devices, not card identity. A node whose pods
+//     requested eight cards and is using eight can hide a host process that
+//     displaced a pod on one of them: the counts agree even though the eighth
+//     card's owner changed. Neither source states which card belongs to which
+//     pod -- the scheduler books a quantity, DCGM labels a process.
+//   - A sharing mode (MPS, time slicing) puts several owners on one device. The
+//     comparison still counts one device, so several processes on a card look
+//     like one card in use. A pod label, when present, is what marks the device
+//     as attributed.
+//   - A pod that requests more GPUs than it uses raises the allocation count
+//     above the number of cards in use and can cover a host process on the same
+//     node. Requests are a ceiling; framebuffer is a measurement.
 //   - Memory held by a host process below 20 GiB is not reported at all.
 //     Enough such processes can still exhaust a card.
 //   - A missing scrape is silence, not health. If dcgm-exporter is unreachable
 //     for a node there is no series to judge, and the streaks break.
+//   - A missing node.gpu_allocated fact is reported as a warning, never
+//     critical. The framebuffer is still unattributed, but without the
+//     scheduler's number there is no evidence that a card is outside its
+//     books: an old hub or a failed list must not page as a conflict.
 //   - A host-process fact is additional evidence, not proof of ownership: a
 //     node can have unattributed memory and no host: fact (the process was not
 //     identifiable, or the gpu_device producer is not deployed). The scene is
@@ -109,11 +148,10 @@ import (
 // # State
 //
 // The hub hands a detector one cycle of events, so "two consecutive rounds" is
-// state carried across calls: one streak and last-seen round per (node,
-// device), bounded at maxGPUUnattributedPairs (4096), oldest evicted first. A
-// detect call is one round, and a round the device is absent from breaks its
-// streak. Not safe for concurrent use: the hub calls every detector from one
-// detect loop.
+// state carried across calls: one streak and last-seen round per node, bounded
+// at maxGPUUnattributedNodes (4096), oldest evicted first. A detect call is one
+// round, and a round the node is absent from breaks its streak. Not safe for
+// concurrent use: the hub calls every detector from one detect loop.
 const (
 	// gpuFBUsedMetric is the metric pkg/cluster/dcgm.go gives
 	// DCGM_FI_DEV_FB_USED. The value is bytes.
@@ -141,20 +179,20 @@ const (
 	gpuUnattributedCriticalBytes float64 = 50 * gpuBytesPerGiB
 
 	// gpuUnattributedRounds is how many consecutive rounds the condition has to
-	// hold. Two is the minimum that can distinguish a scrape's label glitch
-	// from a held allocation. Uncalibrated.
+	// hold. Two is the minimum that can distinguish a scrape's mismatch between
+	// the two lists from a held allocation. Uncalibrated.
 	gpuUnattributedRounds = 2
 
-	// gpuUnattributedRetentionRounds drops a device's idle state after this
-	// many rounds. Streaks break as soon as the device is absent; retention
-	// only bounds the memory a churning cluster leaves behind. Eight rounds is
-	// four minutes at the hub's interval.
+	// gpuUnattributedRetentionRounds drops a node's idle state after this many
+	// rounds. Streaks break as soon as the node is absent; retention only
+	// bounds the memory a churning cluster leaves behind. Eight rounds is four
+	// minutes at the hub's interval.
 	gpuUnattributedRetentionRounds = 8
 
-	// maxGPUUnattributedPairs bounds the tracked (node, device) pairs, oldest
-	// evicted first. A 121-node cluster with 8 GPUs each is 968; 4096 leaves
-	// room for a larger fleet without letting the map grow without limit.
-	maxGPUUnattributedPairs = 4096
+	// maxGPUUnattributedNodes bounds the tracked nodes, oldest evicted first. A
+	// 121-node cluster is far below 4096; the cap leaves room for a larger
+	// fleet without letting the map grow without limit.
+	maxGPUUnattributedNodes = 4096
 
 	// maxGPUUnattributedEvidence is the raw-event cap of one scene.
 	maxGPUUnattributedEvidence = 8
@@ -164,11 +202,12 @@ const (
 	maxGPUUnattributedHolders = 8
 )
 
-// GPUUnattributedDetector reports a node whose framebuffer is held with no pod
-// attribution. It consumes KindComputeMem facts with the fb_used_bytes metric.
+// GPUUnattributedDetector reports a node whose GPUs are in use partly outside
+// the scheduler's GPU allocation. It consumes KindComputeMem facts with the
+// fb_used_bytes metric and KindConfigFact facts with node.gpu_allocated.
 type GPUUnattributedDetector struct {
 	round uint64
-	pairs map[gpuPairKey]*gpuUnattributedState
+	nodes map[string]*gpuUnattributedState
 }
 
 // Name implements Detector.
@@ -183,11 +222,19 @@ type gpuPairKey struct {
 	entity string
 }
 
-// gpuUnattributedState is the cross-round part: how long the condition has held
-// and when the device was last observed.
+// gpuUnattributedState is the cross-round part: how long the node's unaccounted
+// condition has held and when the node was last observed.
 type gpuUnattributedState struct {
 	streak    int
 	lastRound uint64
+}
+
+// gpuAllocation is one node's scheduler accounting for the round. A zero count
+// is a fact, so known has to be separate from count: a missing fact is unknown,
+// not zero.
+type gpuAllocation struct {
+	count int
+	known bool
 }
 
 // gpuFBUsedObservation is one device's fb_used_bytes series for this round.
@@ -198,12 +245,11 @@ type gpuFBUsedObservation struct {
 	events     []*event.Event
 }
 
-// gpuUnattributedHit is one device that has met the condition for long enough
-// this round.
+// gpuUnattributedHit is one card counted on the left-hand side of the
+// comparison: in use, at or above the floor, and with no pod label.
 type gpuUnattributedHit struct {
 	device string
 	bytes  float64
-	streak int
 	events []*event.Event
 }
 
@@ -227,8 +273,9 @@ type hostProcessKey struct {
 	entity string
 }
 
-// Detect implements Detector. One scene per node whose GPUs hold unattributed
-// memory; see "One scene per node" above.
+// Detect implements Detector. One scene per node whose cards in use are not
+// covered by the scheduler's GPU allocation; see "The scheduler's accounting"
+// above.
 func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Index) []*Scene {
 	d.round++
 	if len(events) == 0 {
@@ -237,46 +284,43 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 		d.breakStreaks()
 		return nil
 	}
-	if d.pairs == nil {
-		d.pairs = make(map[gpuPairKey]*gpuUnattributedState)
+	if d.nodes == nil {
+		d.nodes = make(map[string]*gpuUnattributedState)
 	}
 
 	observed := collectFBUsed(events)
 
-	// Create state for this round's devices before pruning, so the state bound
-	// sees them and so "last seen" is the current round rather than zero. A
-	// pair that is over the bound is dropped from observed instead of being
-	// silently confirmed without state.
+	// A node is observed when any of its framebuffer series arrived, attributed
+	// or not. Absence is not idleness: the node's streak breaks this round, for
+	// the same reason an absent device breaks a device streak.
+	observedNodes := make(map[string]struct{}, len(observed))
 	for key := range observed {
-		if d.pairs[key] == nil {
-			d.pairs[key] = &gpuUnattributedState{lastRound: d.round}
+		observedNodes[key.node] = struct{}{}
+		if d.nodes[key.node] == nil {
+			d.nodes[key.node] = &gpuUnattributedState{lastRound: d.round}
 		}
+		d.nodes[key.node].lastRound = d.round
 	}
-	d.prune(observed)
+	d.prune(observedNodes)
 
-	hitsByNode := make(map[string][]gpuUnattributedHit)
+	// The left-hand side of the comparison: cards the node is using whose
+	// series names no pod. Counted per device, because the scheduler allocates
+	// whole devices, not bytes of framebuffer.
+	inUse := make(map[string][]gpuUnattributedHit, len(observed))
 	for key, o := range observed {
-		st := d.pairs[key]
-		if st == nil {
-			continue
-		}
-		st.lastRound = d.round
-
 		if o.attributed || o.maxBytes < gpuUnattributedMinBytes {
-			st.streak = 0
 			continue
 		}
-		st.streak++
-		if st.streak < gpuUnattributedRounds {
-			continue
-		}
-		hitsByNode[key.node] = append(hitsByNode[key.node], gpuUnattributedHit{
+		inUse[key.node] = append(inUse[key.node], gpuUnattributedHit{
 			device: o.device,
 			bytes:  o.maxBytes,
-			streak: st.streak,
 			events: o.events,
 		})
 	}
+
+	// The right-hand side. A node with no fact is unknown, not zero; its scene
+	// is downgraded rather than reported as a conflict.
+	allocations := gpuAllocations(events)
 
 	holders := collectHostAcceleratorProcesses(events)
 	// Which pool a node belongs to decides what unattributed framebuffer means
@@ -284,15 +328,40 @@ func (d *GPUUnattributedDetector) Detect(events []*event.Event, _ *topology.Inde
 	pools := nodePools(events)
 	trainingPods := trainingPodCounts(events)
 
-	nodes := make([]string, 0, len(hitsByNode))
-	for node := range hitsByNode {
+	nodes := make([]string, 0, len(observedNodes))
+	for node := range observedNodes {
 		nodes = append(nodes, node)
 	}
 	sort.Strings(nodes)
 
 	scenes := make([]*Scene, 0, len(nodes))
 	for _, node := range nodes {
-		scenes = append(scenes, gpuUnattributedScene(node, pools[node], nodeRunsTraining(trainingPods, node), hitsByNode[node], holders[node]))
+		st := d.nodes[node]
+		if st == nil {
+			// The node lost its state to the bound this round. A scene without
+			// a streak would be an unconfirmed report.
+			continue
+		}
+		used := len(inUse[node])
+		if used == 0 {
+			// No card is in use without an attribution: the condition does not
+			// hold this round, whether or not the allocation arrived.
+			st.streak = 0
+			continue
+		}
+		alloc := allocations[node]
+		if alloc.known && alloc.count >= used {
+			// Every card in use is covered by a pod request: the empty label is
+			// the exporter's parsing gap, not a card the scheduler cannot see.
+			st.streak = 0
+			continue
+		}
+		st.streak++
+		if st.streak < gpuUnattributedRounds {
+			continue
+		}
+		scenes = append(scenes, gpuUnattributedScene(node, pools[node],
+			nodeRunsTraining(trainingPods, node), inUse[node], alloc, st.streak, holders[node]))
 	}
 	sortScenes(scenes)
 	return scenes
@@ -320,9 +389,11 @@ func collectFBUsed(events []*event.Event) map[gpuPairKey]*gpuFBUsedObservation {
 			o = &gpuFBUsedObservation{device: gpuDeviceName(e.EntityID)}
 			obs[key] = o
 		}
-		// pod="" and namespace="" is the signal. A namespace is enough to say
-		// the exporter attributed the series to a pod, so it is not this
-		// condition even when the pod name is missing.
+		// A namespace is enough to say the exporter resolved the series to a
+		// pod, so the device is not part of "in use without attribution" even
+		// when the pod name is missing. An empty label is evidence, not
+		// proof: the scheduler's allocation is what decides whether it means
+		// anything.
 		if e.PodName != "" || e.Namespace != "" {
 			o.attributed = true
 		}
@@ -456,19 +527,21 @@ func containsPID(pids []uint32, pid uint32) bool {
 	return false
 }
 
-// gpuUnattributedScene builds one node's scene from the devices that met the
-// condition.
-func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattributedHit, holders []*hostAcceleratorProcess) *Scene {
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].device != hits[j].device {
-			return hits[i].device < hits[j].device
+// gpuUnattributedScene builds one node's scene from the cards in use and the
+// scheduler's allocation. inUse is the left-hand side of the comparison, alloc
+// the right-hand side, and streak is how many consecutive rounds the inequality
+// has held.
+func gpuUnattributedScene(node, pool string, training bool, inUse []gpuUnattributedHit, alloc gpuAllocation, streak int, holders []*hostAcceleratorProcess) *Scene {
+	sort.Slice(inUse, func(i, j int) bool {
+		if inUse[i].device != inUse[j].device {
+			return inUse[i].device < inUse[j].device
 		}
-		return hits[i].bytes < hits[j].bytes
+		return inUse[i].bytes < inUse[j].bytes
 	})
 
 	severity := event.SeverityWarning
 	total := 0.0
-	for _, h := range hits {
+	for _, h := range inUse {
 		total += h.bytes
 		if h.bytes >= gpuUnattributedCriticalBytes {
 			severity = event.SeverityCritical
@@ -484,6 +557,13 @@ func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattribut
 	if !training {
 		severity = event.SeverityWarning
 	}
+	// Without the scheduler's number there is no conflicting quantity to
+	// report. The framebuffer is still unattributed and worth a look, but "the
+	// scheduler cannot see this card" is not supported, so the scene is a
+	// warning. A collection failure must not page as a conflict.
+	if !alloc.known {
+		severity = event.SeverityWarning
+	}
 
 	s := &Scene{
 		ID:       SceneGPUUnattributed,
@@ -491,19 +571,42 @@ func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattribut
 		Subject:  node,
 		Nodes:    []string{node},
 	}
-	if len(hits) == 1 {
+	used := len(inUse)
+	if used == 1 {
 		s.RootCause = fmt.Sprintf("%s: %s holds %.1f GiB with no pod attribution",
-			node, hits[0].device, hits[0].bytes/gpuBytesPerGiB)
+			node, inUse[0].device, inUse[0].bytes/gpuBytesPerGiB)
 	} else {
 		s.RootCause = fmt.Sprintf("%s: %d GPUs hold %.1f GiB with no pod attribution",
-			node, len(hits), total/gpuBytesPerGiB)
+			node, used, total/gpuBytesPerGiB)
+	}
+	if alloc.known {
+		s.RootCause += fmt.Sprintf("; pods on this node requested %d of %d GPU(s) in use",
+			alloc.count, used)
+	} else {
+		s.RootCause += "; GPU allocation on this node is unknown"
 	}
 
-	for _, h := range hits {
+	for _, h := range inUse {
 		s.Detail = append(s.Detail, fmt.Sprintf(
-			"%s: %.1f GiB used, pod=\"\" namespace=\"\" (no pod attribution) for %d consecutive rounds",
-			h.device, h.bytes/gpuBytesPerGiB, h.streak))
+			"%s: %.1f GiB used, pod=\"\" namespace=\"\" (no pod attribution)",
+			h.device, h.bytes/gpuBytesPerGiB))
 	}
+	if alloc.known {
+		s.Detail = append(s.Detail, fmt.Sprintf(
+			"%d GPU(s) in use with no pod attribution, but pods on this node only requested %d",
+			used, alloc.count))
+		if gap := used - alloc.count; gap > 0 {
+			s.Detail = append(s.Detail, fmt.Sprintf(
+				"%d GPU(s) were not requested by any pod", gap))
+		}
+	} else {
+		s.Detail = append(s.Detail, fmt.Sprintf(
+			"%d GPU(s) in use with no pod attribution; allocated unknown (no %s fact for this node this round), so this is reported as a warning rather than a conflict",
+			used, MetricNodeGPUAllocated))
+	}
+	s.Detail = append(s.Detail, fmt.Sprintf(
+		"the condition has held for %d consecutive rounds", streak))
+
 	roleLine := "no job pod ran on this node this round, so the framebuffer is held by interactive work -- expected, and not a fault on its own"
 	if training {
 		roleLine = "a training job's pod ran on this node this round, so this framebuffer is competing with the scheduler rather than idling on an unassigned machine"
@@ -511,9 +614,14 @@ func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattribut
 	if pool != "" {
 		roleLine = fmt.Sprintf("node pool %s; %s", pool, roleLine)
 	}
-	s.Detail = append(s.Detail,
-		roleLine,
-		"the exporter attributed this framebuffer to no pod, so pod-based scheduling accounting cannot see it")
+	s.Detail = append(s.Detail, roleLine)
+	if alloc.known {
+		s.Detail = append(s.Detail,
+			"the exporter resolved none of these series to a pod; the scheduler booked fewer devices than are in use, so the difference lies outside its accounting")
+	} else {
+		s.Detail = append(s.Detail,
+			"the exporter resolved none of these series to a pod, and the scheduler's accounting for this node did not arrive; the scene may be an exporter gap")
+	}
 
 	if len(holders) == 0 {
 		s.Detail = append(s.Detail,
@@ -524,8 +632,8 @@ func gpuUnattributedScene(node, pool string, training bool, hits []gpuUnattribut
 
 	// Framebuffer events come first so the evidence cap can never push them
 	// out in favour of the holder facts; holders fill the remainder.
-	fbEvents := make([]*event.Event, 0, len(hits))
-	for _, h := range hits {
+	fbEvents := make([]*event.Event, 0, len(inUse))
+	for _, h := range inUse {
 		fbEvents = append(fbEvents, h.events...)
 	}
 	s.Events = capEvents(fbEvents, maxGPUUnattributedEvidence)
@@ -560,60 +668,85 @@ func holderSummary(holders []*hostAcceleratorProcess) string {
 	return line
 }
 
-// prune breaks the streaks of devices not observed this round, drops state that
-// has been idle for gpuUnattributedRetentionRounds, and enforces the pair
-// bound. lastRound is the round the device was last seen in; a newly created
-// state has already been stamped with the current round by Detect.
-func (d *GPUUnattributedDetector) prune(observed map[gpuPairKey]*gpuFBUsedObservation) {
-	for key, st := range d.pairs {
-		if _, ok := observed[key]; !ok {
+// prune breaks the streaks of nodes not observed this round, drops state that
+// has been idle for gpuUnattributedRetentionRounds, and enforces the node
+// bound. lastRound is the round the node was last seen in; Detect stamps it
+// before calling.
+func (d *GPUUnattributedDetector) prune(observed map[string]struct{}) {
+	for node, st := range d.nodes {
+		if _, ok := observed[node]; !ok {
 			st.streak = 0
 		}
 		if st.lastRound+gpuUnattributedRetentionRounds < d.round {
-			delete(d.pairs, key)
+			delete(d.nodes, node)
 		}
 	}
 
-	if len(d.pairs) <= maxGPUUnattributedPairs {
+	if len(d.nodes) <= maxGPUUnattributedNodes {
 		return
 	}
 
-	type agedPair struct {
-		key   gpuPairKey
+	type agedNode struct {
+		node  string
 		round uint64
 	}
-	ages := make([]agedPair, 0, len(d.pairs))
-	for key, st := range d.pairs {
-		ages = append(ages, agedPair{key: key, round: st.lastRound})
+	ages := make([]agedNode, 0, len(d.nodes))
+	for node, st := range d.nodes {
+		ages = append(ages, agedNode{node: node, round: st.lastRound})
 	}
 	sort.Slice(ages, func(i, j int) bool {
 		if ages[i].round != ages[j].round {
 			return ages[i].round < ages[j].round
 		}
-		if ages[i].key.node != ages[j].key.node {
-			return ages[i].key.node < ages[j].key.node
-		}
-		return ages[i].key.entity < ages[j].key.entity
+		return ages[i].node < ages[j].node
 	})
-	for _, a := range ages[:len(ages)-maxGPUUnattributedPairs] {
-		delete(d.pairs, a.key)
+	for _, a := range ages[:len(ages)-maxGPUUnattributedNodes] {
+		delete(d.nodes, a.node)
 	}
 }
 
 // breakStreaks resets every streak, used when a round observed nothing at all.
 func (d *GPUUnattributedDetector) breakStreaks() {
-	for _, st := range d.pairs {
+	for _, st := range d.nodes {
 		st.streak = 0
 	}
 }
 
-// MetricNodePool and MetricNodeTrainingPods are the per-node facts
-// pkg/cluster publishes: which reserved pool the node belongs to, and how many
-// training job pods ran on it this round.
+// MetricNodePool, MetricNodeTrainingPods and MetricNodeGPUAllocated are the
+// per-node facts pkg/cluster publishes: which reserved pool the node belongs
+// to, how many training job pods ran on it, and how many GPUs its pods asked
+// the scheduler for. The last is the right-hand side of this detector's
+// comparison; a missing fact is unknown, not zero.
 const (
 	MetricNodePool         = "node.pool"
 	MetricNodeTrainingPods = "node.training_pods"
+	MetricNodeGPUAllocated = "node.gpu_allocated"
 )
+
+// gpuAllocations indexes this round's per-node scheduler accounting. A missing
+// entry means unknown, which is deliberately not the same as a zero count: the
+// two produce different severities.
+func gpuAllocations(events []*event.Event) map[string]gpuAllocation {
+	out := make(map[string]gpuAllocation, 8)
+	for _, e := range events {
+		if e == nil || e.Metric != MetricNodeGPUAllocated {
+			continue
+		}
+		node := e.NodeID
+		if node == "" {
+			// EntityID carries the node name for this fact, so a sender that
+			// fills only one of the two still has to be read.
+			node = e.EntityID
+		}
+		if node == "" || e.Value.Kind != event.ValueNumeric || e.Value.Numeric < 0 {
+			// A malformed fact is unknown, not zero: reading it as zero would
+			// claim the scheduler booked nothing.
+			continue
+		}
+		out[node] = gpuAllocation{count: int(e.Value.Numeric), known: true}
+	}
+	return out
+}
 
 // nodePools indexes this round's node-pool facts.
 func nodePools(events []*event.Event) map[string]string {

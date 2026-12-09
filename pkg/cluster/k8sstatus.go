@@ -158,8 +158,10 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	var stats K8sStatusStats
 
 	// The pool facts come first so a round that fails on pods still reports
-	// which nodes belong where; they are the cheapest list in the cycle.
-	poolEvents := s.nodePoolEvents(ctx, now)
+	// which nodes belong where; they are the cheapest list in the cycle. The
+	// node list is kept for the GPU-allocation facts below, which need both the
+	// nodes and the pods.
+	poolEvents, nodes := s.nodePoolEvents(ctx, now)
 
 	podList := &corev1.PodList{}
 
@@ -167,6 +169,11 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 		log.Printf("k8s-status: list pods failed, skipping this cycle: %v", err)
 		return nil, stats
 	}
+
+	// The scheduler's accounting for this round. It is published for every
+	// node, including zero, because "no pod here requested a GPU" is itself the
+	// fact a detector needs; a missing fact means the count is unknown.
+	allocatedEvents := nodeGPUAllocatedEvents(nodes, podList.Items, now)
 
 	eventList := &corev1.EventList{}
 	if err := s.client.List(ctx, eventList); err != nil {
@@ -258,7 +265,12 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	}
 
 	stats.Pods = len(pods)
-	return append(append(poolEvents, nodeTrainingPodEvents(pods, now)...), out...), stats
+	facts := make([]*event.Event, 0, len(poolEvents)+len(allocatedEvents)+len(out))
+	facts = append(facts, poolEvents...)
+	facts = append(facts, allocatedEvents...)
+	facts = append(facts, nodeTrainingPodEvents(pods, now)...)
+	facts = append(facts, out...)
+	return facts, stats
 }
 
 // trainingPodIdentity decides whether a pod belongs to a training job.
@@ -492,17 +504,19 @@ func boolNumber(v bool) float64 {
 // MetricNodePool names the fact that carries a node's reserved pool.
 const MetricNodePool = "node.pool"
 
-// nodePoolEvents publishes each node's reserved pool.
+// nodePoolEvents publishes each node's reserved pool and returns the node list
+// it read, so the round can publish other node-level facts without a second
+// list.
 //
 // The pool decides what an observation means. On the user-facing pools a GPU
 // held by a Docker container is how people work -- inference servers run beside
 // containerd, and some keep running after the docker service is stopped. On the
 // managed pools the same reading is a scheduling conflict. A detector cannot
 // tell the two apart from GPU metrics alone, so the pool travels with the facts.
-func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) []*event.Event {
+func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) ([]*event.Event, []corev1.Node) {
 	var nodes corev1.NodeList
 	if err := s.client.List(ctx, &nodes); err != nil {
-		return nil
+		return nil, nil
 	}
 	out := make([]*event.Event, 0, len(nodes.Items))
 	for i := range nodes.Items {
@@ -521,7 +535,108 @@ func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) []*e
 			NodeID:   n.Name,
 		})
 	}
+	return out, nodes.Items
+}
+
+// MetricNodeGPUAllocated is how many GPUs the pods on a node asked the
+// scheduler for, across every container of every pod assigned to it.
+//
+// It is the scheduler's own accounting, and it is what makes an empty pod label
+// interpretable. The DCGM exporter publishes a pod only when it can resolve the
+// process's cgroup: a job whose cgroup it cannot parse has pod="" just like a
+// Docker container that is not in Kubernetes at all. The label cannot tell
+// those two apart. This fact can, because the scheduler booked a device for the
+// job whether or not the exporter found the pod.
+//
+// Zero is published. "No pod on this node requested a GPU" is a judgement --
+// every card in use there is outside the scheduler's books -- and a missing
+// fact cannot be told apart from a failed collection. Conflating the two would
+// turn a scrape failure into a claim that the node is idle.
+const MetricNodeGPUAllocated = "node.gpu_allocated"
+
+// gpuResourceName is the extended resource a GPU is requested as. It is a
+// Kubernetes well-known name, not an operator setting: the scheduler and the
+// NVIDIA device plugin only account for this spelling.
+const gpuResourceName corev1.ResourceName = "nvidia.com/gpu"
+
+// nodeGPUAllocatedEvents publishes one fact per node.
+//
+// The scope is every pod, not the in-scope job pods the rest of this source
+// reports on. System pods do not request GPUs, so including them costs a map
+// lookup; a non-job pod that does request one is still a device the scheduler
+// handed out, and leaving it out would make that device look invisible.
+//
+// A pod that is not bound to a node has not been placed and consumes nothing.
+// A pod that has finished still counts: the device plugin holds the device
+// until the pod is deleted, which is also when the scheduler releases the
+// request.
+func nodeGPUAllocatedEvents(nodes []corev1.Node, pods []corev1.Pod, ts time.Time) []*event.Event {
+	allocated := make(map[string]int64, len(nodes))
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		allocated[pod.Spec.NodeName] += podGPURequest(pod)
+	}
+
+	out := make([]*event.Event, 0, len(nodes))
+	for i := range nodes {
+		name := nodes[i].Name
+		out = append(out, &event.Event{
+			TS:       uint64(ts.UnixMilli()),
+			Kind:     event.KindConfigFact,
+			Source:   "k8s",
+			EntityID: name,
+			Metric:   MetricNodeGPUAllocated,
+			Value:    event.Value{Kind: event.ValueNumeric, Numeric: float64(allocated[name])},
+			NodeID:   name,
+		})
+	}
 	return out
+}
+
+// podGPURequest is the number of GPUs one pod asks the scheduler to allocate.
+//
+// Limits are read first and requests second. For an extended resource,
+// Kubernetes defaults requests to limits when only limits is set, so limits is
+// where a job states its count; a pod that only sets requests is a valid but
+// unusual shape and is still counted rather than silently read as zero.
+//
+// App containers add up, which is how the scheduler charges a pod's devices.
+// An init container does not add to that sum: init containers run one at a
+// time before the app containers, so the scheduler takes the greater of the
+// app-container sum and the largest init-container request. Adding init
+// requests would overstate the node's allocation and could hide a card the
+// scheduler cannot see.
+func podGPURequest(pod *corev1.Pod) int64 {
+	var app int64
+	for i := range pod.Spec.Containers {
+		app += containerGPURequest(&pod.Spec.Containers[i])
+	}
+	var init int64
+	for i := range pod.Spec.InitContainers {
+		if n := containerGPURequest(&pod.Spec.InitContainers[i]); n > init {
+			init = n
+		}
+	}
+	if init > app {
+		return init
+	}
+	return app
+}
+
+// containerGPURequest reads one container's GPU count. Value() rounds up to a
+// whole device, and extended resources are integers by definition, so the
+// conversion is exact.
+func containerGPURequest(c *corev1.Container) int64 {
+	if q, ok := c.Resources.Limits[gpuResourceName]; ok {
+		return q.Value()
+	}
+	if q, ok := c.Resources.Requests[gpuResourceName]; ok {
+		return q.Value()
+	}
+	return 0
 }
 
 // MetricNodeTrainingPods is how many in-scope job pods ran on a node this round.
