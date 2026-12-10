@@ -48,6 +48,7 @@ var (
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
+	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished job's JobInsight object is kept before it is deleted")
 )
 
 // odinFallbackNamespace holds incidents that belong to no workload yet.
@@ -172,7 +173,7 @@ func run(ctx context.Context) error {
 	// failing the hub: the incident path does not depend on it.
 	var insights *insight.Reconciler
 	if *jobInsightEnabled {
-		insights = insight.NewReconciler(k8s, insight.Options{})
+		insights = insight.NewReconciler(k8s, insight.Options{RetainFinished: *jobInsightRetain})
 	} else {
 		log.Println("JobInsight aggregation disabled by -job-insight=false")
 	}
@@ -277,6 +278,16 @@ func newDetectors() []detector.Detector {
 		&detector.JobUnschedulableDetector{},
 		&detector.JobStartupFailedDetector{},
 		&detector.JobFailedDetector{},
+		// The lifecycle detectors: they answer the questions a lifecycle fault
+		// leaves behind after the pod-level one has been ruled out. A job can
+		// hold its cards and compute nothing (JobIdleDetector), compute nothing
+		// because its ranks are parked in one wait channel (JobWaitingDetector),
+		// or spend the round retrying one broken operation in its log
+		// (LogErrorStormDetector). All three keep bounded state across cycles, so
+		// they are constructed once here with the other detectors.
+		&detector.JobIdleDetector{},
+		&detector.JobWaitingDetector{},
+		&detector.LogErrorStormDetector{},
 	}
 }
 

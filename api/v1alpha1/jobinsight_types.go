@@ -263,11 +263,16 @@ type JobInsightSpec struct {
 	StuckWchan string `json:"stuckWchan,omitempty"`
 	StuckRanks int    `json:"stuckRanks,omitempty"`
 
-	// State: healthy / degraded / stalled / failed / unknown.
+	// State is the verdict this round's evidence supports: running / waiting /
+	// idle / degraded / stalled / failed / unknown, and finished once the job
+	// is over.
 	//
 	// It summarises what Odin knows, not what it hopes: unknown means the
-	// inputs a state needs were not there, and the notes say which.
-	// +kubebuilder:validation:Enum=healthy;degraded;stalled;failed;unknown
+	// inputs a state needs were not there, and the notes say which. finished is
+	// a lifecycle verdict rather than an observation: it is written once, when
+	// the job has been absent long enough to be declared over, and the rest of
+	// the spec stays frozen at its last snapshot.
+	// +kubebuilder:validation:Enum=running;waiting;idle;degraded;stalled;failed;unknown;finished
 	State string `json:"state"`
 
 	// Notes say what this view is missing and why the state is what it is:
@@ -305,6 +310,18 @@ type JobInsightStatus struct {
 	// kept (a job that ended while degraded is worth reading afterwards), and
 	// "finished" must not be confused with "healthy".
 	Phase string `json:"phase,omitempty"`
+
+	// FinishedAt is when the job was declared over. The retention window is
+	// measured from it, and a restarted hub reads it back to keep the same
+	// deadline instead of extending the object's life on every restart.
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+
+	// FinishReason says why the job was declared over: "failed" when its last
+	// observed round carried a job_failed scene, otherwise "no facts for N
+	// rounds". The distinction matters: a failed job deserves a look at its
+	// logs, a job that merely stopped being reported may have been deleted
+	// normally.
+	FinishReason string `json:"finishReason,omitempty"`
 
 	// Ranks, Step, GPU, Fetch, Net and Stuck are the printer-column renderings
 	// of the spec numbers: "31/32", "1200/5000", "0.94/0.99/1", "3/400ms",
