@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osen7/odin/pkg/netobs"
 )
@@ -22,6 +23,9 @@ func TestCollector_NoWitnessIsNotAnError(t *testing.T) {
 	if round.Sources != 0 || round.Errors != 0 || round.Signals != 0 || round.Dropped != 0 {
 		t.Errorf("round = %+v, want an empty round with no errors", round)
 	}
+	if round.Counters != 0 {
+		t.Errorf("counters = %d, want 0 on a node with no RDMA hardware", round.Counters)
+	}
 }
 
 // The count of witnesses that spoke is what tells "the network is quiet" from
@@ -29,7 +33,8 @@ func TestCollector_NoWitnessIsNotAnError(t *testing.T) {
 // source, and a node with neither publishes from none.
 func TestCollector_CountsTheWitnessesThatSpoke(t *testing.T) {
 	root := t.TempDir()
-	addPort(t, root, "mlx5_0", "1", "InfiniBand", "5: LinkUp", allCounters())
+	base := addPort(t, root, "mlx5_0", "1", "InfiniBand", "5: LinkUp", nil)
+	addAllCounters(t, base)
 
 	sigs, round := NewCollectorWith(root, "node-a", "").Collect()
 	if len(sigs) != 0 {
@@ -40,6 +45,11 @@ func TestCollector_CountsTheWitnessesThatSpoke(t *testing.T) {
 	}
 	if round.Errors != 0 {
 		t.Errorf("errors = %d, want none", round.Errors)
+	}
+	// Every counter the fixture holds was read, including the ones that read
+	// zero: that count is how a quiet node is told from an unread one.
+	if round.Counters != len(portCounters) {
+		t.Errorf("counters = %d, want %d", round.Counters, len(portCounters))
 	}
 }
 
@@ -167,5 +177,97 @@ func TestCollector_EthtoolRunsTheBinary(t *testing.T) {
 	}
 	if got := strings.Count(string(raw), "-S eth0"); got != 2 {
 		t.Errorf("invocations = %q, want two `-S eth0`", string(raw))
+	}
+}
+
+// The cache is the whole reason a cumulative counter can be read as news: first
+// sight baselines, a decrease re-baselines, and everything else is an advance
+// with the period it happened over.
+func TestDeltaCache(t *testing.T) {
+	c := newDeltaCache()
+	t0 := time.Unix(1000, 0)
+
+	if _, _, ok := c.delta("k", 5, t0); ok {
+		t.Error("first sight produced a delta: a restart would report history as damage")
+	}
+	d, since, ok := c.delta("k", 9, t0.Add(15*time.Second))
+	if !ok || d != 4 || since != 15*time.Second {
+		t.Errorf("advance = %v over %v, ok=%v; want 4 over 15s", d, since, ok)
+	}
+
+	// A wrapped 32-bit counter, a reloaded driver and a replaced card all look
+	// like this, and none of them is 2^32 new errors.
+	if _, _, ok := c.delta("k", 3, t0.Add(30*time.Second)); ok {
+		t.Error("a decrease produced a delta")
+	}
+	// The new baseline is what was read on the decrease.
+	d, _, ok = c.delta("k", 8, t0.Add(45*time.Second))
+	if !ok || d != 5 {
+		t.Errorf("advance after re-baselining = %v, ok=%v; want 5", d, ok)
+	}
+
+	// A clock that went backwards cannot produce a rate.
+	if _, _, ok := c.delta("k", 9, t0.Add(40*time.Second)); ok {
+		t.Error("a backwards clock produced a delta")
+	}
+}
+
+// stubProvider is one witness with a fixed set of signals, for testing how the
+// collector treats several of them at once.
+type stubProvider struct {
+	name    string
+	signals []netobs.Signal
+}
+
+func (p stubProvider) Name() string                      { return p.name }
+func (p stubProvider) Available() bool                   { return true }
+func (p stubProvider) Collect() ([]netobs.Signal, error) { return p.signals, nil }
+
+// Two witnesses that saw the same counter on the same device are one condition.
+// The kernel's reading wins, and the fingerprint has no witness in it, so the
+// tracker cannot hold two objects for one sick port.
+func TestCollector_MergesOneCounterFromTwoWitnesses(t *testing.T) {
+	signal := func(source, counter string) netobs.Signal {
+		return netobs.Signal{
+			Node: "node-a", Device: "eth0", Kind: netobs.KindCongestion,
+			Severity: netobs.SeverityWarning, Counter: counter, Source: source,
+			Value: 5, Fingerprint: "node-a|eth0|congestion|" + counter,
+		}
+	}
+
+	c := &Collector{
+		node: "node-a",
+		max:  DefaultMaxSignals,
+		providers: []netobs.Provider{
+			// ethtool is first on purpose: the merge must prefer the kernel
+			// table by name, not by whatever order the providers happen to be
+			// asked in.
+			stubProvider{name: SourceEthtool, signals: []netobs.Signal{
+				signal(SourceEthtool, "np_cnp_sent"),
+				signal(SourceEthtool, "np_ecn_marked_roce_packets"),
+			}},
+			stubProvider{name: SourceSysfs, signals: []netobs.Signal{
+				signal(SourceSysfs, "np_cnp_sent"),
+			}},
+		},
+	}
+
+	sigs, round := c.Collect()
+	if len(sigs) != 2 {
+		t.Fatalf("signals = %d, want 2: one merged and one distinct", len(sigs))
+	}
+	if round.Signals != 2 {
+		t.Errorf("round.Signals = %d, want 2", round.Signals)
+	}
+	byCounterName := byCounter(sigs)
+	merged, ok := byCounterName["np_cnp_sent"]
+	if !ok {
+		t.Fatal("np_cnp_sent was dropped instead of merged")
+	}
+	if merged.Source != SourceSysfs {
+		t.Errorf("merged signal source = %q, want the kernel table", merged.Source)
+	}
+	if _, ok := byCounterName["np_ecn_marked_roce_packets"]; !ok {
+		t.Error("a different counter of the same kind was merged away")
 	}
 }

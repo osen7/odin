@@ -62,6 +62,12 @@ type Ethtool struct {
 	run   func(ctx context.Context, name string, args ...string) ([]byte, error)
 	delta *deltaCache
 	fails int
+	// reads is how many counters this round recognised, including the ones
+	// that did not move.
+	reads int
+	// now is the clock the round is dated by, injectable so a test can measure
+	// a rate without sleeping.
+	now func() time.Time
 }
 
 // NewEthtool roots the read at a host root and names the binary to run. An empty
@@ -74,6 +80,7 @@ func NewEthtool(root, node, path string) *Ethtool {
 		path:  path,
 		run:   runEthtool,
 		delta: newDeltaCache(),
+		now:   time.Now,
 	}
 }
 
@@ -81,6 +88,10 @@ func (e *Ethtool) Name() string { return SourceEthtool }
 
 // Failures reports how many interfaces could not be read in the last round.
 func (e *Ethtool) Failures() int { return e.fails }
+
+// Readings reports how many counters the last round recognised, including the
+// ones that read zero.
+func (e *Ethtool) Readings() int { return e.reads }
 
 // Available reports whether there is both a binary and an interface to ask.
 //
@@ -163,8 +174,9 @@ func (e *Ethtool) Collect() ([]netobs.Signal, error) {
 	if e.path == "" {
 		return nil, nil
 	}
-	ts := time.Now()
+	ts := e.now()
 	e.fails = 0
+	e.reads = 0
 	seen := make(map[string]struct{}, 16)
 	var out []netobs.Signal
 
@@ -202,9 +214,10 @@ func (e *Ethtool) device(ts time.Time, dev string, seen map[string]struct{}) []n
 		if !ok {
 			continue
 		}
+		e.reads++
 		key := dev + "|" + name
 		seen[key] = struct{}{}
-		delta, ok := e.delta.delta(key, value)
+		delta, since, ok := e.delta.delta(key, value, ts)
 		if !ok || delta <= 0 {
 			continue
 		}
@@ -212,14 +225,14 @@ func (e *Ethtool) device(ts time.Time, dev string, seen map[string]struct{}) []n
 			Node:     e.node,
 			Device:   dev,
 			Kind:     kind,
-			Severity: netobs.SeverityWarning,
+			Severity: severityOf(kind, delta, since),
 			Counter:  name,
 			Source:   SourceEthtool,
 			Value:    delta,
 			Detail:   "delta=" + formatCount(delta) + " total=" + formatCount(value),
 			TS:       ts,
 		}
-		sig.Fingerprint = fingerprint(SourceEthtool, e.node, dev, sig.Kind, sig.Counter)
+		sig.Fingerprint = fingerprint(e.node, dev, sig.Kind, sig.Counter)
 		out = append(out, sig)
 	}
 	return out

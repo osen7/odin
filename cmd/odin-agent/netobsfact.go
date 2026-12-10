@@ -32,6 +32,11 @@ const (
 // exactly, and it is the kind the node-local RDMA port source already publishes
 // under, so a detector reads one stream whether the signal came from sysfs,
 // from ethtool, or from a fabric manager.
+//
+// On a RoCEv2 cluster the congestion facts come out of hw_counters/ in sysfs --
+// np_cnp_sent, np_ecn_marked_roce_packets -- so they exist in the agent image
+// that has no ethtool binary. That is the case the agent is deployed into, and
+// the reason sysfs is the witness this package leans on.
 func (c *collection) collectNet(ts uint64) ([]*event.Event, host.Round) {
 	if c.net == nil {
 		return nil, host.Round{}
@@ -57,10 +62,16 @@ func (c *collection) collectNet(ts uint64) ([]*event.Event, host.Round) {
 // The three required keys are always present, including on a node with no RDMA
 // hardware: an operator comparing two nodes needs the same keys on both, and
 // net_sources=0 next to net_signals=0 is the line that says nobody looked,
-// which is a different statement from everybody was healthy. net_dropped is the
-// per-node bound paying out and net_ms is what the round cost; both are here for
-// the same reason as the rest -- a silence has to be explainable from one line.
+// which is a different statement from everybody was healthy.
+//
+// net_counters is what makes the RoCE case legible: one witness that read a
+// hundred and sixty counters and found nothing to report is a covered, quiet
+// node, and the same one witness with net_counters=0 is a node whose counters
+// were never found -- the state a missing ethtool used to hide. net_dropped is
+// the per-node bound paying out and net_ms is what the round cost; both are here
+// for the same reason as the rest, that a silence has to be explainable from one
+// line.
 func netHealthLine(r host.Round) string {
-	return fmt.Sprintf("net_signals=%d net_sources=%d net_errors=%d net_dropped=%d net_ms=%.1f",
-		r.Signals, r.Sources, r.Errors, r.Dropped, r.MS)
+	return fmt.Sprintf("net_signals=%d net_sources=%d net_errors=%d net_counters=%d net_dropped=%d net_ms=%.1f",
+		r.Signals, r.Sources, r.Errors, r.Counters, r.Dropped, r.MS)
 }

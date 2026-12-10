@@ -163,7 +163,10 @@ func TestNetobsFacts_CountersReachHealthzAndTheWire(t *testing.T) {
 		t.Fatalf("healthz = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"net_signals=1", "net_sources=1", "net_errors=0"} {
+	// net_counters is the fixture's two counter files: the line says a witness
+	// read them, which is what tells this node from one whose counters were
+	// never found.
+	for _, want := range []string{"net_signals=1", "net_sources=1", "net_errors=0", "net_counters=2"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("healthz %q does not carry %s", body, want)
 		}
@@ -180,5 +183,47 @@ func TestNetobsFacts_CountersReachHealthzAndTheWire(t *testing.T) {
 	}
 	if got.Stats.Net.MS < 0 {
 		t.Errorf("net_ms = %v, want a duration", got.Stats.Net.MS)
+	}
+}
+
+// RoCE congestion becomes a fact on a node with no ethtool at all: the counters
+// live in hw_counters/ in sysfs, which is the witness the agent image always
+// has. This is the case that made the ethtool-only design wrong.
+func TestNetobsFacts_RoCECongestionBecomesAFact(t *testing.T) {
+	root := t.TempDir()
+	port := filepath.Join(root, "sys", "class", "infiniband", "mlx5_bond_0", "ports", "1")
+	writeFile(t, filepath.Join(port, "state"), "4: ACTIVE\n")
+	writeFile(t, filepath.Join(port, "phys_state"), "5: LinkUp\n")
+	writeFile(t, filepath.Join(port, "link_layer"), "Ethernet\n")
+	writeFile(t, filepath.Join(port, "hw_counters", "np_cnp_sent"), "0\n")
+	writeFile(t, filepath.Join(port, "hw_counters", "out_of_buffer"), "0\n")
+
+	c := netCollection(t, root, "node-a")
+	c.refresh() // baseline
+
+	// 2400 CNPs in the round: the port is being told to slow down continuously.
+	writeFile(t, filepath.Join(port, "hw_counters", "np_cnp_sent"), "2400\n")
+	c.refresh()
+
+	facts := netFacts(c)
+	if len(facts) != 1 {
+		t.Fatalf("facts = %d, want one congestion fact: %v", len(facts), facts)
+	}
+	e := facts[0]
+	if e.Metric != "net.congestion" {
+		t.Errorf("Metric = %q, want net.congestion", e.Metric)
+	}
+	if !strings.Contains(e.Value.Text, "counter=np_cnp_sent") ||
+		!strings.Contains(e.Value.Text, "device=mlx5_bond_0/1") {
+		t.Errorf("value = %q, want the counter and the port", e.Value.Text)
+	}
+	if !strings.Contains(e.Value.Text, "delta=2400") {
+		t.Errorf("value = %q, want the advance", e.Value.Text)
+	}
+	// The severity is a rate and the two rounds in a test are microseconds
+	// apart, so it is critical here; what this test pins is that a RoCE
+	// congestion counter reaches the wire at all on a node with no ethtool.
+	if !strings.Contains(e.Value.Text, "severity=critical") {
+		t.Errorf("value = %q, want the sustained-rate verdict", e.Value.Text)
 	}
 }
