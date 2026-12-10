@@ -152,7 +152,13 @@ func (d *JobComputeStalledDetector) Detect(events []*event.Event, topo *topology
 		p50, hasUtil := j.medianUtil()
 		maxUtil, _ := j.maxUtil()
 		computing := hasUtil && cards > 0 && p50 >= jobGPUFloor
-		covered := j.rankCount() > 0 || st.progressObserved()
+		// Covered means we have seen this job advance at least once. Rank facts
+		// are not enough: a job can hold thirty-two ranks and print no step or
+		// rollout line anywhere we can read, and calling that "computing without
+		// advancing" is the same mistake as calling an unobserved job degraded --
+		// absence of observation is not evidence of a fault. A job that has never
+		// advanced is reported as unmeasurable by the view, not as stalled here.
+		covered := st.progressObserved()
 
 		if progressed || !computing || !covered {
 			st.busyStreak = 0

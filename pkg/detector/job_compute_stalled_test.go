@@ -107,17 +107,24 @@ func int64p(v int64) *int64 { return &v }
 func TestJobComputeStalledFiresAfterTenBusyRounds(t *testing.T) {
 	utils := busyUtils(8, 0.9)
 	det := &JobComputeStalledDetector{}
-	rounds := runSignal(t, det, jobComputeStalledRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
-		return jobFixtureRound(ts, sigSID, jobFixtureOpts{utils: utils, ranks: true})
+	// The job advanced once, then stopped. Without that first advance the rule
+	// declines to judge: a job whose progress channel has never produced a fact
+	// is unmeasurable, not stalled, and this platform has both kinds.
+	rounds := runSignal(t, det, jobComputeStalledRounds+1, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
+		opts := jobFixtureOpts{utils: utils, ranks: true, stepIndex: int64p(7)}
+		if i > 0 {
+			opts.stepIndexTS = 1 // moved in the first round, still since
+		}
+		return jobFixtureRound(ts, sigSID, opts)
 	})
 
-	for i := 0; i < jobComputeStalledRounds-1; i++ {
+	for i := 0; i < jobComputeStalledRounds; i++ {
 		if len(rounds[i]) != 0 {
 			t.Fatalf("round %d reported %d scenes, want 0 (threshold is %d rounds)",
 				i+1, len(rounds[i]), jobComputeStalledRounds)
 		}
 	}
-	s := oneScene(t, rounds[jobComputeStalledRounds-1], SceneJobComputeStalled)
+	s := oneScene(t, rounds[len(rounds)-1], SceneJobComputeStalled)
 	if s.Subject != sigSID {
 		t.Errorf("subject = %q, want %q", s.Subject, sigSID)
 	}
@@ -130,7 +137,7 @@ func TestJobComputeStalledFiresAfterTenBusyRounds(t *testing.T) {
 		"median GPU utilisation 90.00%",
 		"max 90.00%",
 		"10 consecutive rounds",
-		"no progress fact has ever reached this job",
+		"last progress",
 	} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("detail missing %q:\n%s", want, detail)
@@ -216,15 +223,22 @@ func TestJobComputeStalledRequiresCoverage(t *testing.T) {
 	}
 }
 
-// A rank is coverage even before the first step fact arrives, which is the
-// shape of the job that has produced no step at all.
-func TestJobComputeStalledRanksAreCoverage(t *testing.T) {
+// Ranks are not coverage. A job can hold thirty-two of them and print no step
+// or rollout line anywhere this platform can read; calling that "computing
+// without advancing" is the same error as calling an unobserved job degraded.
+// It is unmeasurable, and the view says so in its notes.
+func TestJobComputeStalledRanksAloneAreNotCoverage(t *testing.T) {
 	utils := busyUtils(8, 0.9)
 	det := &JobComputeStalledDetector{}
 	rounds := runSignal(t, det, jobComputeStalledRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		return jobFixtureRound(ts, sigSID, jobFixtureOpts{utils: utils, ranks: true})
 	})
-	oneScene(t, rounds[jobComputeStalledRounds-1], SceneJobComputeStalled)
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported %d scenes from rank facts alone, want 0",
+				i+1, len(scenes))
+		}
+	}
 }
 
 // Idle cards belong to JobIdleDetector. A dip below the computing floor also
@@ -288,12 +302,15 @@ func TestJobComputeStalledQuotesWaitChannelAndTopSignature(t *testing.T) {
 	utils := busyUtils(8, 0.9)
 	sig := "count=3321 first=2026-12-10T03:00:00Z last=2026-12-10T03:17:00Z | RuntimeError: sandbox unreachable"
 	det := &JobComputeStalledDetector{}
-	rounds := runSignal(t, det, jobComputeStalledRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobComputeStalledRounds+1, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+		// A prior advance, so the rule is willing to judge at all; what this
+		// test is about is the detail quoting.
 		return jobFixtureRound(ts, sigSID, jobFixtureOpts{
 			utils: utils, ranks: true, wchan: "ep_poll×8", signature: sig,
+			stepIndex: int64p(3), stepIndexTS: 1,
 		})
 	})
-	s := oneScene(t, rounds[jobComputeStalledRounds-1], SceneJobComputeStalled)
+	s := oneScene(t, rounds[len(rounds)-1], SceneJobComputeStalled)
 	detail := detailText(s)
 	if !strings.Contains(detail, "8 rank(s) block in ep_poll") {
 		t.Errorf("detail does not name the wait channel:\n%s", detail)
@@ -327,12 +344,13 @@ func TestJobComputeStalledReadsClockOnlySignature(t *testing.T) {
 	utils := busyUtils(8, 0.9)
 	sig := "count=144 first=05:13 last=05:23 | ray.exceptions.UnserializableException: Failed to deserialize exception"
 	det := &JobComputeStalledDetector{}
-	rounds := runSignal(t, det, jobComputeStalledRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobComputeStalledRounds+1, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		return jobFixtureRound(ts, sigSID, jobFixtureOpts{
 			utils: utils, ranks: true, signature: sig,
+			stepIndex: int64p(3), stepIndexTS: 1,
 		})
 	})
-	s := oneScene(t, rounds[jobComputeStalledRounds-1], SceneJobComputeStalled)
+	s := oneScene(t, rounds[len(rounds)-1], SceneJobComputeStalled)
 	detail := detailText(s)
 	if !strings.Contains(detail, "most repeated log signature (144 times between 05:13 and 05:23)") {
 		t.Errorf("detail does not quote the clock-only signature:\n%s", detail)
