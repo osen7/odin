@@ -376,6 +376,16 @@ func (d *discoverer) fromRunDir(pid uint32) []candidate {
 	if err != nil || !strings.HasPrefix(cwd, "/") || strings.HasSuffix(cwd, deletedSuffix) {
 		return nil
 	}
+	// A "su" or "setsid" wrapper runs with cwd "/" and keeps the real directory
+	// in PWD, which is exactly how two of the platform's jobs are launched. The
+	// config side learned this first; the log side had the same blind spot and
+	// half the training nodes reported no step at all while their log sat in the
+	// directory PWD named.
+	if cwd == "/" {
+		if pwd := d.envValue(pid, "PWD"); pwd != "" {
+			cwd = pwd
+		}
+	}
 
 	runDir := d.inJob(pid, cwd)
 	names, err := readDirBounded(runDir, maxRunDirEntries)
@@ -623,4 +633,26 @@ func procRootOr(root string) string {
 		return "/proc"
 	}
 	return root
+}
+
+// envValue reads one variable out of a process's environment.
+//
+// Only used as a fallback for the working directory, where the process's own
+// statement of where it is beats the kernel's: a wrapper that chdir'd to "/"
+// still knows the directory it was told to work in.
+func (d *discoverer) envValue(pid uint32, key string) string {
+	raw, err := os.ReadFile(filepath.Join(d.root, strconv.FormatUint(uint64(pid), 10), "environ"))
+	if err != nil {
+		return ""
+	}
+	prefix := key + "="
+	for _, field := range strings.Split(string(raw), "\x00") {
+		if strings.HasPrefix(field, prefix) {
+			v := strings.TrimPrefix(field, prefix)
+			if strings.HasPrefix(v, "/") {
+				return v
+			}
+		}
+	}
+	return ""
 }
