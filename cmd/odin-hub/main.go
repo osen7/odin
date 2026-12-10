@@ -288,6 +288,13 @@ func newDetectors() []detector.Detector {
 		&detector.JobIdleDetector{},
 		&detector.JobWaitingDetector{},
 		&detector.LogErrorStormDetector{},
+		// The two halves of the utilisation-versus-progress gap. A job can hold
+		// the SMs at full load and advance no step (JobComputeStalledDetector),
+		// or advance while a quarter of its cards lag far behind the rest
+		// (GPUStragglerDetector). Both need the job's facts across rounds, so
+		// they keep bounded state and are constructed once here.
+		&detector.JobComputeStalledDetector{},
+		&detector.GPUStragglerDetector{},
 	}
 }
 
