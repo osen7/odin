@@ -276,6 +276,27 @@ func TestJobsAPISchemaIsLocked(t *testing.T) {
 	}
 }
 
+// Field order is reading order: the verdict first, then how much evidence it
+// rests on. A decode test cannot see this, because JSON objects are unordered --
+// so it is asserted on the bytes.
+func TestJobsAPIReadsVerdictThenCoverage(t *testing.T) {
+	body, err := json.Marshal(jobsResponseOf(insight.Snapshot{
+		CapturedAt: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC),
+		Views:      []insight.View{fullView()},
+	}))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	state := strings.Index(string(body), `"state"`)
+	coverage := strings.Index(string(body), `"coverage"`)
+	if state < 0 || coverage < 0 {
+		t.Fatalf("document is missing state or coverage: %s", body)
+	}
+	if state > coverage {
+		t.Errorf("coverage comes before state: %s", body)
+	}
+}
+
 // The empty document is the documented one: no capture time to date, an empty
 // list, and no error. A 500 here would page someone for a cluster with nothing
 // to report.

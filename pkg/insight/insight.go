@@ -744,6 +744,10 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 	sort.Float64s(utils)
 	p50, p99, low := 0.0, 0.0, 0
+	// lowCards is the same set the LOW column counts, named. The count alone
+	// left the reader with "8 cards are behind" and no way to find one without
+	// a DCGM query; the line below is that answer in one line.
+	var lowCards []DeviceUtil
 	if len(utils) > 0 {
 		p50 = percentile(utils, 0.50)
 		p99 = percentile(utils, 0.99)
@@ -753,6 +757,14 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 				low++
 			}
 		}
+		// utilisation() is ascending, so the low cards are its prefix and the
+		// two numbers cannot disagree.
+		for _, d := range f.utilisation() {
+			if d.Util >= threshold {
+				break
+			}
+			lowCards = append(lowCards, d)
+		}
 		if len(f.devices) > len(utils) {
 			notes = append(notes, plural(len(f.devices)-len(utils),
 				"card has", "cards have")+" no utilisation sample")
@@ -761,6 +773,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			notes = append(notes, plural(low, "card is", "cards are")+" below "+
 				strconv.FormatFloat(opt.LowCardRatio*100, 'f', 0, 64)+
 				"% of the job's median utilisation")
+			notes = append(notes, lowCardsLine(lowCards))
 		}
 	}
 
@@ -1123,7 +1136,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		Low:            lowDisplay(low, len(utils) > 0),
 		Wall:           wallDisplay(wall),
 		Fetch:          fetchDisplay(fetchP50US, fetchP99US),
-		Net:            netDisplay(retrans, retransPeak, hasTCP, f.fabricTotal),
+		Net:            netDisplay(retrans, hasTCP, f.fabricTotal),
 		Stuck:          stuckDisplay(stuckWchan, stuckRanks),
 		Conditions:     conditions,
 		Pods:           len(f.pods),
@@ -1413,6 +1426,87 @@ func lowDisplay(low int, hasData bool) string {
 	return itoa(low)
 }
 
+// lowCardsLine names the cards behind the LOW column: one line, worst card
+// first, three at most, the rest folded into "(+N)".
+//
+// It exists because "8 cards are below 60% of the median" is a finding nobody
+// can act on: the next question is always "which eight", and answering it used
+// to mean a DCGM query. The node is shortened because a full node name is
+// fifteen characters and the line must stay one line; see shortNodeNames for
+// how the short form is chosen. No low cards means no line -- a line saying
+// "none" would be one more thing to read in every healthy job.
+func lowCardsLine(cards []DeviceUtil) string {
+	if len(cards) == 0 {
+		return ""
+	}
+	shown := cards
+	if len(shown) > 3 {
+		shown = shown[:3]
+	}
+	nodes := make([]string, 0, len(shown))
+	seen := make(map[string]struct{}, len(shown))
+	for _, c := range shown {
+		if _, dup := seen[c.Node]; dup {
+			continue
+		}
+		seen[c.Node] = struct{}{}
+		nodes = append(nodes, c.Node)
+	}
+	names := shortNodeNames(nodes)
+	parts := make([]string, 0, len(shown))
+	for _, c := range shown {
+		parts = append(parts, c.Device+"@"+names[c.Node]+" "+percent1(c.Util))
+	}
+	out := "low cards: " + strings.Join(parts, ", ")
+	if rest := len(cards) - len(shown); rest > 0 {
+		out += " (+" + itoa(rest) + ")"
+	}
+	return out
+}
+
+// shortNodeNames gives each node the shortest dash-separated suffix that no
+// other node in the same line shares: xj-gnode-60-088 -> 088, and a pair whose
+// last segment collides (a-088, b-088) keeps one more segment instead of
+// printing the same name twice.
+func shortNodeNames(nodes []string) map[string]string {
+	segments := make(map[string][]string, len(nodes))
+	for _, n := range nodes {
+		segments[n] = strings.Split(n, "-")
+	}
+	out := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		own := segments[n]
+		for k := 1; k <= len(own); k++ {
+			tail := strings.Join(own[len(own)-k:], "-")
+			unique := true
+			for _, other := range nodes {
+				if other == n {
+					continue
+				}
+				segs := segments[other]
+				if len(segs) < k {
+					continue
+				}
+				if strings.Join(segs[len(segs)-k:], "-") == tail {
+					unique = false
+					break
+				}
+			}
+			if unique || k == len(own) {
+				out[n] = tail
+				break
+			}
+		}
+	}
+	return out
+}
+
+// percent1 renders a fraction as a percentage with one decimal: 0.006 -> "0.6%".
+// A raw 0.00006 is a number, not a utilisation anyone reads on a line.
+func percent1(v float64) string {
+	return strconv.FormatFloat(v*100, 'f', 1, 64) + "%"
+}
+
 // fetchDisplay renders the job's read latency as "p50/p99ms", or "-" when no
 // read-latency fact reached it. A missing half is "?" rather than 0: the probe
 // publishes the pair together, so one half alone is a partial fact, not a zero.
@@ -1428,29 +1522,28 @@ func fetchDisplay(p50US, p99US int64) string {
 	return "~" + microsDisplay(p50US) + "/" + microsDisplay(p99US) + "ms"
 }
 
-// netDisplay renders the job's network evidence: "12/7" for the retransmit
-// total and the worst one-second burst, "+2fab" when fabric signals exist.
+// netDisplay renders the job's network evidence as the two sides that can
+// report: "2 重传 · 1 fabric".
 //
-// A measured zero prints "0/0"; no TCP fact prints "-", because a zero here
-// would claim the network was clean. A job with fabric signals and no TCP fact
-// prints "2fab" and not "-": the fabric reported something, and the absence of
-// a host-side counter does not make it nothing. Neither half is a substitute
-// for the other, so the column prints whichever exist.
-func netDisplay(total, peak int64, hasTCP bool, fabric int) string {
-	out := ""
-	if hasTCP {
-		out = i64toa(total) + "/" + i64toa(peak)
+// Each side is one number -- how many retransmits the job's processes saw, how
+// many fabric signals name its nodes -- and neither is printed when it has
+// nothing to say. The counter names live in the note, the incident and the
+// endpoint, not in a table cell. A TCP measurement of zero prints nothing: "0
+// 重传" is noise in every healthy row, and the note still records that the
+// probe was there. Both sides silent is "-", never "0/0": a zero is a
+// measurement and an empty cell is not.
+func netDisplay(total int64, hasTCP bool, fabric int) string {
+	parts := make([]string, 0, 2)
+	if hasTCP && total > 0 {
+		parts = append(parts, i64toa(total)+" 重传")
 	}
 	if fabric > 0 {
-		if out != "" {
-			out += "+"
-		}
-		out += itoa(fabric) + "fab"
+		parts = append(parts, itoa(fabric)+" fabric")
 	}
-	if out == "" {
+	if len(parts) == 0 {
 		return "-"
 	}
-	return out
+	return strings.Join(parts, " · ")
 }
 
 // microsDisplay renders microseconds as milliseconds with no trailing zeroes:

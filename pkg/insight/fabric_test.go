@@ -71,8 +71,8 @@ func TestNetColumnShowsFabricWithoutTCP(t *testing.T) {
 		fabricEvent("node-a", "mlx5_0", "flap", "warning", "ufm", "Infiniband_LinkDowned"))
 
 	v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
-	if v.Net != "1fab" {
-		t.Errorf("net = %q, want %q: fabric evidence with no tcp fact", v.Net, "1fab")
+	if v.Net != "1 fabric" {
+		t.Errorf("net = %q, want %q: fabric evidence with no tcp fact", v.Net, "1 fabric")
 	}
 	if !noteContains(v.Spec.Notes, "fabric signal") {
 		t.Errorf("notes = %v, want one naming the fabric signals", v.Spec.Notes)
@@ -93,19 +93,20 @@ func TestNetDisplay(t *testing.T) {
 	cases := []struct {
 		name   string
 		total  int64
-		peak   int64
 		hasTCP bool
 		fabric int
 		want   string
 	}{
-		{"nothing measured", 0, -1, false, 0, "-"},
-		{"measured clean", 0, 0, true, 0, "0/0"},
-		{"retransmits", 12, 7, true, 0, "12/7"},
-		{"fabric only", 0, -1, false, 1, "1fab"},
-		{"both", 12, 7, true, 2, "12/7+2fab"},
+		{"nothing measured", 0, false, 0, "-"},
+		// A measured clean round is a number nobody needs in the column; the
+		// note still records that the probe was there.
+		{"measured clean", 0, true, 0, "-"},
+		{"retransmits", 12, true, 0, "12 重传"},
+		{"fabric only", 0, false, 1, "1 fabric"},
+		{"both", 12, true, 2, "12 重传 · 2 fabric"},
 	}
 	for _, c := range cases {
-		if got := netDisplay(c.total, c.peak, c.hasTCP, c.fabric); got != c.want {
+		if got := netDisplay(c.total, c.hasTCP, c.fabric); got != c.want {
 			t.Errorf("%s: netDisplay = %q, want %q", c.name, got, c.want)
 		}
 	}
