@@ -176,6 +176,17 @@ type logSignature struct {
 // RFC3339 or as epoch seconds/milliseconds. A malformed summary is dropped
 // whole rather than guessed at -- a wrong count here is a false alert at
 // exactly the moment logs are least trustworthy.
+// parseClockStamp reads the hour-and-minute form the agent used to publish,
+// dating it today. A signature whose window spans midnight reads as negative
+// and is dropped rather than guessed at.
+func parseClockStamp(v string, now time.Time) (time.Time, bool) {
+	t, err := time.Parse("15:04", v)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location()), true
+}
+
 func parseLogSignature(text string) (*logSignature, bool) {
 	i := strings.Index(text, "|")
 	if i < 0 {

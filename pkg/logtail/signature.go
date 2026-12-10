@@ -851,9 +851,23 @@ func SignatureEvent(ctx LineContext, s Signature) *event.Event {
 	e.Value = event.Value{
 		Kind: event.ValueText,
 		Text: fmt.Sprintf("count=%d first=%s last=%s | %s",
-			s.Count, clockText(s.FirstTS), clockText(s.LastTS), s.Text),
+			s.Count, stampText(s.FirstTS), stampText(s.LastTS), s.Text),
 	}
 	return e
+}
+
+// stampText is the signature's first or last occurrence, in RFC 3339 UTC.
+//
+// It used to be the hour and minute alone, which the consumer could not read:
+// the storm rule accepts RFC 3339 or an epoch, so every signature fact was
+// discarded on arrival and the rule could never fire. A clock without a date is
+// also ambiguous across midnight, which is exactly when a long stall is likely
+// to be investigated.
+func stampText(ts uint64) string {
+	if ts == 0 {
+		return "?"
+	}
+	return time.UnixMilli(int64(ts)).UTC().Format(time.RFC3339)
 }
 
 // clockText is the hour and minute of ts, or "?" when unknown.

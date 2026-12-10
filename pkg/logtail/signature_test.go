@@ -339,7 +339,9 @@ func TestSignatureEventText(t *testing.T) {
 	if e.Metric != MetricLogSignature {
 		t.Errorf("metric = %q, want %q", e.Metric, MetricLogSignature)
 	}
-	want := "count=1 first=17:23 last=17:23 | ERROR:<ts>:omega failed <n>"
+	// Full timestamps: the consumer parses RFC 3339, and a clock without a date
+	// is ambiguous across midnight -- which is when a long stall gets looked at.
+	want := "count=1 first=2026-12-09T09:23:03Z last=2026-12-09T09:23:03Z | ERROR:<ts>:omega failed <n>"
 	if e.Value.Text != want {
 		t.Errorf("text = %q, want %q", e.Value.Text, want)
 	}
