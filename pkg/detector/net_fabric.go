@@ -60,6 +60,14 @@ func (d *NetFabricDetector) Detect(events []*event.Event, topo *topology.Index) 
 			// not a training node and reporting it as one would be a lie.
 			continue
 		}
+		// Only a node that is running something. Measured on this cluster: of
+		// three nodes with a sick fabric port, two held no job pod at all, and
+		// reporting them produced exactly the noise this rule exists to avoid.
+		// A spare node's flapping port matters to whoever repairs the cable, not
+		// to a training job.
+		if topo != nil && len(topo.PodsOnNode(node)) == 0 {
+			continue
+		}
 		st := perNode[node]
 		if st == nil {
 			st = &netNodeState{counters: make(map[string]struct{})}

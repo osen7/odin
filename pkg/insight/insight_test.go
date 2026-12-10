@@ -692,8 +692,8 @@ func TestTCPRetransmitsSumAndPeak(t *testing.T) {
 	if v.Spec.TCPRetransMax10s != 7 {
 		t.Errorf("tcpRetransMax10s = %d, want 7 (the worst second, not the sum 10)", v.Spec.TCPRetransMax10s)
 	}
-	if v.Net != "12/7" {
-		t.Errorf("net display = %q, want 12/7", v.Net)
+	if v.Net != "12 重传" {
+		t.Errorf("net display = %q, want %q", v.Net, "12 重传")
 	}
 	if !noteContains(v.Spec.Notes, "tcp retransmits: 12 total, peak 7/s") {
 		t.Errorf("notes = %v, want the retransmit summary", v.Spec.Notes)

@@ -45,6 +45,10 @@ spec:
           - "-node-exporter-port=9100"
           - "-detect-interval=30s"
           - "-topo-interval=5m"
+          # 只读的作业指标端点（GET /api/v1/jobs）。它读的是 Hub 内存里这一轮
+          # 已经算好的视图，不额外抓任何东西，也不需要 API server 权限。
+          # 0 表示关闭。
+          - "-jobs-api-port=8080"
           # 以下 flag 仍然保留，会覆盖 ConfigMap 里的值。只在开发和临时
           # 调试时用；生产环境把约定写在 ConfigMap 里，否则又回到"换集群
           # 改一堆 flag"。
@@ -86,9 +90,13 @@ spec:
         - name: hub-config
           mountPath: /etc/odin
           readOnly: true
-        # 没有 ports：Hub 目前不监听任何端口。它抓取各个 exporter 和 agent，
-        # 把结论写成 Incident CRD，输出路径是 kube-apiserver 而不是 HTTP。
-        # 等 CLI/Web 需要查询接口时再加端口和 Service。
+        # 唯一的监听端口，给 /api/v1/jobs 用。Hub 的"输出"仍然主要是 CRD
+        # （Incident / JobInsight），走 kube-apiserver；这个端口只是把同一轮
+        # 的结果用 JSON 再说一遍，给不会 list CRD 的消费方。
+        ports:
+        - name: jobs-api
+          containerPort: 8080
+          protocol: TCP
         resources:
           requests:
             memory: "256Mi"
@@ -96,12 +104,19 @@ spec:
           limits:
             memory: "512Mi"
             cpu: "500m"
-        # 没有 httpGet 探针：Hub 不监听端口，没有可打的路径。进程活着就是
-        # 唯一能从外部观察到的健康信号，而这正是 kubelet 默认就在做的事，
-        # 所以这里不配探针，而不是配一个假的。
+        # 只探 readiness，不探 liveness。/healthz 在第一轮检测跑完之前返回
+        # 503：一个刚起来、还没看过集群的进程不该被问"作业现在怎么样"。第一轮
+        # 要抓 100+ 个 agent，给 20s 起始延迟、3 次重试。
         #
-        # 也没有 Service：没有端口可以暴露。原先那个 Service 指向 8080/8081
-        # 两个没人监听的端口，只会把 "连不上 Hub" 变成一个要排查的幻影问题。
+        # 不放 liveness：进程崩了 kubelet 自己会重启；而一次慢抓取不该被当成
+        # 死进程杀掉，那会让"采集慢"变成"重启循环"。
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: jobs-api
+          initialDelaySeconds: 20
+          periodSeconds: 30
+          failureThreshold: 3
       volumes:
       # optional: ConfigMap 被删掉时启动仍然成功，Hub 用默认值跑；否则一个
       # 缺失的配置对象会让整个 Hub 起不来，而配置本身是可选的。
@@ -116,3 +131,24 @@ spec:
         hostPath:
           path: /opt/odin
           type: Directory
+---
+# ClusterIP，集群内可达，不对外暴露。端点没有鉴权：谁能连到这个 Service，
+# 谁就能读到所有训练作业的指标。要暴露到集群外，先加鉴权，再加 NodePort/
+# Ingress —— 顺序反过来就是把内部指标挂到公网上。
+apiVersion: v1
+kind: Service
+metadata:
+  name: odin-hub
+  namespace: odin-system
+  labels:
+    app: odin-hub
+    component: control-plane
+spec:
+  type: ClusterIP
+  selector:
+    app: odin-hub
+  ports:
+  - name: jobs-api
+    port: 8080
+    targetPort: jobs-api
+    protocol: TCP
