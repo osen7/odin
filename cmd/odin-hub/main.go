@@ -10,10 +10,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"log"
+	"net/http"
 	"os"
 	"slices"
 	"sort"
@@ -54,6 +56,7 @@ var (
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
 	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished job's JobInsight object is kept before it is deleted")
+	jobsAPIPort        = flag.Int("jobs-api-port", 8080, "Port for the read-only jobs API (GET /api/v1/jobs); 0 disables it. It needs no API server access: it serves the round already in memory")
 	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Override sources.ufm hosts for the compute fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 	ufmHostsStorage    = flag.String("ufm-hosts-storage", "", "Override sources.ufm hosts for the storage fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 )
@@ -212,6 +215,31 @@ func run(ctx context.Context) error {
 		insights = insight.NewReconciler(k8s, insight.Options{RetainFinished: *jobInsightRetain})
 	} else {
 		log.Println("JobInsight aggregation disabled by -job-insight=false")
+	}
+
+	// The read-only jobs API is the same round in JSON, for a consumer that
+	// cannot list custom resources. It is started only when there is a round to
+	// serve: with -job-insight=false there is no view, and a process that
+	// answers "no jobs" forever would be lying with a 200.
+	//
+	// A bind failure is logged and the hub keeps detecting. The endpoint is an
+	// interface to the diagnosis, not the diagnosis: a busy port must not stop
+	// the detectors from writing the incidents a human is paged on.
+	if insights != nil && *jobsAPIPort > 0 {
+		srv := &http.Server{
+			Addr:              fmt.Sprintf(":%d", *jobsAPIPort),
+			Handler:           (&jobsAPI{rec: insights}).routes(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			log.Printf("jobs API listening on :%d (GET /api/v1/jobs)", *jobsAPIPort)
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("jobs API: %v", err)
+			}
+		}()
+		defer func() { _ = srv.Close() }()
+	} else if *jobsAPIPort > 0 {
+		log.Println("jobs API disabled: no job insight pipeline to serve")
 	}
 
 	// Periodic detection loop

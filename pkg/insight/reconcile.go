@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/osen7/odin/api/v1alpha1"
@@ -45,11 +46,45 @@ type Reconciler struct {
 	// every round would log the same "no matches for kind" error, which is how
 	// a real error gets buried.
 	disabled bool
+
+	// mu guards latest, which the HTTP handler reads from another goroutine.
+	// Everything else here is single-writer: the detection loop is the only
+	// caller of Run.
+	mu     sync.Mutex
+	latest Snapshot
+}
+
+// Snapshot is one round's views and the clock they were captured at.
+//
+// It is what the jobs API serves: the same numbers the CRD carries, for a
+// reader that can list HTTP but not custom resources, and for the monitoring
+// that cannot watch a CRD without an informer. Nothing is recomputed for it;
+// the snapshot is the round.
+type Snapshot struct {
+	CapturedAt time.Time
+	Views      []View
 }
 
 // NewReconciler returns a reconciler. opt's zero fields take their defaults.
 func NewReconciler(c client.Client, opt Options) *Reconciler {
 	return &Reconciler{client: c, agg: New(opt), now: time.Now}
+}
+
+// publish records this round for the jobs API. The views are shared, not
+// copied: a round builds a fresh slice and nothing mutates a view after it is
+// returned, so a reader holding the previous snapshot keeps a consistent one.
+func (r *Reconciler) publish(views []View, at time.Time) {
+	r.mu.Lock()
+	r.latest = Snapshot{CapturedAt: at.UTC(), Views: views}
+	r.mu.Unlock()
+}
+
+// Latest returns the most recent round's snapshot, or a zero one before the
+// first round. The Views are shared and must be read, not modified.
+func (r *Reconciler) Latest() Snapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.latest
 }
 
 // Stats is one round's accounting, for the hub's log line.
@@ -71,25 +106,35 @@ type Stats struct {
 func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 	topo *topology.Index, scenes []*detector.Scene) (Stats, error) {
 	var stats Stats
-	if r.disabled {
-		return stats, nil
-	}
 
-	if !r.adopted {
+	var crdErr error
+	if !r.disabled && !r.adopted {
 		if err := r.adopt(ctx); err != nil {
 			if crdMissing(err) {
+				// The CRD is missing, so nothing can be written. The round is
+				// still computed: the jobs API serves this process's own view,
+				// and "cannot write the object" is not "cannot know the job".
 				r.disabled = true
-				return stats, fmt.Errorf("JobInsight CRD is not installed: %w", err)
+				crdErr = fmt.Errorf("JobInsight CRD is not installed: %w", err)
+			} else {
+				// The list is only for cleanup of objects a previous process
+				// left. Failing it costs that cleanup, not this round's views.
+				log.Printf("insight: adopting existing objects: %v", err)
+				r.adopted = true
 			}
-			// The list is only for cleanup of objects a previous process left.
-			// Failing it costs that cleanup, not this round's views.
-			log.Printf("insight: adopting existing objects: %v", err)
-			r.adopted = true
 		}
 	}
 
-	round := r.agg.Observe(events, topo, scenes, r.now())
+	now := r.now()
+	round := r.agg.Observe(events, topo, scenes, now)
+	// Published before the writes, so a slow or unavailable API server does not
+	// make the endpoint lie about when it last saw the cluster.
+	r.publish(round.Views, now)
 	stats.Jobs = len(round.Views)
+
+	if r.disabled {
+		return stats, crdErr
+	}
 
 	for _, v := range round.Views {
 		switch action, err := r.apply(ctx, v); {

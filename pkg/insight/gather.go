@@ -221,6 +221,20 @@ type jobFacts struct {
 	// tells a measured zero from "the probe said nothing".
 	hasTCP bool
 
+	// sources is the set of Event.Source values that produced at least one
+	// fact attributed to this job. It answers "which witnesses actually
+	// testified about this job" and not "which ones are installed": a witness
+	// that said nothing about this job did not cover it, and a view that
+	// confused the two would read a blind spot as health.
+	sources map[string]struct{}
+
+	// fabric is the round's network signals about this job's nodes, sorted and
+	// deduplicated. See attachFabricSignals for the join. fabricTotal is the
+	// count before the display cap, so a bounded list cannot claim to be the
+	// whole list.
+	fabric      []FabricSignal
+	fabricTotal int
+
 	namespace string
 }
 
@@ -245,6 +259,7 @@ func newJobFacts(sid string) *jobFacts {
 		ioPIDs:     make(map[pidKey]struct{}),
 		wchan:      make(map[string]*wchanReport),
 		wchanSelf:  make(map[string]*wchanReport),
+		sources:    make(map[string]struct{}),
 	}
 }
 
@@ -470,6 +485,9 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 	// before the config branch keeps a config-only pod in the job's pod set,
 	// which is what the Scheduled and Observed conditions count.
 	f.pods[pod] = struct{}{}
+	if e.Source != "" {
+		f.sources[e.Source] = struct{}{}
+	}
 	if e.NodeID != "" {
 		f.nodes[e.NodeID] = struct{}{}
 		if f.podNode[pod] == "" {
@@ -677,6 +695,9 @@ func (f *jobFacts) observeCommon(e *event.Event) {
 	if e.NodeID != "" {
 		f.nodes[e.NodeID] = struct{}{}
 	}
+	if e.Source != "" {
+		f.sources[e.Source] = struct{}{}
+	}
 	if e.PodName != "" {
 		pod := topology.PodKey{Namespace: e.Namespace, Name: e.PodName}
 		f.pods[pod] = struct{}{}
@@ -878,6 +899,40 @@ func scenesByJob(scenes []*detector.Scene, facts map[string]*jobFacts) map[strin
 			}
 			seen[sid] = struct{}{}
 			out[sid] = append(out[sid], s)
+		}
+	}
+	return out
+}
+
+// relatedScenes are the conditions this round implicates the job in: the ones
+// attributed to it by sid or pod, plus the ones about a node it runs on.
+//
+// The second half is not part of the state decision -- a fabric fault on one
+// node is not a verdict about a job -- but a reader asking "what is wrong with
+// this job" needs it, because the net_fabric scene names the node and never the
+// job: without this join a job on a node with a flapping port would list no
+// incident at all, and the reader would take the silence for health.
+func relatedScenes(hits []*detector.Scene, nodes map[string]struct{},
+	all []*detector.Scene) []*detector.Scene {
+	out := append([]*detector.Scene(nil), hits...)
+	seen := make(map[*detector.Scene]struct{}, len(out))
+	for _, s := range out {
+		seen[s] = struct{}{}
+	}
+	for _, s := range all {
+		if s == nil {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		for _, node := range s.Nodes {
+			if _, ok := nodes[node]; !ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+			break
 		}
 	}
 	return out

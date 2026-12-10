@@ -154,6 +154,12 @@ func (o Options) withDefaults() Options {
 
 // View is one job's computed view for one round, plus the identity its object
 // is stored under.
+//
+// Spec is what is written to the API server. The fields outside it are the
+// evidence the spec was computed from: they are what a reader needs to tell a
+// number that is missing from a number that is zero, and they are carried here
+// rather than in the CRD because they are display and machine-API concerns,
+// not the object's contract.
 type View struct {
 	SID       string
 	Namespace string
@@ -170,6 +176,48 @@ type View struct {
 	Net   string
 	Stuck string
 	Wall  string
+
+	// StateReason names the rule that decided State, as a token from the
+	// closed vocabulary below. It is empty when no rule fired, which is a
+	// diagnostic in itself.
+	StateReason string
+
+	// Pods is how many of the job's pods this round attributed to it.
+	Pods int
+
+	// Witnesses are the witness classes that produced at least one fact about
+	// this job or its nodes: dcgm, host, ufm, es. Sorted. An absent witness is
+	// a witness that said nothing here, which is what "we cannot see this" is
+	// made of.
+	Witnesses []string
+
+	// ExpectedSource says where Spec.RanksExpected came from: "config" when
+	// config.world_size named it, "cards" when it was derived from the card
+	// count, and empty when there is no denominator at all.
+	ExpectedSource string
+
+	// Outliers are the job's cards with a utilisation sample, least utilised
+	// first. UtilSamples is how many samples there are, and Spec.Cards is the
+	// denominator they cover: three samples from thirty-two cards is a partial
+	// picture and must not read as the job's distribution.
+	Outliers    []DeviceUtil
+	UtilSamples int
+
+	// Fabric are the network signals about this job's nodes, worst first.
+	// FabricTotal is how many there were before the display cap.
+	Fabric      []FabricSignal
+	FabricTotal int
+
+	// HasTCP reports that at least one tcp fact reached the job, which is what
+	// tells a measured zero retransmit count from no measurement at all.
+	HasTCP bool
+
+	// Scenes are the conditions this round implicates the job in: the ones
+	// attributed to it by sid or pod, and the ones about a node it runs on.
+	// Only the first half feeds State -- a fabric fault on a node is not a
+	// verdict about a job -- but a reader needs both halves to answer "what is
+	// wrong with this job".
+	Scenes []*detector.Scene
 
 	// Conditions is the bounded describe layer: Scheduled, Observed and
 	// Progressing. LastTransitionTime is left zero here; the reconciler merges
@@ -291,6 +339,11 @@ type jobState struct {
 	// a fact that is re-reported without moving is not mistaken for an advance.
 	hasStepIndex  bool
 	lastStepIndex int64
+	// stepMoved is true when this round's counter was higher than the last one
+	// counted. It is what makes "the counter is moving but nothing measured a
+	// step's length" sayable: without it the view can only report the counter
+	// and the absence of WALL side by side and leave the reader to guess.
+	stepMoved bool
 
 	// lastRollout is the newest rollout sample already counted. A sample that
 	// keeps its value is not progress; a changed one is.
@@ -398,6 +451,11 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	round := Round{}
 
 	facts, ioUnattributed := gather(events, topo)
+	// The network signals are indexed once and joined to a job through its
+	// nodes. Doing it here and not in gather keeps the join where the node set
+	// already exists: a signal can name a node the job's own facts never
+	// mentioned, and the job set is not known until gather returns.
+	attachFabricSignals(facts, netSignalsByNode(events))
 	bySID := scenesByJob(scenes, facts)
 
 	// A job becomes an object only when the hub has evidence it is running:
@@ -425,7 +483,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		st := a.stateFor(sid)
 		st.observe(f)
 
-		v := a.view(f, st, topo, bySID[sid], ioUnattributed, now)
+		v := a.view(f, st, topo, bySID[sid], scenes, ioUnattributed, now)
 		round.Views = append(round.Views, v)
 		// The finish reason is taken from this round, while the scene is still
 		// here. When the job has been absent long enough to be declared over,
@@ -512,6 +570,7 @@ func (st *jobState) observe(f *jobFacts) {
 	// with it. Only a move counts: the logtail source re-reads the same line
 	// each round, and treating a re-report as progress would make a stalled
 	// job look alive forever.
+	st.stepMoved = false
 	if f.stepIndex >= 0 && f.stepIndexTS > 0 {
 		if !st.hasStepIndex {
 			st.hasStepIndex = true
@@ -519,6 +578,7 @@ func (st *jobState) observe(f *jobFacts) {
 			st.noteProgress(f.stepIndexTS, progressStep)
 		} else if f.stepIndex > st.lastStepIndex {
 			st.lastStepIndex = f.stepIndex
+			st.stepMoved = true
 			st.noteProgress(f.stepIndexTS, progressStep)
 		}
 	}
@@ -590,7 +650,7 @@ func (a *Aggregator) absenceIsAuthoritative(facts map[string]*jobFacts) bool {
 // pod. It is passed in rather than read from f because there is no job it
 // belongs to; see the note it produces.
 func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
-	hits []*detector.Scene, ioUnattributed int, now time.Time) View {
+	hits, allScenes []*detector.Scene, ioUnattributed int, now time.Time) View {
 	opt := a.opt
 	var notes []string
 
@@ -634,17 +694,23 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 
 	// --- ranks ------------------------------------------------------------
 	observed := len(f.ranks)
-	expected := int(f.config[jobconfig.MetricWorldSize])
+	configured := int(f.config[jobconfig.MetricWorldSize])
+	expected, expectedSource := configured, ""
+	if expected > 0 {
+		expectedSource = expectedFromConfig
+	}
 	derivedFromCards := false
 	if expected <= 0 && cards > 0 {
 		// world_size was not readable. A job that holds N cards almost always
 		// runs N ranks in these stacks, so N is a better answer than "unknown"
 		// -- as long as the reader is told it was derived, which the note does.
 		expected = cards
+		expectedSource = expectedFromCards
 		derivedFromCards = true
 	}
 	if expected < 0 {
 		expected = 0
+		expectedSource = ""
 	}
 	if derivedFromCards {
 		notes = append(notes, "world size unknown: ranks expected is the "+itoa(cards)+
@@ -850,17 +916,37 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, "config.world_size missing: ranks expected unknown")
 	}
 	if !f.hasStep {
-		if st.everStep {
+		switch {
+		case st.everStep:
 			notes = append(notes, "no step data this round: last step_duration_ms event "+
 				silent.Round(time.Second).String()+" before this round's clock")
-		} else {
+		case stepLast >= 0 && st.stepMoved:
+			// WALL and WPS print "-" and "-1", and the reader is entitled to
+			// know which absence this is. A counter that is moving while no
+			// step length arrived is a gap in what Odin reads; a job that never
+			// stepped is a job that has not started, and they must not read the
+			// same.
+			notes = append(notes, "wall and wps unavailable: the step counter advanced to "+
+				i64toa(stepLast)+" this round but no step_duration_ms fact arrived, so no step length was measured")
+		case stepLast >= 0:
+			notes = append(notes, "wall and wps unavailable: no step_duration_ms fact arrived for step counter "+
+				i64toa(stepLast)+" this round, so no step length was measured")
+		default:
 			notes = append(notes, "no step data: this job has not produced a step_duration_ms fact since Odin started watching it")
 		}
 	}
 	if stepLast < 0 {
 		notes = append(notes, "no step counter: no step_index fact, so stepLast is -1")
 	}
-	if stepTotal == 0 && f.hasConfig {
+	switch {
+	case stepTotal > 0:
+	case stepLast >= 0 && !f.hasConfig:
+		// The denominator is the one field a step counter cannot supply. Say
+		// which config read failed rather than leaving a bare "?" that could be
+		// a job with no total at all.
+		notes = append(notes, "step total unknown: step_index="+i64toa(stepLast)+
+			" is present but no config.* fact arrived, so config.total_steps -- the denominator STEP prints as ? -- cannot be read")
+	case f.hasConfig:
 		notes = append(notes, "config.total_steps missing: step total unknown")
 	}
 	// A rank gap is only a gap against a configured world size. When the
@@ -888,6 +974,9 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 	if wps < 0 {
 		notes = append(notes, "no step_tokens fact: WPS unavailable")
+	}
+	if f.fabricTotal > 0 {
+		notes = append(notes, fabricNote(f))
 	}
 
 	// --- the evidence -----------------------------------------------------
@@ -927,53 +1016,58 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// "healthy" is gone. It claimed both progress and full visibility, and the
 	// only thing it could ever mean here is "running and also fully observed",
 	// which the notes already say.
-	state := stateUnknown
+	// reason names the rule that decided the state. It is a token and not a
+	// sentence because the notes already carry the sentence: a consumer that
+	// wants "how many jobs are idle because their cards are empty" needs
+	// something it can count, and a reader that wants the evidence reads the
+	// notes beside it.
+	state, reason := stateUnknown, whyNoEvidence
 	switch {
 	case failedScene:
-		state = stateFailed
+		state, reason = stateFailed, whySceneFailed
 	case stalled:
-		state = stateStalled
+		state, reason = stateStalled, whyStallWindow
 	case pendingStart(otherScenes, cards, len(f.pods)):
 		// A job whose pods have not been placed has nothing to observe: no node,
 		// no card, no process, no log. Calling that degraded reads like a fault
 		// in a running job, and calling it unknown reads like our own blind spot;
 		// it is neither. It is waiting for the scheduler.
-		state = statePending
+		state, reason = statePending, whyPodsNotPlaced
 		notes = append(notes, "pending: the job's pods are not placed yet, so no "+
 			"card, process or log of it can exist")
 	case len(otherScenes) > 0:
 		// A scene outranks "running": a job whose cards are busy and which has
 		// something wrong with it should read as the problem, not as the work.
-		state = stateDegraded
+		state, reason = stateDegraded, whyScene
 		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
 	case idleStuck:
-		state = stateDegraded
+		state, reason = stateDegraded, whyIdleStuck
 	case !derivedFromCards && expected > 0 && observed > 0 && observed != expected:
-		state = stateDegraded
+		state, reason = stateDegraded, whyRankGap
 		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
 			itoa(expected)+" expected")
 	case computing:
-		state = stateRunning
+		state, reason = stateRunning, whyCardsBusy
 		if !f.hasStep {
 			notes = append(notes, "running: the cards are working but no step counter is "+
 				"available, so throughput cannot be measured")
 		}
 	case stuckWchan != "":
-		state = stateWaiting
+		state, reason = stateWaiting, whyRanksBlocked
 		notes = append(notes, "waiting: no compute, and ranks are parked in "+stuckWchan)
 	case len(utils) > 0:
 		// The cards are visible and they are not working. That is a finding, not
 		// an absence: "allocated, idle" is what a job waiting on its own
 		// pipeline looks like from the GPU side, and it is worth a row of its
 		// own. Unknown is reserved for a job nothing reached at all.
-		state = stateIdle
+		state, reason = stateIdle, whyCardsIdle
 		notes = append(notes, "idle: the job's cards are visible and the median "+
 			"utilisation is below "+formatPct(computingFloor)+", with no wait "+
 			"channel to say why")
 	case expected > 0 && observed == 0:
 		// Nothing was observed. That is not the same as a job with no ranks:
 		// with no agent on its nodes we cannot see ranks at all.
-		state = stateUnknown
+		state, reason = stateUnknown, whyNoRank
 		notes = append(notes, "no rank observed: neither this job's nodes have an agent "+
 			"nor did it report any rank this round")
 	}
@@ -985,9 +1079,10 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 
 	return View{
-		SID:       f.sid,
-		Namespace: namespace,
-		State:     state,
+		SID:         f.sid,
+		Namespace:   namespace,
+		State:       state,
+		StateReason: reason,
 		Spec: v1alpha1.JobInsightSpec{
 			SID:           f.sid,
 			User:          user,
@@ -1022,15 +1117,24 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			State:            state,
 			Notes:            notes,
 		},
-		Ranks:      ranksDisplay(observed, expected, derivedFromCards),
-		Step:       stepDisplay(stepLast, stepTotal),
-		Util:       utilDisplay(p50, p99, len(utils) > 0),
-		Low:        lowDisplay(low, len(utils) > 0),
-		Wall:       wallDisplay(wall),
-		Fetch:      fetchDisplay(fetchP50US, fetchP99US),
-		Net:        netDisplay(retrans, retransPeak, hasTCP),
-		Stuck:      stuckDisplay(stuckWchan, stuckRanks),
-		Conditions: conditions,
+		Ranks:          ranksDisplay(observed, expected, derivedFromCards),
+		Step:           stepDisplay(stepLast, stepTotal),
+		Util:           utilDisplay(p50, p99, len(utils) > 0),
+		Low:            lowDisplay(low, len(utils) > 0),
+		Wall:           wallDisplay(wall),
+		Fetch:          fetchDisplay(fetchP50US, fetchP99US),
+		Net:            netDisplay(retrans, retransPeak, hasTCP, f.fabricTotal),
+		Stuck:          stuckDisplay(stuckWchan, stuckRanks),
+		Conditions:     conditions,
+		Pods:           len(f.pods),
+		Witnesses:      f.witnesses(),
+		ExpectedSource: expectedSource,
+		Outliers:       f.utilisation(),
+		UtilSamples:    len(f.util),
+		Fabric:         f.fabric,
+		FabricTotal:    f.fabricTotal,
+		HasTCP:         hasTCP,
+		Scenes:         relatedScenes(hits, f.nodes, allScenes),
 	}
 }
 
@@ -1057,6 +1161,26 @@ const (
 	// card waiting for a batch sits at zero, so the gap is wide enough that the
 	// exact value does not matter.
 	computingFloor = 0.02
+)
+
+// The closed state-reason vocabulary: which rule decided Spec.State.
+//
+// Snake_case and not the CamelCase of the conditions, because these are machine
+// tokens: a consumer counts them, and a rename is a schema change the jobs API
+// documents. The sentence the human reads is in Notes; this is what a selector
+// can match and a histogram can bucket.
+const (
+	whySceneFailed   = "scene_failed"    // a job_failed scene
+	whyStallWindow   = "stall_window"    // no step inside the stall window
+	whyPodsNotPlaced = "pods_not_placed" // the scheduler has not placed the job
+	whyScene         = "scene"           // some other scene matched
+	whyIdleStuck     = "idle_stuck"      // every card idle while ranks block
+	whyRankGap       = "rank_gap"        // observed ranks disagree with expected
+	whyCardsBusy     = "cards_busy"      // the cards are doing work
+	whyRanksBlocked  = "ranks_blocked"   // no compute, ranks parked in one channel
+	whyCardsIdle     = "cards_idle"      // cards visible and not working
+	whyNoRank        = "no_rank_observed"
+	whyNoEvidence    = "no_evidence" // nothing reached this job
 )
 
 // Condition types and reasons. The reasons are a closed, CamelCase
@@ -1211,6 +1335,12 @@ const (
 	jobTypeRayJob     = "RayJob"
 	jobTypePyTorchJob = "PyTorchJob"
 
+	// Where the ranks denominator came from. The jobs API publishes the token
+	// and RANKS prints the same fact as a trailing "*"; both say "this number
+	// was not read from the job's config".
+	expectedFromConfig = "config"
+	expectedFromCards  = "cards"
+
 	frameworkUnknown = "unknown"
 )
 
@@ -1298,14 +1428,29 @@ func fetchDisplay(p50US, p99US int64) string {
 	return "~" + microsDisplay(p50US) + "/" + microsDisplay(p99US) + "ms"
 }
 
-// netDisplay renders "retransmits/peak-per-second", or "-" when no TCP fact
-// reached the job. A measured zero prints "0/0"; no fact prints "-", because a
-// zero here would claim the network was clean.
-func netDisplay(total, peak int64, has bool) string {
-	if !has {
+// netDisplay renders the job's network evidence: "12/7" for the retransmit
+// total and the worst one-second burst, "+2fab" when fabric signals exist.
+//
+// A measured zero prints "0/0"; no TCP fact prints "-", because a zero here
+// would claim the network was clean. A job with fabric signals and no TCP fact
+// prints "2fab" and not "-": the fabric reported something, and the absence of
+// a host-side counter does not make it nothing. Neither half is a substitute
+// for the other, so the column prints whichever exist.
+func netDisplay(total, peak int64, hasTCP bool, fabric int) string {
+	out := ""
+	if hasTCP {
+		out = i64toa(total) + "/" + i64toa(peak)
+	}
+	if fabric > 0 {
+		if out != "" {
+			out += "+"
+		}
+		out += itoa(fabric) + "fab"
+	}
+	if out == "" {
 		return "-"
 	}
-	return i64toa(total) + "/" + i64toa(peak)
+	return out
 }
 
 // microsDisplay renders microseconds as milliseconds with no trailing zeroes:
