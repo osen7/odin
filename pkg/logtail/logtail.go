@@ -265,8 +265,13 @@ type candidate struct {
 
 // The rules, in priority order.
 const (
-	ruleFD = iota
-	ruleRunDir
+	// The run directory outranks a file descriptor on purpose. A worker's own
+	// stdout is one rank's chatter; the run directory holds the driver's log,
+	// where the step and the rollout reports are. On the measured nodes the
+	// eight worker descriptors filled the per-job slots and the driver's log --
+	// the only file with a step in it -- was dropped.
+	ruleRunDir = iota
+	ruleFD
 	rulePodLog
 )
 

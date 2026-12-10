@@ -312,9 +312,14 @@ func TestDiscoverRanksLiveFileFirst(t *testing.T) {
 	}
 }
 
-// TestDiscoverLiveFDBeatsLiveRunDir: within one liveness class the rules decide,
-// so a process's own stdout still wins over a run-directory file.
-func TestDiscoverLiveFDBeatsLiveRunDir(t *testing.T) {
+// TestDiscoverLiveRunDirBeatsLiveFD: within one liveness class the rules decide,
+// and the run directory is the richer of the two.
+//
+// A worker's stdout is one rank's chatter. The run directory holds the driver's
+// log, which is where the step and the rollout reports are written, and on the
+// measured nodes the eight worker descriptors filled a job's allowance and
+// dropped it.
+func TestDiscoverLiveRunDirBeatsLiveFD(t *testing.T) {
 	p := newFakeProc(t)
 	p.addPID(t, 42, "")
 	p.jobPath(t, 42, "/tmp/ray/logs/worker.out", "step:1\n")
@@ -323,8 +328,8 @@ func TestDiscoverLiveFDBeatsLiveRunDir(t *testing.T) {
 	p.cwd(t, 42, "/run")
 
 	sources := Discover(p.root, []uint32{42})
-	if len(sources) != 2 || baseNames(sources)[0] != "worker.out" {
-		t.Fatalf("order = %v, want the descriptor file first", baseNames(sources))
+	if len(sources) != 2 || baseNames(sources)[0] != "ky.log" {
+		t.Fatalf("order = %v, want the run directory file first", baseNames(sources))
 	}
 }
 

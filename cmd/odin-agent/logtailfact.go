@@ -16,7 +16,10 @@ const (
 	// directory's scratch files. Eight is above that and far below "every file
 	// the job holds open", which is what the descriptor rule returns when a job
 	// opens its own checkpoints.
-	maxTailSourcesPerJob = 8
+	// Sixteen, not eight: a job has one worker descriptor per rank plus the
+	// driver's log, and eight slots meant the driver's log lost the argument on
+	// any node with eight ranks.
+	maxTailSourcesPerJob = 16
 
 	// tailBytesPerRound is the read budget for one round.
 	//
