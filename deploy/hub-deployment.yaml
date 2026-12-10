@@ -20,7 +20,17 @@ spec:
       serviceAccountName: odin-hub-sa
       containers:
       - name: odin-hub
-        image: odin-hub:latest  # 替换为实际的镜像地址，如 registry.example.com/odin-hub:v1.0.0
+        # The binary is static (CGO_ENABLED=0), so the image only has to provide a
+        # runtime: nothing from a distribution is needed. Any small image present
+        # on every node works, and the sandbox image is present on every node by
+        # definition. Building a dedicated image is better where a registry is
+        # reachable; this default exists so a cluster without one still runs.
+        #
+        # Measured: a training image was used at first (10.2 GB) purely because
+        # it was already cached, which meant a new node pulled ten gigabytes to
+        # run a twelve-megabyte binary.
+        image: registry.aliyuncs.com/google_containers/pause:3.10
+        command: ["/opt/odin/odin-hub"]
         imagePullPolicy: IfNotPresent
         # 参数以 `odin-hub -h` 为准。之前这里写的 --ws-listen / --enable-operator
         # 等等在二进制里一个都不存在，Go 的 flag 包遇到未定义参数直接退出，
@@ -71,6 +81,8 @@ spec:
               optional: true
         volumeMounts:
         # 整个目录挂进去，Hub 只读 /etc/odin/hub.yaml。
+        - name: odin-bin
+          mountPath: /opt/odin
         - name: hub-config
           mountPath: /etc/odin
           readOnly: true
@@ -97,3 +109,10 @@ spec:
         configMap:
           name: odin-hub-config
           optional: true
+      # The binary lives on the node, not in the image: one file to replace and
+      # no registry in the loop. A cluster that can build images should drop this
+      # volume and put the binary in its own image instead.
+      - name: odin-bin
+        hostPath:
+          path: /opt/odin
+          type: Directory
