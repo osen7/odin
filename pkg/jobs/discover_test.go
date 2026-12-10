@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/osen7/odin/pkg/config"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -348,5 +349,27 @@ func TestDedupeBySID_DistinctSubmissionsAndNoSID(t *testing.T) {
 		if names[i] != want[i] {
 			t.Errorf("got %v, want %v (order must be stable)", names, want)
 		}
+	}
+}
+
+// The sid label is a cluster convention, so the Discoverer must use the
+// configured keys and their order rather than a package-level constant.
+func TestList_ConfiguredSIDLabelsWinInOrder(t *testing.T) {
+	job := crd(ptGVK, "ns1", "train-1", "job-uid-1", nil, nil)
+	job.SetLabels(map[string]string{"custom-sid": "from-custom", "ky-sid": "from-default"})
+
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(job).Build()
+	cfg := config.Default()
+	cfg.Cluster.SIDLabels = []string{"custom-sid", "ky-sid"}
+
+	jobs, err := NewDiscoverer(c, cfg).List(context.Background(), FrameworkPyTorch)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d, want 1", len(jobs))
+	}
+	if jobs[0].SID != "from-custom" {
+		t.Errorf("SID = %q, want the first configured label's value", jobs[0].SID)
 	}
 }

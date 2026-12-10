@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/cluster"
+	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/logpipe"
@@ -80,18 +81,30 @@ type trainingLogConfig struct {
 	pass    string
 	window  time.Duration
 	maxDocs int
+	// sidLabels is the ordered vocabulary discovery uses. Nil means the
+	// built-in default, so a zero-value config in a test keeps working.
+	sidLabels []string
+	// disabled is sources.es.enabled=false. It is negative on purpose: the
+	// zero value must mean "enabled", or every existing literal that predates
+	// the switch would silently turn the pipeline off.
+	disabled bool
 }
 
-// trainingLogConfigFromFlags reads the flags and the two environment
-// variables. It never reads a password from a flag.
-func trainingLogConfigFromFlags() trainingLogConfig {
+// trainingLogConfigFromConfig resolves the file/env configuration. Flags were
+// already applied to cfg by the caller. It never reads a password from a flag
+// or a file: the two environment variables are the only source, and the
+// deployment projects them from a Secret.
+func trainingLogConfigFromConfig(cfg config.Config) trainingLogConfig {
+	es := cfg.Sources.ES
 	return trainingLogConfig{
-		url:     strings.TrimSpace(*trainingESURL),
-		index:   strings.TrimSpace(*trainingESIndex),
-		user:    os.Getenv(esUserEnv),
-		pass:    os.Getenv(esPassEnv),
-		window:  *trainingLogWindow,
-		maxDocs: *trainingLogMaxDocs,
+		url:       strings.TrimSpace(es.URL),
+		index:     strings.TrimSpace(es.Index),
+		user:      os.Getenv(esUserEnv),
+		pass:      os.Getenv(esPassEnv),
+		window:    es.Window,
+		maxDocs:   *trainingLogMaxDocs,
+		sidLabels: cfg.Cluster.SIDLabels,
+		disabled:  !es.Enabled,
 	}
 }
 
@@ -105,8 +118,10 @@ func trainingLogConfigFromFlags() trainingLogConfig {
 // everything else.
 func (c trainingLogConfig) disabledReason() string {
 	switch {
+	case c.disabled:
+		return "sources.es.enabled is false"
 	case c.url == "":
-		return "no -es-url"
+		return "no ES URL (sources.es.url or -es-url)"
 	case c.index == "":
 		return "no -es-index"
 	case c.window <= 0:
@@ -120,10 +135,11 @@ func (c trainingLogConfig) disabledReason() string {
 // trainingLogPipeline scrapes one window per active job and converts it to
 // events with pkg/logpipe.
 type trainingLogPipeline struct {
-	k8s    client.Client
-	pipe   *logpipe.Pipe
-	window time.Duration
-	now    func() time.Time
+	k8s       client.Client
+	pipe      *logpipe.Pipe
+	window    time.Duration
+	now       func() time.Time
+	sidLabels []string
 }
 
 // newTrainingLogPipeline returns nil when the pipeline is not configured.
@@ -165,11 +181,17 @@ func newTrainingLogPipeline(k8s client.Client, cfg trainingLogConfig) *trainingL
 	log.Printf("training-log pipeline enabled: index=%s window=%s max-docs=%d (%s)",
 		cfg.index, cfg.window, cfg.maxDocs, auth)
 
+	sidLabels := cfg.sidLabels
+	if sidLabels == nil {
+		sidLabels = config.Default().Cluster.SIDLabels
+	}
+
 	return &trainingLogPipeline{
-		k8s:    k8s,
-		pipe:   pipe,
-		window: cfg.window,
-		now:    time.Now,
+		k8s:       k8s,
+		pipe:      pipe,
+		window:    cfg.window,
+		now:       time.Now,
+		sidLabels: sidLabels,
 	}
 }
 
@@ -198,7 +220,7 @@ func (p *trainingLogPipeline) scrape(ctx context.Context, _ *topology.Index) ([]
 	now := p.now().UTC()
 	from := now.Add(-p.window)
 
-	jobs, err := discoverActiveJobs(ctx, p.k8s)
+	jobs, err := discoverActiveJobs(ctx, p.k8s, p.sidLabels)
 	if err != nil {
 		// Discovery is this path's front door. If it cannot be opened there is
 		// nothing to query; the DCGM and agent scrapers still run.
@@ -302,7 +324,7 @@ type discoveredJobs struct {
 //
 // An absent CRD is not an error: a cluster without Ray simply has no RayJobs.
 // A real list failure is returned, and the caller skips the cycle.
-func discoverActiveJobs(ctx context.Context, k8s client.Client) (discoveredJobs, error) {
+func discoverActiveJobs(ctx context.Context, k8s client.Client, sidLabels []string) (discoveredJobs, error) {
 	var (
 		set  discoveredJobs
 		seen = make(map[string]struct{})
@@ -325,7 +347,7 @@ func discoverActiveJobs(ctx context.Context, k8s client.Client) (discoveredJobs,
 			}
 			set.objects++
 
-			sid := jobSID(obj)
+			sid := jobSID(obj, sidLabels)
 			if sid == "" {
 				set.noSID++
 				continue
@@ -372,14 +394,13 @@ func crdUnavailable(err error) bool {
 
 // jobSID extracts the platform job identity.
 //
-// The label is the production path: both RayJob and PyTorchJob carry ky-sid.
-// "sid" is the older spelling used elsewhere in this repo, and spec.sid is a
-// fallback for a job whose label was lost in submission. The first non-empty
-// value wins; they agree on this cluster.
-func jobSID(obj *unstructured.Unstructured) string {
-	labels := obj.GetLabels()
-	for _, key := range []string{"ky-sid", "sid"} {
-		if v := strings.TrimSpace(labels[key]); v != "" {
+// The label is the production path: every object of a submission carries the
+// platform's sid label. The keys and their order come from Config, because the
+// spelling is a cluster convention; spec.sid remains a fallback for a job whose
+// label was lost in submission. The first non-empty value wins.
+func jobSID(obj *unstructured.Unstructured, sidLabels []string) string {
+	for _, key := range sidLabels {
+		if v := strings.TrimSpace(obj.GetLabels()[key]); v != "" {
 			return v
 		}
 	}

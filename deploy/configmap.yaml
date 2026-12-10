@@ -1,0 +1,80 @@
+# Odin Hub 的集群约定。
+#
+# 这份 ConfigMap 只描述"这个集群把东西叫什么"，不描述"什么算故障"：
+# 判定阈值（2%、10 轮、25% 等）在 pkg/detector 里，不是部署参数。
+#
+# 凭据不在这里。UFM/ES 的账号密码由 Secret 注入环境变量：
+#   ODIN_UFM_USER / ODIN_UFM_PASS   <- Secret odin-ufm
+#   ODIN_ES_USER  / ODIN_ES_PASS    <- Secret odin-es
+# 配置文件里写 user/password 会被当成未知字段拒绝启动，而不是被静默忽略。
+#
+# 优先级：内置默认值 -> 本文件 -> 命令行 flag（仅供开发和临时调试）。
+# 文件不存在时 Hub 用默认值启动，日志会说明；字段拼错则启动失败。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: odin-hub-config
+  namespace: odin-system
+  labels:
+    app: odin-hub
+    component: control-plane
+data:
+  # 挂载为 /etc/odin/hub.yaml，hub 用 -config 读取。
+  hub.yaml: |
+    cluster:
+      # 作业身份标签，按顺序匹配，先命中的赢。
+      # 默认: ["ky-sid", "sid"]（生产平台写 ky-sid；sid 是旧拼写）
+      # 换集群: 只保留本集群真实存在的键，顺序按"最权威的在前"。
+      sidLabels: ["ky-sid", "sid"]
+
+      # 节点上表示"这个节点属于哪个池"的标签键（不是值）。
+      # 默认: "reserved"（本平台每个 GPU 节点都带）
+      # 换集群: 改成新集群的节点标签键，例如 "node-pool"。
+      poolLabel: reserved
+
+      # 池名关键字 -> 角色，值是 debug / train / service 之一。
+      # 匹配规则: 池名包含关键字即命中（大小写不敏感）；多个命中取最长
+      # 关键字；同样长按字典序，结果不依赖 map 遍历顺序。
+      # 默认: {}（不分类；Odin 无法从任何原生对象推断池的用途）
+      # 换集群: 按新集群的池名改写，关键字取能区分池的那一段。
+      poolRoles:
+        cog1: debug       # xjdlp3-cog1-cogllm-h200-reserved
+        coding: train     # xjdlp3-coding-cogllm-h200-reserved
+        agent: service    # xjdlp3-agent-cogllm-h200-reserved
+        infra: service    # xjdlp3-infra-cogllm-h200-reserved
+
+    sources:
+      # DCGM exporter 的位置。它是按 DaemonSet 部署的，每个节点一个。
+      dcgm:
+        # 默认: kube-system（上游 chart 的安装命名空间）
+        namespace: kube-system
+        # 默认: nvidia-dcgm-exporter（上游 chart 的 app 标签值）
+        appLabel: nvidia-dcgm-exporter
+        # 默认: 9400（dcgm-exporter 的默认 metrics 端口）
+        port: 9400
+
+      # UFM 是可选见证者：没有 InfiniBand  Fabric 的集群留空列表即可。
+      # 每个 fabric 一个条目，hosts 按 master、standby 顺序尝试。
+      # 默认: []（不启用）
+      # 换集群: 删掉不需要的条目，或只改 hosts；账号密码在 Secret 里。
+      ufm:
+        - name: compute
+          fabric: compute
+          hosts: ["10.0.0.10", "10.0.0.11"]
+          # 默认: true（给了 hosts 就尝试连接）；填好地址后再改 true。
+          enabled: false
+        - name: storage
+          fabric: storage
+          hosts: ["10.0.0.12"]
+          enabled: false
+
+      # 训练日志（Elasticsearch）。可选；URL 为空则整条通路不注册。
+      es:
+        # 默认: ""（关闭）
+        url: "http://172.28.52.11:9200"
+        # 默认: prod-training-job-log-v2-1-*（平台日志索引，通配符是索引名的一部分）
+        index: "prod-training-job-log-v2-1-*"
+        # 默认: 10m（每轮向回读多久；这是取数窗口，不是判定阈值）
+        window: 10m
+        # 默认: true（配合非空 url 才真正启用）；先建好 Secret 再改 true。
+        enabled: false

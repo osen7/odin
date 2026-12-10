@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/event"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,7 +108,11 @@ type K8sStatusStats struct {
 // detect loop is running.
 type K8sStatusSource struct {
 	client client.Client
-	now    func() time.Time
+	// cfg supplies the cluster's label vocabulary: which label carries a job
+	// identity, which node label names a pool, and what the pool names mean.
+	// Passing it in keeps those conventions out of this package.
+	cfg config.Config
+	now func() time.Time
 
 	mu    sync.Mutex
 	stats K8sStatusStats
@@ -115,8 +120,15 @@ type K8sStatusSource struct {
 
 // NewK8sStatusSource creates a source backed by the hub's controller-runtime
 // client. It reads only; it never creates, patches or deletes.
-func NewK8sStatusSource(c client.Client) *K8sStatusSource {
-	return &K8sStatusSource{client: c, now: time.Now}
+//
+// With no Config it uses config.Default(), so callers that do not load a
+// profile keep the historical behaviour.
+func NewK8sStatusSource(c client.Client, cfgs ...config.Config) *K8sStatusSource {
+	cfg := config.Default()
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	return &K8sStatusSource{client: c, cfg: cfg, now: time.Now}
 }
 
 // Stats returns the counters from the most recent completed round.
@@ -190,7 +202,7 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	pods := make([]k8sStatusPod, 0, len(podList.Items))
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		sid, ok := trainingPodIdentity(pod)
+		sid, ok := s.trainingPodIdentity(pod)
 		if !ok {
 			continue
 		}
@@ -282,15 +294,15 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 // trainingPodIdentity decides whether a pod belongs to a training job.
 //
 // The production platform labels every object of one submission with ky-sid
-// (the older spelling sid also exists and they agree). The owner reference is
-// the fallback for a pod whose label was lost: a direct PyTorchJob/RayJob owner
-// is unambiguous, and RayCluster is accepted because KubeRay inserts it between
-// a RayJob and its workers. No kind outside that set is a training controller.
-func trainingPodIdentity(pod *corev1.Pod) (sid string, ok bool) {
-	for _, key := range []string{"ky-sid", "sid"} {
-		if v := strings.TrimSpace(pod.Labels[key]); v != "" {
-			return v, true
-		}
+// (the older spelling sid also exists and they agree). Both spellings and their
+// order come from Config, because a cluster that names its identity label
+// differently must not need a code change. The owner reference is the fallback
+// for a pod whose label was lost: a direct PyTorchJob/RayJob owner is
+// unambiguous, and RayCluster is accepted because KubeRay inserts it between a
+// RayJob and its workers. No kind outside that set is a training controller.
+func (s *K8sStatusSource) trainingPodIdentity(pod *corev1.Pod) (sid string, ok bool) {
+	if sid := s.cfg.SID(pod.Labels); sid != "" {
+		return sid, true
 	}
 	for _, owner := range pod.OwnerReferences {
 		switch owner.Kind {
@@ -513,6 +525,11 @@ func boolNumber(v bool) float64 {
 // MetricNodePool names the fact that carries a node's reserved pool.
 const MetricNodePool = "node.pool"
 
+// MetricNodePoolRole names the fact that carries the role Config assigned to a
+// node's pool. It is published only when PoolRoles classifies the pool, so a
+// profile without roles produces the same stream as before this fact existed.
+const MetricNodePoolRole = "node.pool_role"
+
 // nodePoolEvents publishes each node's reserved pool and returns the node list
 // it read, so the round can publish other node-level facts without a second
 // list.
@@ -530,7 +547,7 @@ func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) ([]*
 	out := make([]*event.Event, 0, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
-		pool := n.Labels["reserved"]
+		pool := strings.TrimSpace(n.Labels[s.cfg.Cluster.PoolLabel])
 		if pool == "" {
 			continue
 		}
@@ -543,6 +560,22 @@ func (s *K8sStatusSource) nodePoolEvents(ctx context.Context, ts time.Time) ([]*
 			Value:    event.Value{Kind: event.ValueText, Text: pool},
 			NodeID:   n.Name,
 		})
+		// The role is the one part of a pool that no object states: a node
+		// carries the pool's name, not whether that pool is for debug,
+		// training or services. Publishing it here puts the configured
+		// vocabulary in the same stream as the name, so a consumer never has
+		// to re-implement the mapping.
+		if role := s.cfg.PoolRole(pool); role != "" {
+			out = append(out, &event.Event{
+				TS:       uint64(ts.UnixMilli()),
+				Kind:     event.KindConfigFact,
+				Source:   "k8s",
+				EntityID: n.Name,
+				Metric:   MetricNodePoolRole,
+				Value:    event.Value{Kind: event.ValueText, Text: role},
+				NodeID:   n.Name,
+			})
+		}
 	}
 	return out, nodes.Items
 }

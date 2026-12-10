@@ -22,6 +22,7 @@ import (
 
 	"github.com/osen7/odin/api/v1alpha1"
 	"github.com/osen7/odin/pkg/cluster"
+	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
@@ -40,11 +41,12 @@ import (
 )
 
 var (
+	configPath         = flag.String("config", "/etc/odin/hub.yaml", "Path to the hub's cluster configuration; a missing file means built-in defaults")
 	detectInterval     = flag.Duration("detect-interval", 30*time.Second, "How often to run detectors")
 	topoInterval       = flag.Duration("topo-interval", 5*time.Minute, "How often to rebuild topology")
-	dcgmNamespace      = flag.String("dcgm-namespace", "kube-system", "Namespace where dcgm-exporter runs")
-	dcgmAppLabel       = flag.String("dcgm-app", "nvidia-dcgm-exporter", "app= label for dcgm-exporter pods")
-	dcgmPort           = flag.Int("dcgm-port", 9400, "dcgm-exporter metrics port")
+	dcgmNamespace      = flag.String("dcgm-namespace", "kube-system", "Override for sources.dcgm.namespace")
+	dcgmAppLabel       = flag.String("dcgm-app", "nvidia-dcgm-exporter", "Override for sources.dcgm.appLabel")
+	dcgmPort           = flag.Int("dcgm-port", 9400, "Override for sources.dcgm.port")
 	nodeExporterPort   = flag.Int("node-exporter-port", 9100, "node-exporter metrics port")
 	agentPort          = flag.Int("agent-port", 9101, "odin-agent events port on each node")
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
@@ -52,8 +54,8 @@ var (
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
 	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished job's JobInsight object is kept before it is deleted")
-	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Comma-separated UFM hosts for the compute fabric, master first (empty disables; credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
-	ufmHostsStorage    = flag.String("ufm-hosts-storage", "", "Comma-separated UFM hosts for the storage fabric, master first (empty disables; credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
+	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Override sources.ufm hosts for the compute fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
+	ufmHostsStorage    = flag.String("ufm-hosts-storage", "", "Override sources.ufm hosts for the storage fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 )
 
 // odinFallbackNamespace holds incidents that belong to no workload yet.
@@ -83,8 +85,23 @@ func main() {
 }
 
 func run(ctx context.Context) error {
+	// The cluster profile comes first: a typo in it must fail before any
+	// Kubernetes call, and a missing file must not fail at all.
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	cfg = applyFlagOverrides(cfg)
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	log.Printf("config: sidLabels=%v poolLabel=%q poolRoles=%d dcgm=%s/%s:%d ufm=%d es=%v",
+		cfg.Cluster.SIDLabels, cfg.Cluster.PoolLabel, len(cfg.Cluster.PoolRoles),
+		cfg.Sources.DCGM.Namespace, cfg.Sources.DCGM.AppLabel, cfg.Sources.DCGM.Port,
+		len(cfg.Sources.UFM), cfg.Sources.ES.Enabled && cfg.Sources.ES.URL != "")
+
 	// Setup K8s client
-	config, err := ctrl.GetConfig()
+	kubeConfig, err := ctrl.GetConfig()
 	if err != nil {
 		return fmt.Errorf("get kubeconfig: %w", err)
 	}
@@ -97,7 +114,7 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("add odin scheme: %w", err)
 	}
 
-	k8s, err := client.New(config, client.Options{Scheme: scheme})
+	k8s, err := client.New(kubeConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)
 	}
@@ -118,7 +135,7 @@ func run(ctx context.Context) error {
 	// in the log line was computing cAdvisor's share by subtracting the others,
 	// and a disabled source needed its own nil check at the call site. A table
 	// makes "scrape each source, keep what worked" one loop.
-	dcgmSrc := cluster.NewDCGMSource(k8s, *dcgmNamespace, *dcgmAppLabel, *dcgmPort)
+	dcgmSrc := cluster.NewDCGMSource(k8s, cfg.Sources.DCGM.Namespace, cfg.Sources.DCGM.AppLabel, cfg.Sources.DCGM.Port)
 
 	scrapers := []scraper{
 		// DCGM takes topo because it resolves device→pod from the exporter's own
@@ -139,13 +156,13 @@ func run(ctx context.Context) error {
 	// that does not grant pods/events list, where the source would otherwise
 	// log an empty round every interval.
 	if *k8sStatusEnabled {
-		scrapers = append(scrapers, scraper{"k8s-status", ignoreTopo(cluster.NewK8sStatusSource(k8s).Scrape)})
+		scrapers = append(scrapers, scraper{"k8s-status", ignoreTopo(cluster.NewK8sStatusSource(k8s, cfg).Scrape)})
 	} else {
 		log.Println("k8s-status disabled by -k8s-status=false")
 	}
 
 	if *cadvisorViaProxy {
-		cadvisorSrc, err := cluster.NewCAdvisorSource(k8s, config)
+		cadvisorSrc, err := cluster.NewCAdvisorSource(k8s, kubeConfig)
 		if err != nil {
 			return fmt.Errorf("create cAdvisor source: %w (needs RBAC: get on nodes/proxy)", err)
 		}
@@ -161,14 +178,14 @@ func run(ctx context.Context) error {
 	// a cluster: a missing URL is a disabled source, not a startup failure.
 	// The scraper joins the same table as DCGM and the agent, so its events
 	// reach the detectors through allEvents like every other source's.
-	if lp := newTrainingLogPipeline(k8s, trainingLogConfigFromFlags()); lp != nil {
+	if lp := newTrainingLogPipeline(k8s, trainingLogConfigFromConfig(cfg)); lp != nil {
 		scrapers = append(scrapers, scraper{"training-log", lp.scrape})
 	}
 
 	// The fabric manager is an optional witness, one instance per fabric.
 	// No hosts is the normal case on a cluster without UFM and registers
 	// nothing at all.
-	netProviders := ufmProvidersFromFlags()
+	netProviders := ufmProviders(cfg.Sources.UFM)
 
 	// Register detectors
 	detectors := newDetectors()
@@ -583,49 +600,110 @@ func (t *throttleState) allow(now time.Time) bool {
 	return true
 }
 
-// ufmProvidersFromFlags builds one fabric-manager provider per configured
-// fabric. The compute and storage UFM instances are separate deployments with
-// separate master/standby lists, so they get separate sources and fail over
-// independently.
+// ufmProviders builds one fabric-manager provider per configured fabric. The
+// compute and storage UFM instances are separate deployments with separate
+// master/standby lists, so they get separate sources and fail over
+// independently. The list, its order and which fabrics are enabled all come
+// from Config; the flags only replace one fabric's hosts for debugging.
 //
-// No hosts for either fabric is the normal, disabled case: no provider, no log
-// line. Hosts without credentials is a configuration that was meant to work, so
-// it is reported once and skipped rather than retried every round -- the same
-// treatment the training-log pipeline gives a partial -es-url.
-func ufmProvidersFromFlags() []netobs.Provider {
+// No hosts is the normal, disabled case: no provider, no log line. An entry
+// with enabled:false or hosts but no credentials is a configuration that was
+// meant to work, so it is reported once and skipped rather than retried every
+// round -- the same treatment the training-log pipeline gives a partial
+// sources.es.url.
+func ufmProviders(fabrics []config.UFMConfig) []netobs.Provider {
 	user := os.Getenv(ufmUserEnv)
 	pass := os.Getenv(ufmPassEnv)
 
 	var providers []netobs.Provider
-	for _, f := range []struct {
-		flag   string
-		hosts  []string
-		fabric string
-	}{
-		{"-ufm-hosts-compute", splitCSV(*ufmHostsCompute), "compute"},
-		{"-ufm-hosts-storage", splitCSV(*ufmHostsStorage), "storage"},
-	} {
-		if len(f.hosts) == 0 {
+	for _, f := range fabrics {
+		if !f.Enabled {
+			log.Printf("ufm-%s disabled by config (sources.ufm[%s].enabled=false)", f.Name, f.Name)
+			continue
+		}
+		if len(f.Hosts) == 0 {
 			continue
 		}
 		if user == "" || pass == "" {
-			log.Printf("ufm-%s disabled: %s is set but %s/%s is not",
-				f.fabric, f.flag, ufmUserEnv, ufmPassEnv)
+			log.Printf("ufm-%s disabled: hosts are configured but %s/%s is not set",
+				f.Name, ufmUserEnv, ufmPassEnv)
 			continue
 		}
 		providers = append(providers, ufm.New(ufm.Config{
-			Hosts:   f.hosts,
+			Hosts:   f.Hosts,
 			User:    user,
 			Pass:    pass,
-			Fabric:  f.fabric,
+			Fabric:  f.Fabric,
 			Timeout: 10 * time.Second,
 		}))
 		// Host names are not secrets. The password is, and it appears in
 		// neither this line nor any flag.
 		log.Printf("ufm-%s enabled: %d host(s), trying %s first",
-			f.fabric, len(f.hosts), f.hosts[0])
+			f.Name, len(f.Hosts), f.Hosts[0])
 	}
 	return providers
+}
+
+// applyFlagOverrides lets a developer or a one-off debug run override the
+// profile without editing it. Only flags the caller actually set are applied:
+// flag defaults already mirror the config defaults, and applying them
+// unconditionally would mean a configured value could never win.
+func applyFlagOverrides(cfg config.Config) config.Config {
+	set := make(map[string]bool, 8)
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	return overrideConfig(cfg, set)
+}
+
+// overrideConfig is applyFlagOverrides with the set of explicitly passed flags
+// supplied by the caller, so the precedence rule is testable without parsing a
+// process-global flag set.
+func overrideConfig(cfg config.Config, set map[string]bool) config.Config {
+	if set["dcgm-namespace"] {
+		cfg.Sources.DCGM.Namespace = *dcgmNamespace
+	}
+	if set["dcgm-app"] {
+		cfg.Sources.DCGM.AppLabel = *dcgmAppLabel
+	}
+	if set["dcgm-port"] {
+		cfg.Sources.DCGM.Port = *dcgmPort
+	}
+	if set["es-url"] {
+		cfg.Sources.ES.URL = strings.TrimSpace(*trainingESURL)
+	}
+	if set["es-index"] {
+		cfg.Sources.ES.Index = strings.TrimSpace(*trainingESIndex)
+	}
+	if set["log-window"] {
+		cfg.Sources.ES.Window = *trainingLogWindow
+	}
+	if set["ufm-hosts-compute"] {
+		cfg.Sources.UFM = overrideUFMHosts(cfg.Sources.UFM, "compute", splitCSV(*ufmHostsCompute))
+	}
+	if set["ufm-hosts-storage"] {
+		cfg.Sources.UFM = overrideUFMHosts(cfg.Sources.UFM, "storage", splitCSV(*ufmHostsStorage))
+	}
+	return cfg
+}
+
+// overrideUFMHosts replaces one fabric's host list, or adds the fabric when the
+// profile does not mention it. A flag with a value is an explicit intent to
+// use that fabric now, so it also clears enabled:false; a flag set to the empty
+// string disables the fabric by leaving it hostless.
+func overrideUFMHosts(fabrics []config.UFMConfig, fabric string, hosts []string) []config.UFMConfig {
+	out := append([]config.UFMConfig(nil), fabrics...)
+	for i := range out {
+		if strings.EqualFold(out[i].Fabric, fabric) || strings.EqualFold(out[i].Name, fabric) {
+			out[i].Hosts = hosts
+			out[i].Enabled = len(hosts) > 0
+			return out
+		}
+	}
+	return append(out, config.UFMConfig{
+		Name:    fabric,
+		Fabric:  fabric,
+		Hosts:   hosts,
+		Enabled: len(hosts) > 0,
+	})
 }
 
 // splitCSV reads a comma-separated host list. Order is preserved because it is

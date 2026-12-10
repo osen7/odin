@@ -14,6 +14,7 @@
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - 系统架构与数据流
 - [CALIBRATION.md](CALIBRATION.md) - 阈值与判据的实测依据
+- [CONFIG.md](CONFIG.md) - 集群约定配置：换集群要改哪几行
 - [WORKSPACE_ARCHITECTURE.md](WORKSPACE_ARCHITECTURE.md) - workspace 边界与职责
 - [RULES_ENGINE.md](RULES_ENGINE.md) - 规则格式与匹配机制
 - [SIGNALS.md](SIGNALS.md) - Signal Layer 设计与条件写法

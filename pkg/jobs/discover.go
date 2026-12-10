@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/logsrc"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,15 +49,25 @@ type Pod struct {
 // Discoverer lists training jobs and resolves their pods.
 type Discoverer struct {
 	client client.Client
+	// cfg supplies the label vocabulary. It is the caller's Config, not a
+	// package default: the sid label is a cluster convention, and a library
+	// that invents one would silently disagree with the hub that configured
+	// it.
+	cfg config.Config
 	// gvkOK caches which candidate GVKs this API server actually serves, so a
 	// cluster missing RayJob does not pay for a failed list every cycle.
 	mu    sync.RWMutex
 	gvkOK map[string]bool
 }
 
-// NewDiscoverer creates a Discoverer.
-func NewDiscoverer(c client.Client) *Discoverer {
-	return &Discoverer{client: c, gvkOK: map[string]bool{}}
+// NewDiscoverer creates a Discoverer. With no Config it uses config.Default(),
+// which keeps tests and tools that do not load a profile working unchanged.
+func NewDiscoverer(c client.Client, cfgs ...config.Config) *Discoverer {
+	cfg := config.Default()
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	return &Discoverer{client: c, cfg: cfg, gvkOK: map[string]bool{}}
 }
 
 // List returns all training jobs of the given frameworks across all namespaces.
@@ -103,7 +114,7 @@ func (d *Discoverer) List(ctx context.Context, frameworks ...Framework) ([]Job, 
 				if ownedByAJob(&list.Items[i]) {
 					continue
 				}
-				jobs = append(jobs, toJob(&list.Items[i], fw, gvk.Kind))
+				jobs = append(jobs, toJob(&list.Items[i], fw, gvk.Kind, d.cfg))
 			}
 		}
 	}
@@ -168,7 +179,7 @@ func ownedByAJob(obj *unstructured.Unstructured) bool {
 }
 
 // toJob converts an unstructured CRD object into a Job.
-func toJob(obj *unstructured.Unstructured, fw Framework, kind string) Job {
+func toJob(obj *unstructured.Unstructured, fw Framework, kind string, cfg config.Config) Job {
 	return Job{
 		Framework: fw,
 		Kind:      kind,
@@ -176,18 +187,8 @@ func toJob(obj *unstructured.Unstructured, fw Framework, kind string) Job {
 		Namespace: obj.GetNamespace(),
 		UID:       string(obj.GetUID()),
 		Phase:     extractPhase(obj),
-		SID:       labelAny(obj.GetLabels(), sidLabels),
+		SID:       cfg.SID(obj.GetLabels()),
 	}
-}
-
-// labelAny returns the first present value among several candidate keys.
-func labelAny(labels map[string]string, keys []string) string {
-	for _, k := range keys {
-		if v := labels[k]; v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // extractPhase reads the framework's own status field. PyTorchJob and RayJob
@@ -244,7 +245,7 @@ func (d *Discoverer) AttachPods(ctx context.Context, jobs []Job) error {
 				// RayCluster, and the RayCluster is not in byUID because its
 				// RayJob represents the same submission. The sid they both
 				// carry is what reconnects them.
-				idx, ok = bySID[labelAny(pod.Labels, sidLabels)]
+				idx, ok = bySID[d.cfg.SID(pod.Labels)]
 			}
 			if !ok {
 				continue

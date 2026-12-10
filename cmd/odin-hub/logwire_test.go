@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/api/v1alpha1"
+	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/detector"
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
@@ -218,7 +219,7 @@ func TestDiscoverActiveJobs(t *testing.T) {
 	}
 	k8s := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK, testRayGVK}, objs...)
 
-	got, err := discoverActiveJobs(context.Background(), k8s)
+	got, err := discoverActiveJobs(context.Background(), k8s, config.Default().Cluster.SIDLabels)
 	if err != nil {
 		t.Fatalf("discoverActiveJobs: %v", err)
 	}
@@ -239,7 +240,7 @@ func TestDiscoverActiveJobsToleratesMissingCRD(t *testing.T) {
 	obj := trainingJob(testPyTorchGVK, "pt-running", map[string]string{"ky-sid": "sid-a"}, nil, nil)
 	k8s := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK}, obj)
 
-	got, err := discoverActiveJobs(context.Background(), k8s)
+	got, err := discoverActiveJobs(context.Background(), k8s, config.Default().Cluster.SIDLabels)
 	if err != nil {
 		t.Fatalf("an absent CRD must not fail discovery: %v", err)
 	}
@@ -265,6 +266,7 @@ func TestTrainingLogPipelineDisabledByConfig(t *testing.T) {
 		cfg  trainingLogConfig
 	}{
 		{"no url", trainingLogConfig{index: "idx", window: 10 * time.Minute, maxDocs: 20000}},
+		{"disabled by config", trainingLogConfig{url: "http://es", index: "idx", window: 10 * time.Minute, maxDocs: 20000, disabled: true}},
 		{"no index", trainingLogConfig{url: "http://es", window: 10 * time.Minute, maxDocs: 20000}},
 		{"zero window", trainingLogConfig{url: "http://es", index: "idx", maxDocs: 20000}},
 		{"zero max docs", trainingLogConfig{url: "http://es", index: "idx", window: 10 * time.Minute}},
@@ -285,7 +287,7 @@ func TestTrainingLogConfigDefaultsAndCredentials(t *testing.T) {
 	t.Setenv(esUserEnv, "alice")
 	t.Setenv(esPassEnv, "s3cret")
 
-	cfg := trainingLogConfigFromFlags()
+	cfg := trainingLogConfigFromConfig(config.Default())
 	if cfg.index != "prod-training-job-log-v2-1-*" {
 		t.Errorf("default index = %q, want prod-training-job-log-v2-1-*", cfg.index)
 	}
@@ -673,5 +675,39 @@ func TestNewDetectorsCoversTrainingLogPath(t *testing.T) {
 	// coverage. Keep it removed.
 	if have["log_pattern"] {
 		t.Error("log_pattern is registered again, but nothing produces training_step_last")
+	}
+}
+
+// Discovery must honour the configured sid vocabulary, including its order:
+// the platform may rename the label, and one object can carry both spellings.
+func TestDiscoverActiveJobsUsesConfiguredSIDLabels(t *testing.T) {
+	obj := trainingJob(testPyTorchGVK, "pt-both",
+		map[string]string{"custom-sid": "from-custom", "ky-sid": "from-default"}, nil, nil)
+	k8s := newLogTestClient(t, []schema.GroupVersionKind{testPyTorchGVK}, obj)
+
+	got, err := discoverActiveJobs(context.Background(), k8s, []string{"custom-sid", "ky-sid"})
+	if err != nil {
+		t.Fatalf("discoverActiveJobs: %v", err)
+	}
+	if !slices.Equal(got.sids, []string{"from-custom"}) {
+		t.Errorf("sids = %v, want [from-custom]", got.sids)
+	}
+}
+
+// sources.es.enabled=false must survive into the pipeline config, where it is
+// reported as a deliberate switch rather than as a missing URL.
+func TestTrainingLogConfigCarriesEnabledSwitch(t *testing.T) {
+	profile := config.Default()
+	profile.Sources.ES.Enabled = false
+
+	cfg := trainingLogConfigFromConfig(profile)
+	if !cfg.disabled {
+		t.Fatal("enabled=false did not reach the pipeline config")
+	}
+	if reason := cfg.disabledReason(); reason != "sources.es.enabled is false" {
+		t.Errorf("disabledReason = %q", reason)
+	}
+	if p := newTrainingLogPipeline(nil, cfg); p != nil {
+		t.Error("enabled=false produced a pipeline")
 	}
 }
