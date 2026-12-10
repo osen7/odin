@@ -178,6 +178,12 @@ func TestEthtool_BaselineThenCounterDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Nine lines of the real table are counters this vocabulary speaks about;
+	// the rest -- durations, transitions, storm warnings, per-priority
+	// duplicates -- are read and deliberately not counted.
+	if got := e.Readings(); got != 9 {
+		t.Errorf("readings = %d, want the nine recognised counters", got)
+	}
 
 	want := map[string]netobs.Kind{
 		"rx_discards_phy":   netobs.KindDiscard,

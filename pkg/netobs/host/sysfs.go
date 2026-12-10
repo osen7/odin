@@ -11,49 +11,102 @@ import (
 	"github.com/osen7/odin/pkg/netobs"
 )
 
-// sysfsCounter is one cumulative port counter and what its advance means.
-type sysfsCounter struct {
+// portCounter is one cumulative port counter, where it lives, and what its
+// advance means.
+type portCounter struct {
 	name string
 	kind netobs.Kind
+	// hwOnly marks a counter that only hw_counters/ has. The standard port
+	// counters fall back to hw_counters/ because irdma publishes the standard
+	// names there and nowhere else; the vendor counters below live there by
+	// definition and reading counters/ for them would find nothing.
+	hwOnly bool
 }
 
-// sysfsCounters are the standard IB port counters that say a link is hurting,
-// in the order they are reported. The nine names are the same on InfiniBand and
-// on RoCE: the link layer decides which of them can be non-zero, not which of
-// them exist.
+// portCounters are the port counters that say a link is hurting, in the order
+// they are reported.
+//
+// The first group is the standard IB port counters. The nine names are the same
+// on InfiniBand and on RoCE; the link layer decides which of them can be
+// non-zero, not which of them exist.
 //
 // link_downed is a flap even though it is a counter, because what it counts is
 // the link going down; a port whose count advances twice in one round flapped
 // twice. Its state counterpart is phys_state, which is read separately because
 // it is not cumulative.
-var sysfsCounters = []sysfsCounter{
+var portCounters = []portCounter{
 	// The bits arrived wrong, or the link's own integrity check failed. On
 	// InfiniBand these are the earliest evidence of a marginal cable or optic:
 	// the link retrains and recovers long before it drops, so a rising
 	// symbol_error is a warning an operator can still act on.
-	{"symbol_error", netobs.KindBER},
-	{"local_link_integrity_errors", netobs.KindBER},
+	{"symbol_error", netobs.KindBER, false},
+	{"local_link_integrity_errors", netobs.KindBER, false},
 
 	// The link went down and came back. Negative on an InfiniBand port, and
 	// just as real on a RoCE one: a switch port that renegotiates still drops
 	// the queue that was in flight.
-	{"link_downed", netobs.KindFlap},
+	{"link_downed", netobs.KindFlap, false},
 
 	// Traffic was damaged, dropped or could not be delivered: the receiving
 	// side rejected packets, the link needed error recovery, the receive buffer
 	// overran, the peer reported a physical error, or a switch relay refused
 	// the packet. Different mechanisms, one operator question -- something on
 	// this link is losing traffic.
-	{"port_rcv_errors", netobs.KindError},
-	{"link_error_recovery", netobs.KindError},
-	{"excessive_buffer_overrun_errors", netobs.KindError},
-	{"port_rcv_remote_physical_errors", netobs.KindError},
-	{"port_rcv_switch_relay_errors", netobs.KindError},
+	//
+	// Several of these are InfiniBand link-layer counters and cannot fire on an
+	// Ethernet port; they are kept because they cost one read on a tree that is
+	// already open, and a port whose link layer this package cannot classify
+	// still gets them read.
+	{"port_rcv_errors", netobs.KindError, false},
+	{"link_error_recovery", netobs.KindError, false},
+	{"excessive_buffer_overrun_errors", netobs.KindError, false},
+	{"port_rcv_remote_physical_errors", netobs.KindError, false},
+	{"port_rcv_switch_relay_errors", netobs.KindError, false},
 
 	// Sent packets were discarded before they left. On a congested fabric this
 	// is the counter that rises first, because the port is told to drop rather
 	// than to buffer.
-	{"port_xmit_discards", netobs.KindDiscard},
+	{"port_xmit_discards", netobs.KindDiscard, false},
+
+	// The vendor group, in hw_counters/. This is the half node-exporter never
+	// exports and the half a RoCE cluster cannot do without.
+	//
+	// Congestion, without a switch and without a fabric manager: a receiver
+	// marks a packet with ECN, this host answers with a CNP, and the sender
+	// cuts its rate. np_cnp_sent advancing means somebody is being told to slow
+	// down because of what this port received; np_ecn_marked_roce_packets is
+	// the same event one step earlier; rp_cnp_handled is a CNP this host
+	// received and acted on, which is the sending side of the same story.
+	//
+	// This group is the only one the kernel does not publish on an InfiniBand
+	// port at all: measured on this cluster's mlx5 there are 28 counters under
+	// an IB port and 32 under the Ethernet one, and the four extra are these
+	// three plus rp_cnp_ignored. Ignored is not read here: a CNP that arrived
+	// and was not acted on is a rate-control misconfiguration, which is a
+	// configuration finding and not traffic. Reading the three is why a cluster
+	// with no UFM and no ethtool can still see RoCE congestion.
+	{"np_cnp_sent", netobs.KindCongestion, true},
+	{"np_ecn_marked_roce_packets", netobs.KindCongestion, true},
+	{"rp_cnp_handled", netobs.KindCongestion, true},
+
+	// The QP's own retransmission arithmetic. packet_seq_err and out_of_sequence
+	// count a peer's response arriving out of order, local_ack_timeout_err an
+	// acknowledgement that never came, implied_nak_seq_err a gap inferred from a
+	// later packet, and the two retry counters the point where the sender gave
+	// up and reset the connection. A single advance is ordinary on a busy
+	// cluster; a rate is what a detector can compare.
+	{"packet_seq_err", netobs.KindError, true},
+	{"local_ack_timeout_err", netobs.KindError, true},
+	{"implied_nak_seq_err", netobs.KindError, true},
+	{"out_of_sequence", netobs.KindError, true},
+	{"req_transport_retries_exceeded", netobs.KindError, true},
+	{"req_rnr_retries_exceeded", netobs.KindError, true},
+
+	// A packet arrived and there was no receive buffer posted for it. It is
+	// not the same counter as ethtool's rx_out_of_buffer, which counts packets
+	// dropped at the port for want of a buffer: both are read, and their
+	// fingerprints differ by name.
+	{"out_of_buffer", netobs.KindDiscard, true},
 }
 
 // Sysfs reads the RDMA class.
@@ -65,19 +118,30 @@ type Sysfs struct {
 	node  string
 	delta *deltaCache
 	fails int
+	// reads is how many counter files this round parsed. It is the number that
+	// says the RoCE counters were covered even when none of them moved.
+	reads int
+	// now is the clock the round is dated by. It is a field so a test can make
+	// two rounds fifteen seconds apart without sleeping, which is the only way
+	// to assert a rate.
+	now func() time.Time
 }
 
 // NewSysfs roots the read at a host root: empty means the live machine, and
 // anything else is prefixed to /sys, which is what the agent's -sys-root
 // supplies when the host's /sys is mounted at /host.
 func NewSysfs(root, node string) *Sysfs {
-	return &Sysfs{root: root, node: node, delta: newDeltaCache()}
+	return &Sysfs{root: root, node: node, delta: newDeltaCache(), now: time.Now}
 }
 
 func (s *Sysfs) Name() string { return SourceSysfs }
 
 // Failures reports how many device trees could not be read in the last round.
 func (s *Sysfs) Failures() int { return s.fails }
+
+// Readings reports how many counter files the last round parsed, including the
+// ones that read zero.
+func (s *Sysfs) Readings() int { return s.reads }
 
 // Available reports whether this node has an RDMA port to talk about at all.
 //
@@ -116,9 +180,10 @@ func (s *Sysfs) devices() []string {
 // error: hotplug and driver reload are normal, and one vanished card must not
 // void the other nine ports' readings.
 func (s *Sysfs) Collect() ([]netobs.Signal, error) {
-	ts := time.Now()
+	ts := s.now()
 	s.fails = 0
-	seen := make(map[string]struct{}, 8*len(sysfsCounters))
+	s.reads = 0
+	seen := make(map[string]struct{}, 8*len(portCounters))
 	var out []netobs.Signal
 
 	for _, dev := range s.devices() {
@@ -151,27 +216,40 @@ func (s *Sysfs) port(ts time.Time, dev, port string, seen map[string]struct{}) [
 	if sig, ok := s.linkState(ts, device, base); ok {
 		out = append(out, sig)
 	}
-	for _, c := range sysfsCounters {
-		// counters/ first and hw_counters/ second, because irdma has no
-		// counters/ at all and mlx5 keeps out_of_buffer only in hw_counters.
-		// A name is read from exactly one of the two, so a counter is never
-		// baselined against its own duplicate.
-		v, ok := readUint(
-			filepath.Join(base, "counters", c.name),
-			filepath.Join(base, "hw_counters", c.name),
-		)
+	for _, c := range portCounters {
+		v, ok := s.readCounter(base, c)
 		if !ok {
+			// A name this port does not have. Normal and not a failed read:
+			// an InfiniBand port has no CNP counters at all.
 			continue
 		}
+		s.reads++
 		key := device + "|" + c.name
 		seen[key] = struct{}{}
-		delta, ok := s.delta.delta(key, v)
+		delta, since, ok := s.delta.delta(key, v, ts)
 		if !ok || delta <= 0 {
 			continue
 		}
-		out = append(out, s.counterSignal(ts, device, c, delta, v))
+		out = append(out, s.counterSignal(ts, device, c, delta, since, v))
 	}
 	return out
+}
+
+// readCounter reads one counter from the directory that holds it.
+//
+// A standard counter is tried in counters/ first and hw_counters/ second,
+// because irdma has no counters/ at all. A vendor counter is read only from
+// hw_counters/, because that is the only place it exists and reading both would
+// let a name be baselined against its own duplicate. Either way a name is read
+// from exactly one file.
+func (s *Sysfs) readCounter(base string, c portCounter) (float64, bool) {
+	if c.hwOnly {
+		return readUint(filepath.Join(base, "hw_counters", c.name))
+	}
+	return readUint(
+		filepath.Join(base, "counters", c.name),
+		filepath.Join(base, "hw_counters", c.name),
+	)
 }
 
 // linkState reports a port that is not physically up.
@@ -215,7 +293,7 @@ func (s *Sysfs) linkState(ts time.Time, device, base string) (netobs.Signal, boo
 		Detail:   detail,
 		TS:       ts,
 	}
-	sig.Fingerprint = fingerprint(SourceSysfs, s.node, device, sig.Kind, sig.Counter)
+	sig.Fingerprint = fingerprint(s.node, device, sig.Kind, sig.Counter)
 	return sig, true
 }
 
@@ -223,20 +301,21 @@ func (s *Sysfs) linkState(ts time.Time, device, base string) (netobs.Signal, boo
 //
 // The delta travels in Detail as well as in Value because Signal.Text, which is
 // what the published fact carries, has no field for a number: without it the
-// line would say "link_downed advanced" and lose how far.
-func (s *Sysfs) counterSignal(ts time.Time, device string, c sysfsCounter, delta, total float64) netobs.Signal {
+// line would say "link_downed advanced" and lose how far, and for congestion it
+// would lose the rate the severity was decided on.
+func (s *Sysfs) counterSignal(ts time.Time, device string, c portCounter, delta float64, since time.Duration, total float64) netobs.Signal {
 	sig := netobs.Signal{
 		Node:     s.node,
 		Device:   device,
 		Kind:     c.kind,
-		Severity: netobs.SeverityWarning,
+		Severity: severityOf(c.kind, delta, since),
 		Counter:  c.name,
 		Source:   SourceSysfs,
 		Value:    delta,
 		Detail:   "delta=" + formatCount(delta) + " total=" + formatCount(total),
 		TS:       ts,
 	}
-	sig.Fingerprint = fingerprint(SourceSysfs, s.node, device, sig.Kind, sig.Counter)
+	sig.Fingerprint = fingerprint(s.node, device, sig.Kind, sig.Counter)
 	return sig
 }
 
