@@ -14,6 +14,7 @@ import (
 	"fmt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"log"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -25,6 +26,8 @@ import (
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/incident"
 	"github.com/osen7/odin/pkg/insight"
+	"github.com/osen7/odin/pkg/netobs"
+	"github.com/osen7/odin/pkg/netobs/ufm"
 	"github.com/osen7/odin/pkg/topology"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +52,8 @@ var (
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
 	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished job's JobInsight object is kept before it is deleted")
+	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Comma-separated UFM hosts for the compute fabric, master first (empty disables; credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
+	ufmHostsStorage    = flag.String("ufm-hosts-storage", "", "Comma-separated UFM hosts for the storage fabric, master first (empty disables; credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 )
 
 // odinFallbackNamespace holds incidents that belong to no workload yet.
@@ -58,6 +63,15 @@ var (
 // also keeps Odin from writing objects into a namespace it was never given a
 // reason to touch.
 const odinFallbackNamespace = "odin-system"
+
+// UFM credentials are read from the environment, never from a flag. A flag is
+// visible in `ps`, in a container's command line and in the pod spec; the
+// deployment projects a Secret into these two variables instead. They are
+// shared by both fabrics because one UFM account serves both on this cluster.
+const (
+	ufmUserEnv = "ODIN_UFM_USER"
+	ufmPassEnv = "ODIN_UFM_PASS"
+)
 
 func main() {
 	flag.Parse()
@@ -151,6 +165,11 @@ func run(ctx context.Context) error {
 		scrapers = append(scrapers, scraper{"training-log", lp.scrape})
 	}
 
+	// The fabric manager is an optional witness, one instance per fabric.
+	// No hosts is the normal case on a cluster without UFM and registers
+	// nothing at all.
+	netProviders := ufmProvidersFromFlags()
+
 	// Register detectors
 	detectors := newDetectors()
 
@@ -208,7 +227,7 @@ func run(ctx context.Context) error {
 			}
 
 		case <-detectTicker.C:
-			if err := runDetection(ctx, k8s, scrapers, detectors, topo, tracker, insights); err != nil {
+			if err := runDetection(ctx, k8s, scrapers, netProviders, detectors, topo, tracker, insights); err != nil {
 				log.Printf("detection failed: %v", err)
 			}
 		}
@@ -317,8 +336,8 @@ func ignoreTopo(f func(context.Context) ([]*event.Event, error)) scrape {
 }
 
 func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
-	detectors []detector.Detector, topo *topology.Index, tracker *incident.Tracker,
-	insights *insight.Reconciler) error {
+	netProviders []netobs.Provider, detectors []detector.Detector, topo *topology.Index,
+	tracker *incident.Tracker, insights *insight.Reconciler) error {
 
 	// Guard against nil topology during startup or rebuild failure
 	if topo == nil {
@@ -327,7 +346,7 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 	}
 
 	var allEvents []*event.Event
-	counts := make([]string, 0, len(scrapers))
+	counts := make([]string, 0, len(scrapers)+len(netProviders))
 
 	for _, s := range scrapers {
 		// Events are kept even when err is non-nil. Every source here returns
@@ -344,6 +363,35 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 		}
 		allEvents = append(allEvents, got...)
 		counts = append(counts, fmt.Sprintf("%s=%d", s.name, len(got)))
+	}
+
+	// Fabric signals: the layer a switch sees and a host cannot. The vocabulary
+	// stays the one netobs defined; to reach the hub's detectors it becomes the
+	// same event shape the agent's host-side signals use -- KindLinkNet, Source
+	// "netobs", Metric "net.<kind>" -- so a consumer never has to ask which
+	// witness saw it. The witness stays in the text.
+	//
+	// observed counts what the cluster sources returned, before UFM adds
+	// anything. A fabric alarm can testify about a port, not about a job, so a
+	// round where only UFM answered is still a round with no evidence about
+	// training.
+	observed := len(allEvents)
+	for _, p := range netProviders {
+		if !p.Available() {
+			continue
+		}
+		signals, err := p.Collect()
+		if err != nil {
+			log.Printf("%s scrape: %s", p.Name(), summariseScrapeError(err))
+		}
+		if len(signals) == 0 {
+			continue
+		}
+		for _, sig := range signals {
+			allEvents = append(allEvents, netobsEvent(sig))
+		}
+		counts = append(counts, fmt.Sprintf("%s=%d", p.Name(), len(signals)))
+		log.Printf("%s: %d signal(s) %s", p.Name(), len(signals), summariseSignals(signals))
 	}
 
 	if len(allEvents) > 0 {
@@ -371,8 +419,8 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 	// returns what it got alongside its error, so 118 of 121 nodes reporting
 	// is 118 nodes of real data, and the 3 that timed out are exactly what
 	// resolveAfter's hysteresis is for.
-	if len(allEvents) == 0 {
-		log.Print("no events scraped, skipping reconcile: cannot tell a healthy cluster from an unreachable one")
+	if observed == 0 {
+		log.Print("no cluster events scraped, skipping reconcile: cannot tell a healthy cluster from an unreachable one")
 		return nil
 	}
 
@@ -528,6 +576,127 @@ func (t *throttleState) allow(now time.Time) bool {
 	t.cycleN++
 	t.cycleStart = now
 	return true
+}
+
+// ufmProvidersFromFlags builds one fabric-manager provider per configured
+// fabric. The compute and storage UFM instances are separate deployments with
+// separate master/standby lists, so they get separate sources and fail over
+// independently.
+//
+// No hosts for either fabric is the normal, disabled case: no provider, no log
+// line. Hosts without credentials is a configuration that was meant to work, so
+// it is reported once and skipped rather than retried every round -- the same
+// treatment the training-log pipeline gives a partial -es-url.
+func ufmProvidersFromFlags() []netobs.Provider {
+	user := os.Getenv(ufmUserEnv)
+	pass := os.Getenv(ufmPassEnv)
+
+	var providers []netobs.Provider
+	for _, f := range []struct {
+		flag   string
+		hosts  []string
+		fabric string
+	}{
+		{"-ufm-hosts-compute", splitCSV(*ufmHostsCompute), "compute"},
+		{"-ufm-hosts-storage", splitCSV(*ufmHostsStorage), "storage"},
+	} {
+		if len(f.hosts) == 0 {
+			continue
+		}
+		if user == "" || pass == "" {
+			log.Printf("ufm-%s disabled: %s is set but %s/%s is not",
+				f.fabric, f.flag, ufmUserEnv, ufmPassEnv)
+			continue
+		}
+		providers = append(providers, ufm.New(ufm.Config{
+			Hosts:   f.hosts,
+			User:    user,
+			Pass:    pass,
+			Fabric:  f.fabric,
+			Timeout: 10 * time.Second,
+		}))
+		// Host names are not secrets. The password is, and it appears in
+		// neither this line nor any flag.
+		log.Printf("ufm-%s enabled: %d host(s), trying %s first",
+			f.fabric, len(f.hosts), f.hosts[0])
+	}
+	return providers
+}
+
+// splitCSV reads a comma-separated host list. Order is preserved because it is
+// the failover order: master first, standby second.
+func splitCSV(s string) []string {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// netobsEvent turns one fabric signal into the hub's event stream. The shape
+// matches the agent's host-side netobs signals so that a detector reading
+// KindLinkNet never has to ask which witness produced the event; the witness
+// and the port stay in the text.
+func netobsEvent(sig netobs.Signal) *event.Event {
+	entity := "node:" + sig.Node
+	if sig.Node == "" {
+		// A switch port has no node. Naming it by its own device keeps every
+		// switch alarm in the fabric from collapsing into one empty entity.
+		entity = "switch:" + sig.Device
+		if sig.Device == "" {
+			entity = "ufm:unknown"
+		}
+	}
+
+	return &event.Event{
+		TS:       uint64(sig.TS.UnixMilli()),
+		Kind:     event.KindLinkNet,
+		Source:   "netobs",
+		EntityID: entity,
+		Metric:   sig.Metric(),
+		Value:    event.Value{Kind: event.ValueText, Text: sig.Text()},
+		NodeID:   sig.Node,
+	}
+}
+
+// summariseSignals collapses one fabric's alarms into the one line a round
+// gets: how bad, what kind, and how many name a node. Switch-only alarms are
+// the majority and would otherwise read as unattributed noise.
+func summariseSignals(signals []netobs.Signal) string {
+	var critical, warning, info int
+	kinds := make(map[netobs.Kind]int, 6)
+	nodes := make(map[string]struct{}, 8)
+	for _, s := range signals {
+		switch s.Severity {
+		case netobs.SeverityCritical:
+			critical++
+		case netobs.SeverityWarning:
+			warning++
+		default:
+			info++
+		}
+		kinds[s.Kind]++
+		if s.Node != "" {
+			nodes[s.Node] = struct{}{}
+		}
+	}
+
+	order := []netobs.Kind{
+		netobs.KindCongestion, netobs.KindFlap, netobs.KindBER,
+		netobs.KindError, netobs.KindDiscard, netobs.KindTopology,
+	}
+	byKind := make([]string, 0, len(order))
+	for _, k := range order {
+		if n := kinds[k]; n > 0 {
+			byKind = append(byKind, fmt.Sprintf("%s=%d", k, n))
+		}
+	}
+
+	return fmt.Sprintf("(critical=%d warning=%d info=%d; %s; nodes=%d)",
+		critical, warning, info, strings.Join(byKind, " "), len(nodes))
 }
 
 // summariseScrapeError collapses per-node failures into one line: the count,
