@@ -261,6 +261,10 @@ func newDetectors() []detector.Detector {
 	return []detector.Detector{
 		&detector.HWFaultDetector{},
 		&detector.ECCBurstDetector{},
+		// The fabric's own report, whichever witness saw it: the subnet
+		// manager's alarms where one exists, the host's port counters
+		// everywhere else.
+		&detector.NetFabricDetector{},
 		// The first consumer of the numeric sources. The two above read faults
 		// the hardware reports about itself; this one reads the cases where
 		// nothing is reported and a node is simply off its peers.
