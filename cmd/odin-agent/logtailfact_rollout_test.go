@@ -55,14 +55,23 @@ func TestLogTailRolloutStatusFacts(t *testing.T) {
 		t.Errorf("rollout_elapsed_s events = %d, want 3 (one per report)", n)
 	}
 
-	// Two values, three lines: 0 is published on the first sighting, the second
-	// 0 is not news, and 1 is. This is the dedupe the detector depends on.
+	// Published on every report, because a round's event stream is all a
+	// consumer sees: the value is the counter, the timestamp is when it last
+	// moved, and the reader subtracts to get "still for how long".
 	idx := eventsOfMetric(events, logtail.MetricStepIndex)
-	if len(idx) != 2 {
-		t.Fatalf("step_index events = %d, want 2 (0 then 1): %+v", len(idx), idx)
+	if len(idx) != 3 {
+		t.Fatalf("step_index events = %d, want 3 (one per report): %+v", len(idx), idx)
 	}
-	if idx[0].Value.Numeric != 0 || idx[1].Value.Numeric != 1 {
-		t.Errorf("step_index values = %v, %v, want 0 then 1", idx[0].Value.Numeric, idx[1].Value.Numeric)
+	if idx[0].Value.Numeric != 0 || idx[1].Value.Numeric != 0 || idx[2].Value.Numeric != 1 {
+		t.Errorf("step_index values = %v, %v, %v, want 0, 0, 1",
+			idx[0].Value.Numeric, idx[1].Value.Numeric, idx[2].Value.Numeric)
+	}
+	// Every report in this round carries the round's clock; the interesting
+	// property is across rounds, asserted below.
+	for _, e := range idx {
+		if e.TS != 1000 {
+			t.Errorf("step_index ts = %d within the first round, want 1000", e.TS)
+		}
 	}
 	for _, e := range idx {
 		if e.PodUID != testPodUID {
@@ -85,8 +94,17 @@ func TestLogTailRolloutStatusFacts(t *testing.T) {
 	if stats.Tail.RolloutLines != 4 {
 		t.Errorf("tail_rollout_lines = %d, want 4", stats.Tail.RolloutLines)
 	}
-	if got := countEvents(events, logtail.MetricStepIndex); got != 0 {
-		t.Errorf("step_index events = %d for an unchanged value, want 0", got)
+	// The counter is still 1, so the second round republishes it with the
+	// timestamp of the round it last moved in -- 1000, not 2000. That is what
+	// lets a reader that only sees this round compute how long it has been
+	// still, which the old publish-on-change rule made impossible.
+	idx2 := eventsOfMetric(events, logtail.MetricStepIndex)
+	if len(idx2) != 1 {
+		t.Fatalf("step_index events = %d, want 1 republished report", len(idx2))
+	}
+	if idx2[0].Value.Numeric != 1 || idx2[0].TS != 1000 {
+		t.Errorf("step_index = %v at ts %d, want 1 at ts 1000 (when it last moved)",
+			idx2[0].Value.Numeric, idx2[0].TS)
 	}
 	if got := countEvents(events, logtail.MetricRolloutSample); got != 1 {
 		t.Errorf("rollout_sample events = %d, want the new report", got)
@@ -125,8 +143,10 @@ func TestLogTailRolloutStepZeroHasNoDuration(t *testing.T) {
 	if n := countEvents(events, logtail.MetricRolloutSample); n != 1 {
 		t.Errorf("rollout_sample events = %d, want the second report", n)
 	}
-	if n := countEvents(events, logtail.MetricStepIndex); n != 0 {
-		t.Errorf("step_index events = %d for an unchanged zero, want 0", n)
+	// A zero that has not moved is still the job's step number: one event, so
+	// the view can say "step 0 for twelve minutes" instead of nothing at all.
+	if n := countEvents(events, logtail.MetricStepIndex); n != 1 {
+		t.Errorf("step_index events = %d for an unchanged zero, want 1", n)
 	}
 }
 

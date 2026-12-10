@@ -47,6 +47,9 @@ spec:
         - name: Seen
           type: integer
           jsonPath: .status.observations
+        - name: Times
+          type: integer
+          jsonPath: .status.occurrences
         - name: Phase
           type: string
           jsonPath: .status.phase
@@ -180,6 +183,9 @@ spec:
                   format: date-time
                 # 这两个字段必须在这里声明。schema 是结构化的,没声明的字段
                 # API server 会静默裁掉——不报错,不生效,写进去读出来就没了。
+                occurrences:
+                  type: integer
+                  description: 这个条件恢复后又重新出现的次数;对象复用,所以它才分得清"反复发生"和"发生多次"
                 observations:
                   type: integer
                   format: int64

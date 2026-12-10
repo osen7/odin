@@ -119,7 +119,7 @@ type logTail struct {
 	// make the fact stream look like steady progress; only a change is news.
 	// The map is keyed by the job identity the event is filed under, not by the
 	// line's process: 32 rollout servers print the same trainer step.
-	stepIndex map[string]int64
+	stepIndex map[string]stepMark
 
 	stepLines    int64
 	rolloutLines int64
@@ -137,7 +137,7 @@ func newLogTail(node, procRoot string, fromStart bool) *logTail {
 		root:      procRoot,
 		tailer:    &logtail.Tailer{FromStart: fromStart},
 		builder:   steplog.NewBuilder(),
-		stepIndex: make(map[string]int64),
+		stepIndex: make(map[string]stepMark),
 	}
 }
 
@@ -273,10 +273,15 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 			// has no step number at all for a job that has never crossed step 0,
 			// which is the case this fact exists for. Afterwards only a change is
 			// news; see the field comment.
-			if prev, ok := l.stepIndex[key]; !ok || prev != int64(sl.Step) {
-				l.stepIndex[key] = int64(sl.Step)
-				*out = append(*out, logtail.StepIndexEvent(ctx, sl.Step)...)
+			// Republished every round with the timestamp of the last move, so a
+			// consumer that only reads this round can still tell how long the
+			// counter has been still. See StepIndexEvent.
+			mark, ok := l.stepIndex[key]
+			if !ok || mark.value != int64(sl.Step) {
+				mark = stepMark{value: int64(sl.Step), ts: ts}
+				l.stepIndex[key] = mark
 			}
+			*out = append(*out, logtail.StepIndexEvent(ctx, sl.Step, mark.ts)...)
 			continue
 		}
 		// The sequence key is the entity plus whatever identity the line carries:
@@ -309,4 +314,10 @@ func (l *logTail) snapshot(sources int) tailStats {
 		Dropped:      l.dropped,
 		Errors:       s.Errors + l.walkFailed,
 	}
+}
+
+// stepMark is one job's step counter and when it last moved.
+type stepMark struct {
+	value int64
+	ts    uint64
 }

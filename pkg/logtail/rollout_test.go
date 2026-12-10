@@ -108,7 +108,8 @@ func TestRolloutEvents(t *testing.T) {
 // TestStepIndexEvent: the consumer's wire name and the value are the contract;
 // whether to publish is the caller's decision.
 func TestStepIndexEvent(t *testing.T) {
-	got := StepIndexEvent(ctx(), 0)
+	c := ctx()
+	got := StepIndexEvent(c, 0, c.TS)
 	if len(got) != 1 {
 		t.Fatalf("got %d events, want one", len(got))
 	}

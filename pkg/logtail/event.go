@@ -196,6 +196,15 @@ func RolloutEvents(ctx LineContext, r *RolloutStatus) []*event.Event {
 // The caller owns the "only when it changes" policy: it is state across lines
 // and rounds, which a stateless shaping function must not invent. This function
 // only says how one value is put on the wire.
-func StepIndexEvent(ctx LineContext, step int) []*event.Event {
-	return []*event.Event{ctx.event(MetricStepIndex, float64(step))}
+// StepIndexEvent publishes the trainer's step counter.
+//
+// changedTS is when the counter last moved, not when this event was built. The
+// fact is republished every round with that older timestamp, because a round's
+// event stream is the whole of what a consumer sees: publishing only on change
+// meant the fact lived for exactly one round and then vanished, and a
+// stateless reader -- the job view -- never saw a step number at all.
+func StepIndexEvent(ctx LineContext, step int, changedTS uint64) []*event.Event {
+	e := ctx.event(MetricStepIndex, float64(step))
+	e.TS = changedTS
+	return []*event.Event{e}
 }
