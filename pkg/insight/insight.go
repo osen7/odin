@@ -22,8 +22,10 @@
 //
 // What survives across rounds is only what one round cannot recover: the
 // timestamp of the last step (so silence can be measured at all), how many
-// consecutive rounds a job has been missing, and the object's name. Everything
-// else is recomputed from scratch, which is what makes a restart harmless.
+// consecutive rounds a job has been missing, the object's name, and -- once the
+// job is over -- when it was declared over and why. Everything else, including
+// the idle-and-blocked streak, is recomputed from scratch, which is what makes
+// a restart harmless.
 //
 // # The pod -> sid join
 //
@@ -50,8 +52,9 @@ import (
 )
 
 // Object lifecycle phases. They are written to .status.phase and describe the
-// object, not the job: a job that ended while degraded keeps state=degraded and
-// gets phase=Finished, so "finished" is never read as "healthy".
+// object, not the job: a job that ended gets phase=Finished and state=finished,
+// so a finished job is never read as "healthy" or as still running. Its numbers
+// stay in the frozen spec; status.finishReason records whether it failed.
 const (
 	phaseActive   = "Active"
 	phaseFinished = "Finished"
@@ -70,7 +73,7 @@ func defaultOptions() Options {
 		StallAfter:        10 * time.Minute,
 		LowCardRatio:      0.6,
 		FinishAfterRounds: 3,
-		DeleteAfterRounds: 120,
+		RetainFinished:    24 * time.Hour,
 		MaxJobs:           4096,
 	}
 }
@@ -109,12 +112,16 @@ type Options struct {
 	// the default interval: one missed scrape is not an ended job.
 	FinishAfterRounds int
 
-	// DeleteAfterRounds is how many further rounds a Finished object is kept
-	// before it is deleted. A finished job's last view is useful for a while
-	// (a job that died degraded is worth reading afterwards) and useless
-	// forever; without a bound the cluster accumulates one object per job ever
-	// run.
-	DeleteAfterRounds int
+	// RetainFinished is how long a Finished object is kept after the job
+	// ended. A finished job's last view is useful for a while -- a job that
+	// died degraded is worth reading the next morning -- and useless forever;
+	// without a bound the cluster accumulates one object per job ever run.
+	//
+	// It is a duration and not a round count because its unit is the thing an
+	// operator reasons about: "kept for a day" is a retention policy, while
+	// "kept for 120 rounds" silently becomes one hour or four when the detect
+	// interval changes.
+	RetainFinished time.Duration
 
 	// MaxJobs bounds how many jobs one round may produce. It exists so a
 	// pathological API server cannot make one detect cycle unbounded.
@@ -133,8 +140,8 @@ func (o Options) withDefaults() Options {
 	if o.FinishAfterRounds <= 0 {
 		o.FinishAfterRounds = d.FinishAfterRounds
 	}
-	if o.DeleteAfterRounds <= o.FinishAfterRounds {
-		o.DeleteAfterRounds = d.DeleteAfterRounds
+	if o.RetainFinished <= 0 {
+		o.RetainFinished = d.RetainFinished
 	}
 	if o.MaxJobs <= 0 {
 		o.MaxJobs = d.MaxJobs
@@ -168,6 +175,16 @@ type Ref struct {
 	Namespace string
 	Name      string
 	Missing   int
+
+	// Reason is why the object is finished: "failed" when the job's last
+	// observed round carried a job_failed scene, otherwise "no facts for N
+	// rounds". It is written to status.finishReason so a reader can tell a
+	// job that died from one that merely stopped being watched.
+	Reason string
+
+	// FinishedAt is when the job was declared over, not when the object was
+	// last written. The retention window is measured from it.
+	FinishedAt time.Time
 }
 
 // Round is everything one Observe call decided.
@@ -176,7 +193,8 @@ type Round struct {
 	Views []View
 
 	// Finished are jobs that have now been missing long enough to declare
-	// over; their objects keep their last view and get phase=Finished.
+	// over; their objects keep their last view (with state frozen to finished)
+	// and get phase=Finished plus the finish time and reason.
 	Finished []Ref
 
 	// Purged are jobs whose Finished objects have been kept long enough; the
@@ -224,6 +242,26 @@ type jobState struct {
 	// finished is true once the object was marked Finished, so the patch is
 	// written once instead of every round.
 	finished bool
+	// finishedAt is when the job was declared over; the retention window is
+	// measured from this value rather than from the last write.
+	finishedAt time.Time
+	// finishReason is written with the finish, and kept so a repair after a
+	// restart writes the same words.
+	finishReason string
+	// finishedAnnounced is true once the finish patch has been emitted. An
+	// object adopted from a previous process that already carries the finished
+	// state starts announced, so a restart does not rewrite every old object.
+	finishedAnnounced bool
+	// lastFailed is true when the job's most recently observed round carried a
+	// job_failed scene. It is the evidence the finish reason is taken from:
+	// by the time the job has been absent three rounds there is no scene left
+	// to read.
+	lastFailed bool
+	// purgePending is true once the retention window has expired and the
+	// object's deletion has been asked for. The state is kept until the
+	// reconciler confirms the delete, so a failed API call is retried by the
+	// next round instead of leaving an object nothing will ever remove.
+	purgePending bool
 
 	// idleStuck counts consecutive rounds in which every card was idle while
 	// at least one of the job's ranks reported a wait channel. It survives
@@ -245,12 +283,46 @@ func New(opt Options) *Aggregator {
 // Without it a restarted hub does not know that the object exists, so it cannot
 // finish or delete it when the job ends, and every restart leaves one orphan per
 // job that has already finished.
-func (a *Aggregator) Adopt(sid, namespace, name string) {
+func (a *Aggregator) Adopt(sid, namespace, name, phase, state string, finishedAt time.Time) {
 	if sid == "" || name == "" {
 		return
 	}
 	st := a.stateFor(sid)
 	st.namespace, st.name = namespace, name
+	if phase != phaseFinished {
+		return
+	}
+	// An object a previous process already finished is adopted as finished:
+	// the job is gone, and this process must age it out rather than forget it.
+	// The repair case is an old object whose state still reads running or
+	// idle; it is announced as not announced so the next round writes
+	// state=finished once and then freezes it.
+	st.finished = true
+	st.finishedAt = finishedAt
+	st.lastFailed = state == stateFailed
+	st.finishReason = a.finishReason(st.lastFailed)
+	if !st.lastFailed {
+		// The exact number of missing rounds happened in a previous process
+		// and is not knowable here; saying so is better than inventing one.
+		st.finishReason += " (adopted from a previous process)"
+	}
+	st.finishedAnnounced = state == stateFinished && !finishedAt.IsZero()
+}
+
+// RetryFinish forgets that a finish was announced. The reconciler calls it
+// when the finish write failed: the next round must emit the patch again
+// rather than leave an object the hub believes it has already finished.
+func (a *Aggregator) RetryFinish(sid string) {
+	if st := a.jobs[sid]; st != nil {
+		st.finishedAnnounced = false
+	}
+}
+
+// ConfirmPurged drops the state of an object whose deletion succeeded. Until
+// this is called the purge stays pending, so a failed delete is retried by the
+// next round instead of orphaning the object.
+func (a *Aggregator) ConfirmPurged(sid string) {
+	delete(a.jobs, sid)
 }
 
 // stateFor returns the sid's state, creating it and evicting if at the bound.
@@ -327,6 +399,10 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 
 		v := a.view(f, st, topo, bySID[sid], ioUnattributed, now)
 		round.Views = append(round.Views, v)
+		// The finish reason is taken from this round, while the scene is still
+		// here. When the job has been absent long enough to be declared over,
+		// no detector is producing a scene for it any more.
+		st.lastFailed = hasJobFailedScene(bySID[sid])
 		seen[sid] = struct{}{}
 	}
 
@@ -353,11 +429,32 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		ref := Ref{SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing}
 		if !st.finished && st.missing >= a.opt.FinishAfterRounds {
 			st.finished = true
-			round.Finished = append(round.Finished, ref)
+			st.finishedAt = now
+			st.finishReason = a.finishReason(st.lastFailed)
+			st.finishedAnnounced = false
+			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
 		}
-		if st.missing >= a.opt.DeleteAfterRounds {
+		// An adopted object may carry no finishedAt (written before this
+		// version) or a state that still reads running. Backfill the time and
+		// emit one repair rather than leaving a stale view for the retention
+		// window.
+		if st.finished && st.finishedAt.IsZero() {
+			st.finishedAt = now
+			st.finishedAnnounced = false
+		}
+		if st.finished && !st.finishedAnnounced {
+			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
+			round.Finished = append(round.Finished, ref)
+			st.finishedAnnounced = true
+		}
+		// Purge by wall-clock retention, not by a round count: the object is
+		// kept for the duration an operator was promised whatever the detect
+		// interval becomes. The state stays until ConfirmPurged, so a failed
+		// delete is retried by the next round.
+		if st.finished && !st.finishedAt.IsZero() &&
+			now.Sub(st.finishedAt) >= a.opt.RetainFinished {
 			round.Purged = append(round.Purged, ref)
-			delete(a.jobs, sid)
+			st.purgePending = true
 		}
 	}
 	sortRefs(round.Finished)
@@ -368,7 +465,16 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 // observe records that the job was present this round.
 func (st *jobState) observe(f *jobFacts) {
 	st.missing = 0
-	st.finished = false
+	if st.finished {
+		// The job is back. The object is reactivated by this round's view, so
+		// the finish bookkeeping goes with the previous life.
+		st.finished = false
+		st.finishedAnnounced = false
+		st.finishedAt = time.Time{}
+		st.finishReason = ""
+		st.lastFailed = false
+		st.purgePending = false
+	}
 	if f.hasStep && f.lastStepTS >= st.lastStepTS {
 		st.lastStepTS = f.lastStepTS
 		st.everStep = true
@@ -821,7 +927,6 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 
 // The closed state vocabulary. The CRD enum must list the same values.
 const (
-	stateHealthy  = "healthy"
 	stateDegraded = "degraded"
 	stateRunning  = "running"
 	stateWaiting  = "waiting"
@@ -829,6 +934,13 @@ const (
 	stateStalled  = "stalled"
 	stateFailed   = "failed"
 	stateUnknown  = "unknown"
+
+	// stateFinished is the job's final state, not merely the object's phase.
+	// It is written once, when the job has been absent long enough to be
+	// declared over, and the rest of the spec stays frozen at its last
+	// snapshot. A finished job must not keep reading "idle" or "running":
+	// those are claims about a job that is still being observed.
+	stateFinished = "finished"
 
 	// computingFloor is the median GPU utilisation above which a job is called
 	// running. Two percent: a card in an active kernel sits far above it, and a
@@ -1040,6 +1152,29 @@ func sortedKeys(set map[string]struct{}) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// finishReason names why a job was declared over. It is the one thing the
+// status can add that the frozen spec cannot: a job that failed and one that
+// simply stopped being reported are the same absence, and only the last
+// observed round can separate them.
+func (a *Aggregator) finishReason(failed bool) string {
+	if failed {
+		return "failed"
+	}
+	return "no facts for " + itoa(a.opt.FinishAfterRounds) + " rounds"
+}
+
+// hasJobFailedScene reports whether this round's scenes for a job include the
+// terminal failure. It is read from the scenes attributed to the sid, which is
+// the same attribution the view applies.
+func hasJobFailedScene(hits []*detector.Scene) bool {
+	for _, s := range hits {
+		if s != nil && s.ID == detector.SceneJobFailed {
+			return true
+		}
+	}
+	return false
 }
 
 func sortRefs(refs []Ref) {

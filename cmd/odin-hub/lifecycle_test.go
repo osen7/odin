@@ -196,3 +196,22 @@ func TestK8sStatusFeedsJobFailedDetector(t *testing.T) {
 		t.Errorf("detail = %q, want reason and exit code", detail)
 	}
 }
+
+// The job-lifecycle detectors answer questions the pod-level ones cannot: a
+// job that holds cards and computes nothing, one parked in a wait channel, and
+// one repeating a log error. Writing them is not running them.
+func TestNewDetectorsCoversJobLifecycle(t *testing.T) {
+	have := make(map[string]bool)
+	for _, d := range newDetectors() {
+		have[d.Name()] = true
+	}
+	for _, want := range []string{
+		detector.SceneJobIdle,
+		detector.SceneJobWaiting,
+		detector.SceneLogErrorStorm,
+	} {
+		if !have[want] {
+			t.Errorf("detector %q is not in the hub's list", want)
+		}
+	}
+}

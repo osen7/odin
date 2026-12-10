@@ -106,8 +106,12 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 	}
 
 	for _, ref := range round.Finished {
-		if err := r.patchPhase(ctx, ref, phaseFinished); err != nil {
+		if err := r.finish(ctx, ref); err != nil {
 			stats.Failed++
+			// The finish is level-triggered like every other write here: the
+			// aggregator must not believe it landed, or a single API error
+			// leaves the object Active forever.
+			r.agg.RetryFinish(ref.SID)
 			log.Printf("insight: job %s: marking finished: %v", ref.SID, err)
 			continue
 		}
@@ -121,6 +125,7 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 			log.Printf("insight: job %s: deleting finished object: %v", ref.SID, err)
 			continue
 		}
+		r.agg.ConfirmPurged(ref.SID)
 		stats.Deleted++
 	}
 
@@ -140,7 +145,18 @@ func (r *Reconciler) adopt(ctx context.Context) error {
 		if obj.Spec.SID == "" || obj.Name == "" {
 			continue
 		}
-		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name)
+		var finishedAt time.Time
+		if obj.Status.FinishedAt != nil {
+			finishedAt = obj.Status.FinishedAt.Time
+		} else if obj.Status.Phase == phaseFinished && !obj.Status.LastUpdate.IsZero() {
+			// Objects written before finishedAt existed still carry the write
+			// that marked them Finished in lastUpdate. Using it keeps the
+			// retention deadline honest instead of restarting the clock on
+			// every hub restart.
+			finishedAt = obj.Status.LastUpdate.Time
+		}
+		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name,
+			obj.Status.Phase, obj.Spec.State, finishedAt)
 		adopted++
 	}
 	r.adopted = true
@@ -203,6 +219,12 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string) erro
 		status["net"] = v.Net
 		status["wall"] = v.Wall
 		status["stuck"] = v.Stuck
+		// A job that came back is a new life: the previous finish's timestamp
+		// and reason must not survive into it. An explicit null removes the
+		// key in a merge patch; leaving them would make `kubectl get` show a
+		// finished time on an Active object.
+		status["finishedAt"] = nil
+		status["finishReason"] = nil
 	}
 	body, err := json.Marshal(map[string]any{"status": status})
 	if err != nil {
@@ -214,19 +236,45 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string) erro
 	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
 }
 
-// patchPhase writes only the lifecycle phase, used for the objects of jobs that
-// are gone: their spec keeps the last view, and only status moves.
-func (r *Reconciler) patchPhase(ctx context.Context, ref Ref, phase string) error {
-	body, err := json.Marshal(map[string]any{"status": map[string]any{
-		"phase":      phase,
-		"lastUpdate": r.now().UTC().Format(time.RFC3339),
-	}})
-	if err != nil {
-		return err
-	}
+// finish freezes a finished job's view and records why it ended.
+//
+// The spec is written once, and only in one field: state moves to "finished",
+// everything else stays at the last snapshot. A finished job's numbers are the
+// last thing Odin saw, and rewriting them from an empty round would replace
+// evidence with absence. After this call nothing updates the spec again; the
+// object is deleted by retention.
+//
+// The write order is spec first and status second. If the process dies between
+// them the next round re-emits the finish (finishedAnnounced is only set after
+// the whole call succeeds), so the visible outcome is the same. The reverse
+// order could leave a Finished object still claiming state=running forever,
+// because the next round would see it as already announced.
+func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
 		Namespace: ref.Namespace, Name: ref.Name,
 	}}
+	specBody, err := json.Marshal(map[string]any{
+		"spec": map[string]any{"state": stateFinished},
+	})
+	if err != nil {
+		return err
+	}
+	if err := r.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, specBody)); err != nil {
+		return err
+	}
+
+	status := map[string]any{
+		"phase":        phaseFinished,
+		"lastUpdate":   r.now().UTC().Format(time.RFC3339),
+		"finishReason": ref.Reason,
+	}
+	if !ref.FinishedAt.IsZero() {
+		status["finishedAt"] = ref.FinishedAt.UTC().Format(time.RFC3339)
+	}
+	body, err := json.Marshal(map[string]any{"status": status})
+	if err != nil {
+		return err
+	}
 	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
 }
 

@@ -819,3 +819,24 @@ func TestConfigPublishedOnThePodStillReachesTheJob(t *testing.T) {
 		t.Errorf("parallelism = %+v, want tp=2 from the pod-published config", v.Spec.Parallelism)
 	}
 }
+
+// The new lifecycle detectors report at job granularity and the view has to
+// turn their scenes into a state. A job_idle scene must read degraded, not
+// idle: the detector's opinion is what makes the state actionable, and the
+// scene ID is the only thing that carries it.
+func TestIdleSceneMakesTheViewDegraded(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{
+		utils: []float64{0, 0, 0, 0, 0, 0, 0, 0},
+		scenes: []*detector.Scene{{
+			ID:       detector.SceneJobIdle,
+			Severity: event.SeverityWarning,
+			Subject:  testSID,
+		}},
+	}))
+	if v.Spec.State != stateDegraded {
+		t.Errorf("state = %q, want degraded", v.Spec.State)
+	}
+	if !noteContains(v.Spec.Notes, "degraded by scene: "+detector.SceneJobIdle) {
+		t.Errorf("notes = %v, want the scene named", v.Spec.Notes)
+	}
+}
