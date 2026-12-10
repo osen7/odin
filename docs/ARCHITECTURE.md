@@ -1,174 +1,176 @@
 # Odin 架构
 
-本文是唯一有效的架构描述。旧的 Rust 版本文档已删除。
+训练集群的只读诊断系统。它不参与训练，只观察训练，回答两个问题：**这个作业还正常吗**，以及**不正常的话卡在哪**。
 
-## 0. 硬约束
+---
 
-四条约束是设计前提，不是优化目标。任何方案如果违反其中一条，无论效果多好都不采用。
+## 1. 两个进程，一条事实流
 
-| 约束 | 含义 | 因此**不做** |
+```
+┌─ 每个节点 ───────────────────────────────────┐
+│  odin-agent   DaemonSet, hostPID + hostNetwork │
+│  · 每 15s 扫 /proc 与 /sys                     │
+│  · 产出「事实」facts                           │
+│  · :9101/events 暴露                            │
+└──────────────────┬────────────────────────────┘
+                   │ HTTP 拉取（hub 拉，agent 不推）
+┌──────────────────▼────────────────────────────┐
+│  odin-hub     Deployment, 单副本               │
+│  · 每 30s 抓全部 agent + K8s API + DCGM        │
+│  · facts → 16 个检测器 → 场景                   │
+│  · 写 CRD                                       │
+└──────────────────┬────────────────────────────┘
+                   │
+        ┌──────────┴──────────┐
+        ▼                     ▼
+    Incident              JobInsight
+  （出事才有）         （每作业持续视图）
+```
+
+**为什么 hub 主动拉、agent 不推**
+
+节点上的 agent 不该知道集群里有谁，也不该持有 hub 的地址。拉取让 agent 保持成一个纯只读的 HTTP 服务，也让收集节奏由 hub 一处决定。agent 侧没有 K8s 客户端（这一步曾把二进制从 46 MB 降到 9 MB）。
+
+---
+
+## 2. 数据来源（四层，全部只读）
+
+| 层 | 来源 | 拿到什么 |
 |---|---|---|
-| **通用** | 框架无关（PyTorch/TF/JAX/Megatron/DeepSpeed）、硬件无关（NVIDIA/昇腾）、调度无关（K8s/Slurm/裸机） | 不依赖某个框架的内部 API；不假设集群一定是 K8s |
-| **零侵入** | 不调用 ptrace、不注入、不改用户进程、不 ioctl、不写设备 | 不用 `LD_PRELOAD`、不用 CUPTI 注入、不用 py-spy、不做 ABFT |
-| **零改动** | 用户不改代码、不改启动命令、不装 SDK、不改日志格式 | 不要求 `NCCL_DEBUG` 之类的环境变量；不要求训练脚本加载 hook |
-| **低开销** | 常开采集的单核占用按实测记录，不按估计：10s 间隔在一台 3300 进程、68% churn 的 GPU 节点上是 **3.3%**；kernel 级信号必须压缩后才能落盘 | 不常开全量 kernel trace（按 ARGUS 的量级，裸 trace 是 10MB/rank/step） |
+| **L0 内核文件系统** | `/proc/<pid>/{environ,cgroup,cmdline,fd,stat}`、`/proc/net/*`、`/sys/class/infiniband/*` | RANK、WORLD_SIZE、CUDA_VISIBLE_DEVICES、pod UID、持有的设备、通信对端、RDMA 端口状态、线程等待通道 |
+| **L1 eBPF** | kprobe `vfs_read`/`vfs_write`、`tcp_retransmit_skb` | 进程级 IO 延迟直方图（p50/p99、ops、bytes）、TCP 重传（含 10 秒单秒峰值） |
+| **L2 K8s API** | pods、ownerReferences、`nvidia.com/gpu` 申请、Events | 作业类型、调度归属、卡数、失败原因 |
+| **L3 本地日志文件** | 进程 fd 指向的文件、run 目录、`/var/log/pods/...` | 步号、步时长、token 数、hydra / driver 配置 |
 
-低开销这条最初写的是「<1% CPU/节点」，没有测过。49 分钟的实际采样把它纠正为 3.3%（10s 间隔、约 3300 个 PID、68% 的进程在扫描期间退出）；RSS 稳定在 16–18MB，没有增长。单核占用随扫描间隔近似线性变化，所以调间隔比优化扫描更直接。
+**L3 的取舍**：不依赖 Elasticsearch 与 filebeat，直接 tail 进程自己在写的文件。代价是日志行本身没有时钟，事件时间只能取「读到它的那一轮」；收益是换任何集群都能用，因为进程写的文件是 POSIX 的，ES 不是。
 
-「不调用 ptrace」和「不需要 CAP_SYS_PTRACE」是两件事，别混。代码里没有一次 ptrace 调用，但读 `/proc/<pid>/environ` 受内核的 ptrace 访问检查管辖——同 uid 或持有 `CAP_SYS_PTRACE` 才能读。训练进程跑在各自 uid 下，实测同一扫描程序 root 读到 4004 个进程、nobody 只读到 4 个。所以 agent 以 root 运行并只加三个能力：
+**唯一的外部组件是 `dcgm-exporter`**。它是 GPU 集群的底座（和 kubelet 一样），读的是 NVML。自己重写一遍 NVML 采集器会多出 XID/ECC 解码、MIG、驱动版本差异，并且每次 `nvidia-smi` 调用都是一次上下文初始化——实测 150 ms，会和训练进程争驱动锁。因此不重写，不可用时显式降级。
 
-```
-BPF + PERFMON     eBPF 加载与 perf_event_open（宿主 unprivileged_bpf_disabled=2）
-SYS_PTRACE        读其它 uid 的 /proc/<pid>/environ，不是用来 ptrace
-DAC_READ_SEARCH   同上，而且是实测补的：environ 的属主不是 root 时，VFS 在
-                  ptrace 检查之前就把读拒了。第一版只有前三个，现场 3442 个
-                  进程里 865 个读不到；加上它之后 EACCES 归零
-```
+---
 
-容器还要 `appArmorProfile: Unconfined`：containerd 默认的 CRI profile 拒绝读容器外
-进程的 environ，而这个权限组合比 privileged 窄得多。
-
-`privileged: false`、`drop: ALL` 后逐个加回、只读根文件系统、禁止提权、`/host` 只读挂载。不扰动任务的约束没有被放松，放松的只是"能读到多少"。
-
-## 1. 分层
+## 3. 身份模型（四层降级，最后一层是「不认识」）
 
 ```
-L0 采集    进程外 + 内核态 + 已有日志（见 §2 矩阵）
-L1 发现    时间序列：抖动 vs 阶跃回归                      ← 组件已实现（步源 + 检测器），尚未接线（见 §3）
-L2 归因    并行组路由 + peer 比较；CDF + W1 距离             ← 已实现
-L3 验证    候选集内主动测试/重放，把"可疑"变成"确认"          ← 未实现
-L4 事故    Scene{ID,Subject} → Key → 跨时间收敛成一个对象     ← 已实现
-L5 处置    S1..S4 分级 + 成本模型 + 动作结果回写              ← 未实现
+pod UID
+  → 调度器作业号（RAY_JOB_ID / SLURM_JOB_ID / PBS_JOBID / LSB_JOBID）
+    → cmdline + cwd（entry.sh / torchrun / *.py）
+      → 未识别：只计数，绝不猜
 ```
 
-L2/L4 有实现，L1/L3/L5 是空的。每层的论文依据见 [papers/README.md](papers/README.md)。
+**「未识别」是设计的一部分。** 集群里总有一批进程无法归属（DataLoader、临时脚本、用户的调试进程），它们被计数、被报告为未归属，但不会被安到某个作业头上。把 2127 个继承 `CUDA_VISIBLE_DEVICES` 的 pytest 进程当成 GPU 使用者，是这条规则存在的原因。
 
-## 2. 数据源矩阵
+---
 
-「侵入」一列是相对 §0 的判断：**合规** = 进程外只读；**不合规** = 需要改动或附着到用户进程。
+## 4. 事实（facts）
 
-| 源 | 采什么 | 侵入 | 开销 | 依赖 | 状态 |
-|---|---|---|---|---|---|
-| `dcgm.go` | GPU 遥测：XID、ECC、温度、时钟、显存 | 合规 | 低 | NVIDIA dcgm-exporter | 已实现 |
-| `nodeexporter.go` | 主机 CPU/内存/IO/网络 | 合规 | 低 | node-exporter | 已实现 |
-| `cadvisor.go` | 容器级资源，把"节点 98% 内存"归到具体 pod | 合规 | 低 | RBAC `nodes/proxy` | 已实现 |
-| `agent.go` + `rdma.go` + `proc.go` | RDMA 端口状态与计数（`/sys`）、训练进程状态（`/proc`） | 合规 | 极低 | hostPID | 已实现 |
-| `training_log.go` | 容器 stdout 里的 rank/step/loss | 合规 | 中 | 作业有 stdout | **实测零产出**，见 §3 |
-| `elasticsearch.go` | 训练日志（按 sid/pod + 时间窗查 ES） | 合规 | 低（有窗口和条数上限） | ES 只读账号 | 客户端已实现，尚未接线 |
-| `cupti_kernel*.go` | GPU kernel 级执行时间 | **不合规**（cgo 库必须被加载进训练进程） | 高（全开 5–30%） | CUDA/CUPTI | 未接线，按约束应降级或删除 |
-| `pkg/source/ebpf*.go`（`-tags ebpf`） | 内核态调度延迟（`sched_wakeup`→`sched_switch`），按 pid 聚合出 p50/p99/max | 合规 | 内核侧 1/16 采样，用户态固定直方图 | `CAP_BPF`+`CAP_PERFMON`、tracefs | sched 探针已实现并在真机验证（单窗口 390–575 个样本）；默认构建是 stub；块 IO 只有聚合层，无 C 探针；未接进 agent |
-| `pkg/uprobe` + `pkg/nccl` | 集合通信：符号定位、entry/exit 配对、10s 窗口的 p50/p99/call_count/interval_p50 | 合规 | 低（每窗口 128 key × 2 直方图 ≈ 225KB） | 符号未被 strip | 机制层已实现（54 个测试）；加载器在 ebpf 分支，尚未接进 agent |
-| UFM（IB 交换机） | 交换机侧端口错误、链路事件、fabric 拓扑 | 合规 | 低 | UFM REST 权限 | 待接（§4） |
-| RoCE 交换机 | 同上，以太网侧 | — | — | 待定 | 待定 |
+事实是带实体与类型的观测，是系统里唯一的数据形态：
 
-eBPF 这部分依赖 `github.com/cilium/ebpf`（Apache-2.0），生成的 `sched_bpfel.o` 与 bindings 一并入库，所以 `go build` 不需要 clang；只有 `go generate` 重新生成时才需要。默认构建（不带 `-tags ebpf`）编译进 stub，`Scrape` 返回空且不报错，`Status()` 给出明确原因——这是为了不让一个可选的采集器把整个 agent 拖崩。
-
-**为什么集合通信必须走 uprobe 而不是 `LD_PRELOAD`**：FALCON 用 preload 挂 NCCL，ARGUS 在框架里打点，两者都违反「零改动」。uprobe 附着在 `ncclAllReduce` 这类导出符号上，不重启、不改代码、不要环境变量；PyTorch/TF/JAX 只要走 NCCL 都能看见。这是零侵入条件下拿到「迭代时间 + 阶段语义」的唯一路径。
-
-## 3. 盲区（明确不承诺）
-
-写在这里，是为了它们不被误当成"已覆盖"。
-
-- **SDC（静默数据损坏）**：零侵入、零改动下无法检测，只能靠应用侧复算或 ABFT。**按计划停放**，等有思路再说。
-- **数值发散（loss/NaN）**：进程外只能从日志拿，而日志里也没有。两次实测：
-  1. `training_log.go` 头注释（2026-11-02，114 个 GPU pod）：108 个有 stdout，**没有一行匹配训练进度**——Ray 把 actor/driver 输出重定向到容器内文件，stdout 只有 `ray start --block` 的 banner；
-  2. 平台 ES（2026-12-08，最近 6 小时、22 个作业、5000 条日志）：`loss` 命中 3 条、`step` 5 条、`iteration` 0 条。日志语料被 RL 的 rollout/trajectory 输出占据，训练曲线不在里面。
-
-  结论：ES 是拿**失败行**（OOM、NCCL timeout、Ray task error）的正确位置，但它给不了迭代时间序列。L1 只能靠 uprobe 的集合通信时序，不能指望日志。
-- **RoCE 交换机侧**：待定。
-- **跨层因果**：多源同时异常时谁引起谁，现在没有因果边，只有并列证据。
-- **迭代时间（L1）：按负载分多条 provider，没有一条能覆盖全部**。
-  1. **日志（默认 provider）**：verl 每一步打印 `step:N - training/global_step:N.0 - ...`，这些行已经在 ES 里。`pkg/logsrc.ParseVerlStep` + `pkg/steplog` 把它拼成步时长。生产窗口实测：400 条含该字段的日志，**400 条解析成功、20 个作业产出步序列**。三个真实格式都覆盖了（整数/浮点 global_step、只有 step 没有 global_step、以及**必须排除的** rollout task runner）。Megatron 自己的 `iteration N/ ... elapsed time per iteration` 也已支持（当前集群没有独立 Megatron 作业，未在真实数据上验证）。
-  2. **DDP 符号**：`c10d::Reducer::prepare_for_backward` 等三个符号在 libtorch 2.5.1 上是 FUNC/GLOBAL，偏移已解析，`pkg/stepmark` 实现。对 verl 负载不适用。
-  3. **集合通信间隔**：**不成立**，理由见 `pkg/nccl/doc.go`（DDP 每 bucket 一次、Megatron 每层两次，且序列规律到无法用统计区分 1 次/step 与 25 次/step）。
-
-  覆盖率必须如实报：没有 provider 认出的作业就是**未覆盖**，不是"没问题"。`steplog.Detect` 就是用来做这件事的——拿一段日志直接问有哪些 provider 认得出，而不是假设。
-
-  当前未覆盖：没有日志约定的框架（自研训练循环）、纯 Megatron 但关掉了 iteration 日志的作业、stripped 构建且无 DDP 锚点的场景。
-
-L1 现在的准确状态是：**信号源和检测器都有了，缺接线**（agent 要产出 `step_duration_ms` 事件，hub 才能喂给 `StepTimeDetector`）。另外检测器的阈值（3× 抖动、1.5× 回归等）**还没有在任何真实步序列上校准过**——现在有真实数据了，这是下一件该做的事。
-
-## 4. 待接：UFM（IB fabric）
-
-设计草案，等拿到样例数据后定稿：
-
-- **实体**：`ibswitch:<guid>:<port>`，与主机端 RDMA 端口通过 UFM 的拓扑接口关联，这样「交换机端口出错」能落到具体节点和训练作业。
-- **事件**：`link.net`（`symbol_error` / `link_downed` / `port_rcv_errors` / `vl15_dropped` 的增量）、`error.net`（链路 down / 降速）、`config.fact`（fabric 拓扑：哪台主机挂在哪个交换机口）。
-- **采集**：优先 UFM 的事件流（Kafka/syslog），其次轮询 REST（`/ufmRest/resources/ports`）；一台 UFM 拉整个 fabric，按分钟级轮询开销可接受。
-- **凭据**：UFM 的 token 从 Secret 或环境变量注入，不写进仓库，不进日志。
-- **待确认**：UFM 版本、REST 是否开放、样例 JSON 的字段名与单位。
-
-## 5. 诊断对象
-
-`Incident` 是 Odin 唯一的输出，也是它相对论文的增量：论文都停在"定位"，没有"一个故障一个对象"。
-
-现状（`api/v1alpha1/incident_types.go`，已实现）：
-
-```go
-type Evidence struct {
-    Source string // event.source：谁报的（dcgm / node-exporter / agent）
-    Kind   string // event.event_type：报了什么（error.hw / link.net）
-    Entity string // event.entity_id：关于谁（gpu-3 / node-a）
-    TS     uint64 // 毫秒
-    Metric string // Kind 不足以区分时的具体量
-}
-
-type Coverage struct {
-    Used    []string // 由 evidence[].source 去重得到，不会与 evidence 冲突
-    Missing []string // 该用但没拿到的源——尚未实现，恒为空
-    Blind   []string // 结构上看不见的（SDC、loss）——尚未实现，恒为空
-}
+```
+rank                 = 17            pod=<uid> node=087
+gpu_device           = "nvidia3"     （设备由 fd 扫描确认，不是环境变量推断）
+user                 = "hzwen"       （HOME 的 basename，用 uid 核对属主）
+wchan_self           = "ep_poll"     （主线程等待点）
+config.cp            = 4
+config.world_size    = 32
+step_index           = 128           （只在变化时发布，时间戳即"最后一次推进"）
+step_duration_ms     = 163700
+job.framework        = "megatron+sglang+tokenflow+uni-agent+verl"
+io_read_lat_us_p99   = 650
+tcp_retransmits      = 12
 ```
 
-`Used` 是派生的，不单独维护；`Missing`/`Blind` 没有生产者，**留空而不是猜值**——一个猜出来的覆盖度比没有更坏，因为读的人分不清哪部分是测出来的。补上它们的唯一前提是先有一张"每个检测器应该看哪些源"的表。
+**事实必须自带归属**。pod 维度的事实（`config.*`、`step_index`、`job.framework`、`wchan`）在消费侧通过「pod → 作业」的映射归位；这条映射的唯一来源是 k8s-status 发布的 `pod.phase` 事实（entity 是作业，PodName 是 pod）。
 
-存储上限 `MaxEvidence = 32`，与 `deploy/crd-incident.yaml` 的 `maxItems: 32` 必须一致；超限时保留头部（检测器把主要证据排在前面），并在 `spec.detail` 里写明"kept N of M"。这两条已在真集群验证过：字段不会被 API server 静默裁掉，33 条会被拒（`Too many: 33: must have at most 32 items`）。
+> 教训：同一个 bug 出现过三次。`job.framework`、`step_index`、`config.*` 都是 pod 维度发布、作业维度消费，被静默丢弃。修法不是逐个打补丁，而是给消费侧一条按**实体形状**判断的规则（`podScoped()`），这样下一个 pod 维度的事实不会再犯。
 
-有了 `Coverage`，结论才能诚实地说：「判它是 ECC，依据 GPU 遥测 + 主机 RDMA；交换机层没接，所以不排除同时存在链路退化。」没有它，全栈数据源只是把不确定性藏起来。
+---
 
-## 5.5 作业身份
+## 5. 检测器
 
-事故对象要跨重启收敛，前提是"同一个作业"每次都得到同一个标识。这一步在 K8s
-里是免费的（pod 有 UID、平台有 `ky-sid` 标签），在裸起的环境里不是——而"兼容
-所有训练任务"意味着必须覆盖后者。
+16 个检测器消费事实，产出场景（Scene）：
 
-身份按四层解析，**命中即止，且每一层都记录来源**：
+| 类别 | 检测器 |
+|---|---|
+| 硬件 | HWFault、ECCBurst、GPUUnattributed |
+| 性能 | ThroughputMonitor、StepTime |
+| RL 专项 | RLDivergence、RLRewardSaturation、RLPhaseImbalance、RLSeqImbalance |
+| 拓扑 | RankIntegrity、PeerGraph |
+| 生命周期 | TrainingStalled、JobUnschedulable、JobStartupFailed、JobFailed |
 
-| 层 | 判据 | Entity 形式 | 验证状态 |
-|---|---|---|---|
-| 1. K8s pod | cgroup 里有 `kubepods-…-pod<uid>` | pod 名或 pod UID | 真机验证 |
-| 2. 调度器作业号 | `RAY_JOB_ID` / `SLURM_JOB_ID` / `PBS_JOBID` / `LSB_JOBID` | `<kind>:<id>`，如 `ray:02000000` | Ray 真机验证；Slurm/PBS/LSF 按公开约定实现，**未在真实集群验证** |
-| 3. 命令行 | `.sh` 入口 > `--runtime` > `.py`（相对路径按 `/proc/<pid>/cwd` 解析） | `host:<uid>:<路径>` | 真机验证 |
-| 4. 识别不出 | argv 被改写（如非 Ray 的 `ray::*`）、编译型程序、`python -c` | —— | 计入 `host_unidentified`，**不猜** |
+**判据的几条硬规则**
 
-几条由现场数据逼出来的规则：
+- **`gpu_memory_unattributed` 不用 DCGM 的 pod 标签判归属**。那个字段为空有两种含义——「真的没有 pod」和「exporter 没解析出来」——单看它区分不了。改用不等式：`该节点 pod 申请的 GPU 数 < 实际在用的卡数` 才算调度器看不见。equal 关系在「先申请后使用」的正常状态下会误报。
+- **`rank_integrity` 按作业分组，不按 pod**。世界大小是作业级数字，拿单 pod 的 rank 数去比它，会让每个 pod 都报「8 of 32」。
+- **`training_stalled` 覆盖两个方向**：曾经有步然后停住；以及从第 0 步就没动过（靠 `training_step` 计数器变化）。
+- **`GPU 空闲` 不用 `nvidia-smi` 的 util**。util 是「采样窗口内有没有 kernel 在跑」，100% 不代表在算，0% 才说明没 kernel。判「分配了但没干活」用 `SM_ACTIVE == 0 && TENSOR_ACTIVE == 0 && 功耗接近空闲基线`，并且要**连续 3 轮**。
 
-- **调度器作业号优先于路径**。Ray worker 的 argv 会被 libray 改写成
-  `ray::WorkerDict`，路径规则完全失效；而它的环境里有 `RAY_JOB_ID`。宿主作业
-  的 rank 甚至不在环境变量里，而在命令行（`--rank 16`），所以两条都要有。
-- **Entity 不含 uid**。一个 Ray 作业的 worker 可能跑在不同容器、不同 uid 下，
-  把 uid 拼进去会把一个作业拆成多个。
-- **每轮按 `(Entity, Rank)` 去重**。现场有 `timeout 4500s python … --rank 16`，
-  wrapper 与子进程落到同一 Entity、都报 rank 16；不去重会让"重复 rank"检测器
-  把父子关系误报成两个进程抢一个 rank。去重保留 PID 较大者（真正持有 socket 的
-  子进程）；跨实体的重复 rank 仍然由检测器抓到。
-- **Ray 的 `ffffffff` 是哨兵**，表示"不属于任何作业的 idle worker"，只计数
-  （`rank_nojob`）不发 rank 事实。
-- **退出 ≠ 读不到**。`/proc/<pid>` 在进程被回收前一直存在，但 mm 已释放，
-  `open(environ)` 返回 `ESRCH`。忙碌节点上一次扫描有 68% 的 PID 处于这个状态
-  （实测 3508 个里 2378 个），把它们记成 `unreadable` 会让churn看起来像权限
-  故障。两个计数器必须分开。
+---
 
-已知未覆盖：Ray 的 dashboard/monitor/autoscaler 没有 `RAY_JOB_ID`，仍以路径实体
-产出 rank 0；Slurm 的数组作业（`123[]`）与带簇前缀的 id 会按字符集判非法并丢弃
-（宁可没有，不发布可疑 id）。
+## 6. 两种输出
 
-## 6. 部署形态
+**Incident** —— 出事才有，带证据链、严重度、可恢复状态。
 
-同一份 agent，三种装法，不改代码：
+```
+gpu_memory_unattributed  critical  xj-gnode-60-128
+  gpu-0: 121.6 GiB used, pod="" namespace="" (no pod attribution)
+```
 
-- **K8s**：DaemonSet，`hostPID: true`，`privileged: false`，root + `BPF`/`PERFMON`/`SYS_PTRACE`（理由见 §0），只读挂载 `/sys`、`/proc`。
-- **Slurm**：systemd 单元，每节点一个，参数与 DaemonSet 一致。
-- **裸机**：直接跑二进制，`-sys-root /`。
+**JobInsight** —— 每个作业一个对象，每轮更新。
 
-Hub 只需要 kubeconfig 或 in-cluster 身份；写 Incident 走 API server，不监听端口。
+```
+NAME                      STACK                                            INTENT        RANKS   STEP   WALL   CARDS  GPU           STUCK         STATE
+bt-hzwen-1eacd4f2-c0cc    verl(orch) sglang(rollout) megatron(train) ...    rl-posttrain  32/32   ?/?    -      32     1.00/1.00/0   pipe_read×32  unknown
+```
+
+`STACK` 按层排列（agent → 编排 → rollout → kv → 训练），而不是一串字母序名字：一个编排器加它的可插拔后端，读的人不需要先懂生态。
+
+`INTENT` 是从技术栈推断的**推断结果**：`agentic-rl` / `rl-posttrain` / `pretrain-sft` / `inference`，栈里看不出来就是空。
+
+---
+
+## 7. 设计原则
+
+**① 零侵入**
+不 ptrace、不 LD_PRELOAD、不改用户代码、不改镜像、不要求重启。只有只读。
+
+**② 每层有界**
+每轮最多 64 进程 × 32 线程、每作业 8 个日志源、每轮 4 MiB、IO 直方图 16 桶。诊断功能不能自己变成负担。
+
+**③ 缺失必须显式**
+`-`、`unknown`、notes 写清楚缺什么。**把「看不见」显示成「健康」是这个系统最坏的失败方式**，比报错严重得多。
+
+**④ 只用证据，不猜**
+框架来自 `PYTHONPATH`、`/proc/<pid>/maps`、配置的 `model_engine`；作业类型来自 `ownerReferences`；拿不到就是 `unknown`。按名字猜（sid 里含 "verl"、pod 名解析作业名）在这套集群上已经错过两次。
+
+**⑤ 可移植**
+不依赖 VM / Thanos / ES。历史放在 CRD 里（etcd），诊断窗口是分钟级，不是周级。
+
+---
+
+## 8. 已印证的案例
+
+| 案例 | 结论 |
+|---|---|
+| 126 调度失败 | SSH 起的 eval 作业占 92 GB/卡，调度器完全看不见 |
+| 114 | 用户用 SSH 跑 Megatron，8 卡 92 GB，`user.slice` |
+| feijie4 | 卡在第 0 步 88 分钟、32 卡空转，根因 `WebSocket connection closed unexpectedly` |
+| rank_integrity 误报 | 单 pod 的 8 个 rank 比作业的 32 个，每作业 4 条 critical |
+
+---
+
+## 9. 已知缺口
+
+| 缺口 | 影响 |
+|---|---|
+| 大部分节点没有部署 agent | rank、设备、日志、IO、网络只在装了 agent 的节点上可见 |
+| 步数据依赖日志格式 | 目前认 verl trainer 行、Megatron `iteration N/M`、rollout `training_step` |
+| `dcgm-exporter` 不可用 | GPU 列全空并降级为 unknown |
+| L3 验证（事件是否真实）、L5 处置 | 未实现 |
+
+---
+
+## 10. 三个必须记住的坑
+
+1. **实体维度不一致会静默丢数据**：发布方在 pod 上、消费方在作业上，双方都不报错，结果是「功能都在、线上全空」。
+2. **按命名规范猜身份**：`bt-xxx-rc-workers-worker-62j2x-1-rcq9b` 这类带生成后缀的名字解析不出来，退化成「每 pod 一个作业」。
+3. **序列化边界吃语义**：`pkg/event` 的兼容升级把文本字段重写成枚举，`Text` 直接丢弃——单测过，因为单测不过 wire。真机 payload 才暴露。
