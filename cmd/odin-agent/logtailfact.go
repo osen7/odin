@@ -223,6 +223,14 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 			break
 		}
 	}
+	// Republished here, not where the line was read: a log that reports once a
+	// minute and a scrape that happens twice a minute would otherwise leave half
+	// the rounds with no step number at all, and the reader would show "?/?" for
+	// a job it can see perfectly well. One event per known job per round, dated
+	// when the counter last moved.
+	for _, mark := range l.stepIndex {
+		out = append(out, logtail.StepIndexEvent(mark.ctx, int(mark.value), mark.ts)...)
+	}
 	return out, l.snapshot(len(kept))
 }
 
@@ -279,9 +287,9 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 			mark, ok := l.stepIndex[key]
 			if !ok || mark.value != int64(sl.Step) {
 				mark = stepMark{value: int64(sl.Step), ts: ts}
-				l.stepIndex[key] = mark
 			}
-			*out = append(*out, logtail.StepIndexEvent(ctx, sl.Step, mark.ts)...)
+			mark.ctx = ctx
+			l.stepIndex[key] = mark
 			continue
 		}
 		// The sequence key is the entity plus whatever identity the line carries:
@@ -320,4 +328,7 @@ func (l *logTail) snapshot(sources int) tailStats {
 type stepMark struct {
 	value int64
 	ts    uint64
+	// ctx is the identity of the process the counter was read from, kept so the
+	// fact can be republished on rounds where no new line arrived.
+	ctx logtail.LineContext
 }

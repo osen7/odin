@@ -58,20 +58,18 @@ func TestLogTailRolloutStatusFacts(t *testing.T) {
 	// Published on every report, because a round's event stream is all a
 	// consumer sees: the value is the counter, the timestamp is when it last
 	// moved, and the reader subtracts to get "still for how long".
+	// One event per job per round, carrying the counter's latest value: three
+	// reports in one round is still one fact, because the reader wants the
+	// current number, not a replay.
 	idx := eventsOfMetric(events, logtail.MetricStepIndex)
-	if len(idx) != 3 {
-		t.Fatalf("step_index events = %d, want 3 (one per report): %+v", len(idx), idx)
+	if len(idx) != 1 {
+		t.Fatalf("step_index events = %d, want 1 per round: %+v", len(idx), idx)
 	}
-	if idx[0].Value.Numeric != 0 || idx[1].Value.Numeric != 0 || idx[2].Value.Numeric != 1 {
-		t.Errorf("step_index values = %v, %v, %v, want 0, 0, 1",
-			idx[0].Value.Numeric, idx[1].Value.Numeric, idx[2].Value.Numeric)
+	if idx[0].Value.Numeric != 1 {
+		t.Errorf("step_index = %v, want the last value reported (1)", idx[0].Value.Numeric)
 	}
-	// Every report in this round carries the round's clock; the interesting
-	// property is across rounds, asserted below.
-	for _, e := range idx {
-		if e.TS != 1000 {
-			t.Errorf("step_index ts = %d within the first round, want 1000", e.TS)
-		}
+	if idx[0].TS != 1000 {
+		t.Errorf("step_index ts = %d, want the round it moved in", idx[0].TS)
 	}
 	for _, e := range idx {
 		if e.PodUID != testPodUID {
