@@ -354,6 +354,7 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// a node carries thousands of processes that never print a step, and giving
 	// them a descriptor walk each is what makes a scrape expensive.
 	tailTargets := make([]tailTarget, 0, len(bindings))
+	var hostWchan []wchanTarget
 	// One account name per entity, not per process: a job runs eight ranks as
 	// the same user, and repeating the fact eight times per round is noise.
 	users := make(map[string]userFact, 8)
@@ -423,8 +424,19 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// is printed by the job's task runner, which holds no rank. Narrowing
 		// this to ranks alone is what made the STEP column empty for exactly the
 		// rollout-style jobs the column exists for.
-		if b.Rank >= 0 || b.PodUID != "" {
+		// Host-identified processes count too: a debug machine runs the same
+		// training stack with no pod and no scheduler, and excluding it left the
+		// whole node with io/tcp facts and nothing else -- no wait channel, no
+		// step. "host:" is the entity shape factEntity gives exactly those.
+		if b.Rank >= 0 || b.PodUID != "" || strings.HasPrefix(entity, "host:") {
 			tailTargets = append(tailTargets, tailTarget{binding: b, entity: entity, job: jobOf(b, entity)})
+		}
+		// A host process holds no rank, so it never enters the rank-candidate
+		// loop where the wait channel is normally collected. It is collected
+		// here and merged after that loop; without it, a debug machine's training
+		// process is visible doing IO and never visible waiting.
+		if strings.HasPrefix(entity, "host:") {
+			hostWchan = append(hostWchan, wchanTarget{binding: b, entity: entity})
 		}
 
 		if len(devTargets) < maxDevProcsPerRound {
@@ -496,6 +508,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	// round did not publish must not contribute a wait channel: a wrapper whose
 	// rank the child claimed would otherwise make one rank look like two.
 	wchanTargets := make([]wchanTarget, 0, maxWchanProcsPerRound)
+	for _, hw := range hostWchan {
+		if len(wchanTargets) >= maxWchanProcsPerRound {
+			break
+		}
+		wchanTargets = append(wchanTargets, hw)
+	}
 	for i, c := range candidates {
 		if joblessScheduler(c.binding) {
 			stats.RankNoJob++
