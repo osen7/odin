@@ -381,6 +381,17 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 		// and the job looked like it was missing a rank.
 		if !b.Accelerator && b.Rank < 0 {
 			stats.NonGPU++
+			// A process in a job pod still answers "whose job is this" even
+			// when it holds no card and claims no rank. Without this, a job
+			// whose pods are placed but idle showed a blank USER column while
+			// its owner was one cgroup read away.
+			if b.PodUID != "" && b.User != "" {
+				entity := factEntity(b)
+				if _, seen := users[entity]; !seen {
+					users[entity] = userFact{name: b.User, source: b.UserSource,
+						pid: b.PID, podName: b.PodName, podUID: b.PodUID}
+				}
+			}
 			continue
 		}
 		stats.GPUProcs++
