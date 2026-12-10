@@ -106,8 +106,8 @@ func TestObserve_MainThreadBeatsTheBusiestPoolThread(t *testing.T) {
 		t.Errorf("notes = %v, want %q", v.Spec.Notes, want)
 	}
 	// A blocked rank with busy cards is not a verdict.
-	if v.Spec.State != stateHealthy {
-		t.Errorf("state = %q, want healthy", v.Spec.State)
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running", v.Spec.State)
 	}
 }
 
@@ -201,8 +201,8 @@ func TestObserve_StuckWchanIsTheMostCommonAcrossRanks(t *testing.T) {
 	}
 	// Cards busy and none of the scene rules fired: a measured block is not a
 	// verdict on its own.
-	if v.Spec.State != stateHealthy {
-		t.Errorf("state = %q, want healthy", v.Spec.State)
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running", v.Spec.State)
 	}
 }
 
@@ -281,8 +281,8 @@ func TestObserve_IdleStreakResetsOnABusyRound(t *testing.T) {
 func TestObserve_BlockedRanksWithBusyCardsDoNotDegrade(t *testing.T) {
 	agg := New(Options{})
 	for round := 1; round <= 4; round++ {
-		if v := observeWchan(t, agg, busyCards(), blockedRanks()); v.Spec.State != stateHealthy {
-			t.Fatalf("round %d: state = %q, want healthy", round, v.Spec.State)
+		if v := observeWchan(t, agg, busyCards(), blockedRanks()); v.Spec.State != stateRunning {
+			t.Fatalf("round %d: state = %q, want running", round, v.Spec.State)
 		}
 	}
 }

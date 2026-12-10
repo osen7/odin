@@ -696,51 +696,70 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, "no step_tokens fact: WPS unavailable")
 	}
 
+	// --- the evidence -----------------------------------------------------
+	//
+	// "Computing" is the one claim the cards can settle on their own: a job
+	// whose devices report real activity is doing work whether or not it prints
+	// a step. The threshold is a fiftieth of the card, well above the sampling
+	// floor and well below a training kernel, and it is applied to the median so
+	// that one busy card among eight idle ones does not answer for the job.
+	computing := false
+	if len(utils) > 0 {
+		computing = percentile(utils, 0.50) >= computingFloor
+	}
+
 	// --- the state --------------------------------------------------------
 	//
-	// The order is the order in which the answers are worth acting on: a
-	// failed job is not "stalled" as well, and a stalled job is not merely
-	// degraded. Beyond that, "healthy" claims that the job is stepping and
-	// that Odin could see what the job's config says it should look like, so
-	// it needs both. A job whose config is missing is unknown rather than
-	// healthy even when it is stepping: rank coverage and the step budget
-	// cannot be judged without the config, and a view that reads healthy while
-	// half its inputs are absent is the one failure this whole file exists to
-	// prevent.
-	state := stateHealthy
+	// The verdict is decided by which kind of evidence exists, not by whether
+	// one particular fact arrived. The previous version asked "is there a step
+	// counter and a config" and answered "unknown" otherwise, so fifty-six of
+	// sixty-six jobs read unknown while forty-four of them had GPU data in hand
+	// -- sources were added for weeks and the verdict never moved.
+	//
+	// Precedence, highest first:
+	//
+	//   failed   something already went wrong
+	//   stalled  no progress and no compute for the stall window
+	//   running  the cards are doing work, with or without a step counter
+	//   waiting  no compute, but a named wait point explains it
+	//   degraded a scene or a rank gap says something is wrong
+	//   unknown  no evidence of any kind reached this job
+	//
+	// "healthy" is gone. It claimed both progress and full visibility, and the
+	// only thing it could ever mean here is "running and also fully observed",
+	// which the notes already say.
+	state := stateUnknown
 	switch {
 	case failedScene:
 		state = stateFailed
 	case stalled:
 		state = stateStalled
-	case idleStuck:
-		// Below failed and stalled on purpose: this rule is a lagging
-		// inference from "cards empty and ranks parked", which is weaker
-		// evidence than a job that has failed or produced no step for ten
-		// minutes. A job already known to be failed stays failed; the note
-		// above still records where its ranks were blocked.
-		state = stateDegraded
 	case len(otherScenes) > 0:
+		// A scene outranks "running": a job whose cards are busy and which has
+		// something wrong with it should read as the problem, not as the work.
 		state = stateDegraded
-		// A state without a reason is a riddle. Whatever put the job here is
-		// named, in the same words the incident uses, so the reader can go to
-		// that object instead of guessing.
 		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
+	case idleStuck:
+		state = stateDegraded
 	case expected > 0 && observed > 0 && observed != expected:
 		state = stateDegraded
 		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
 			itoa(expected)+" expected")
+	case computing:
+		state = stateRunning
+		if !f.hasStep {
+			notes = append(notes, "running: the cards are working but no step counter is "+
+				"available, so throughput cannot be measured")
+		}
+	case stuckWchan != "":
+		state = stateWaiting
+		notes = append(notes, "waiting: no compute, and ranks are parked in "+stuckWchan)
 	case expected > 0 && observed == 0:
 		// Nothing was observed. That is not the same as a job with no ranks:
-		// with no agent on its nodes we cannot see ranks at all, and calling
-		// that "0 of 32" turned every job on an unwatched node into a degraded
-		// one -- twenty-nine of them. Absence of observation is not evidence of
-		// a fault; it is evidence of no observation.
+		// with no agent on its nodes we cannot see ranks at all.
 		state = stateUnknown
 		notes = append(notes, "no rank observed: neither this job's nodes have an agent "+
 			"nor did it report any rank this round")
-	case !f.hasStep || !f.hasConfig:
-		state = stateUnknown
 	}
 
 	return View{
@@ -795,9 +814,17 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 const (
 	stateHealthy  = "healthy"
 	stateDegraded = "degraded"
+	stateRunning  = "running"
+	stateWaiting  = "waiting"
 	stateStalled  = "stalled"
 	stateFailed   = "failed"
 	stateUnknown  = "unknown"
+
+	// computingFloor is the median GPU utilisation above which a job is called
+	// running. Two percent: a card in an active kernel sits far above it, and a
+	// card waiting for a batch sits at zero, so the gap is wide enough that the
+	// exact value does not matter.
+	computingFloor = 0.02
 )
 
 // Job-type and framework vocabularies.

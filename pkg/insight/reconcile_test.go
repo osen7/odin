@@ -87,7 +87,7 @@ func TestReconcilerLifecycle(t *testing.T) {
 	if obj.Spec.SID != testSID || obj.Spec.Namespace != testNS {
 		t.Errorf("spec identity = %s/%s, want %s/%s", obj.Spec.SID, obj.Spec.Namespace, testSID, testNS)
 	}
-	if obj.Spec.State != stateHealthy {
+	if obj.Spec.State != stateRunning {
 		t.Errorf("spec.state = %q, want healthy", obj.Spec.State)
 	}
 	if obj.Status.Phase != phaseActive {
@@ -122,8 +122,8 @@ func TestReconcilerLifecycle(t *testing.T) {
 	}
 	// The last view is kept on purpose: a job that ended while degraded is
 	// worth reading afterwards, and "Finished" must not be confused with
-	// "healthy" or with "no data".
-	if obj.Spec.State != stateHealthy || obj.Spec.RanksObserved != 8 {
+	// "running" or with "no data".
+	if obj.Spec.State != stateRunning || obj.Spec.RanksObserved != 8 {
 		t.Errorf("spec was rewritten when the job ended: state=%q ranks=%d",
 			obj.Spec.State, obj.Spec.RanksObserved)
 	}

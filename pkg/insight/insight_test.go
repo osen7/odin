@@ -298,8 +298,8 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 	if spec.TCPRetrans != 0 {
 		t.Errorf("tcpRetrans = %d, want 0 (this fixture carries no retransmit fact)", spec.TCPRetrans)
 	}
-	if spec.State != stateHealthy {
-		t.Errorf("state = %q, want healthy (notes: %v)", spec.State, spec.Notes)
+	if spec.State != stateRunning {
+		t.Errorf("state = %q, want running (notes: %v)", spec.State, spec.Notes)
 	}
 	if len(spec.Notes) != 0 {
 		t.Errorf("notes = %v, want none: a healthy view has nothing missing", spec.Notes)
@@ -333,11 +333,14 @@ func TestMissingConfigIsUnknownNotHealthy(t *testing.T) {
 	if !noteContains(v.Spec.Notes, "config missing") {
 		t.Errorf("notes = %v, want one containing %q", v.Spec.Notes, "config missing")
 	}
-	if v.Spec.State != stateUnknown {
-		t.Errorf("state = %q, want unknown", v.Spec.State)
+	// Running, not healthy: the cards are working, and the reason there is no
+	// verdict beyond that is stated. The old rule answered "unknown" for want of
+	// a config even while it watched the job compute.
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running", v.Spec.State)
 	}
-	if v.Spec.State == stateHealthy {
-		t.Fatalf("a job with no config was reported healthy: %v", v.Spec.Notes)
+	if !noteContains(v.Spec.Notes, "config missing") {
+		t.Fatalf("the missing config was not stated: %v", v.Spec.Notes)
 	}
 }
 
@@ -414,8 +417,8 @@ func TestStalled(t *testing.T) {
 
 	t.Run("a step inside the threshold is not a stall", func(t *testing.T) {
 		v := single(t, observe(t, New(Options{}), roundOpts{stepAge: 9 * time.Minute}))
-		if v.Spec.State != stateHealthy {
-			t.Errorf("state = %q, want healthy at 9m of silence", v.Spec.State)
+		if v.Spec.State != stateRunning {
+			t.Errorf("state = %q, want running at 9m of silence", v.Spec.State)
 		}
 	})
 
@@ -425,8 +428,8 @@ func TestStalled(t *testing.T) {
 	t.Run("a later round with no step event", func(t *testing.T) {
 		agg := New(Options{})
 		v := single(t, observe(t, agg, roundOpts{}))
-		if v.Spec.State != stateHealthy {
-			t.Fatalf("first round: state = %q, want healthy", v.Spec.State)
+		if v.Spec.State != stateRunning {
+			t.Fatalf("first round: state = %q, want running", v.Spec.State)
 		}
 
 		later := testNow.Add(11 * time.Minute)
@@ -446,8 +449,10 @@ func TestStalled(t *testing.T) {
 func TestNoStepDataIsUnknown(t *testing.T) {
 	v := single(t, observe(t, New(Options{}), roundOpts{noSteps: true}))
 
-	if v.Spec.State != stateUnknown {
-		t.Errorf("state = %q, want unknown", v.Spec.State)
+	// The cards are working, so the job is running even with no step counter.
+	// Calling that unknown was what left fifty-six jobs without a verdict.
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running (the cards are working)", v.Spec.State)
 	}
 	if !noteContains(v.Spec.Notes, "no step data") {
 		t.Errorf("notes = %v, want %q", v.Spec.Notes, "no step data")
@@ -486,8 +491,8 @@ func TestReservedFactsStayAbsent(t *testing.T) {
 	if v.Step != "?/5000" {
 		t.Errorf("step display = %q, want ?/5000", v.Step)
 	}
-	if v.Spec.State != stateHealthy {
-		t.Errorf("state = %q, want healthy: a missing counter does not make the job unhealthy", v.Spec.State)
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running: a missing counter does not make the job unhealthy", v.Spec.State)
 	}
 }
 
@@ -593,8 +598,8 @@ func TestCardWithNoFramebuffer(t *testing.T) {
 	if v.Spec.Cards != 8 {
 		t.Errorf("cards = %d, want 8", v.Spec.Cards)
 	}
-	if v.Spec.State != stateHealthy {
-		t.Errorf("state = %q, want healthy: a note is not a verdict", v.Spec.State)
+	if v.Spec.State != stateRunning {
+		t.Errorf("state = %q, want running: a note is not a verdict", v.Spec.State)
 	}
 }
 
