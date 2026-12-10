@@ -39,6 +39,7 @@
 package insight
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,6 +50,8 @@ import (
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/jobconfig"
 	"github.com/osen7/odin/pkg/topology"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // Object lifecycle phases. They are written to .status.phase and describe the
@@ -157,15 +160,22 @@ type View struct {
 	State     string
 	Spec      v1alpha1.JobInsightSpec
 
-	// Ranks, Step, GPU, Fetch, Net and Stuck are the printer-column renderings
-	// of Spec.
+	// Ranks, Step, Util, Low, Fetch, Net and Stuck are the printer-column
+	// renderings of Spec.
 	Ranks string
 	Step  string
-	GPU   string
+	Util  string
+	Low   string
 	Fetch string
 	Net   string
 	Stuck string
 	Wall  string
+
+	// Conditions is the bounded describe layer: Scheduled, Observed and
+	// Progressing. LastTransitionTime is left zero here; the reconciler merges
+	// these into the conditions already stored on the object so a status that
+	// has not changed keeps its original transition time.
+	Conditions []metav1.Condition
 }
 
 // Ref identifies one object by name, for the lifecycle decisions that do not
@@ -268,6 +278,24 @@ type jobState struct {
 	// rounds because one round is not evidence; see stuckIdleRounds. Which
 	// channel and how many ranks are in the note, not in the counter.
 	idleStuck int
+
+	// everProgress is true once any progress telemetry has reached the job.
+	// lastProgressTS and lastProgressKind are the newest advance, and they are
+	// what the Progressing condition measures. "No telemetry" and "telemetry
+	// stopped moving" are different findings and must not share a message.
+	everProgress     bool
+	lastProgressTS   uint64
+	lastProgressKind string
+
+	// lastStepIndex is the newest step counter already counted as progress, so
+	// a fact that is re-reported without moving is not mistaken for an advance.
+	hasStepIndex  bool
+	lastStepIndex int64
+
+	// lastRollout is the newest rollout sample already counted. A sample that
+	// keeps its value is not progress; a changed one is.
+	hasRollout  bool
+	lastRollout float64
 
 	namespace string
 	name      string
@@ -478,6 +506,58 @@ func (st *jobState) observe(f *jobFacts) {
 	if f.hasStep && f.lastStepTS >= st.lastStepTS {
 		st.lastStepTS = f.lastStepTS
 		st.everStep = true
+		st.noteProgress(f.lastStepTS, progressStep)
+	}
+	// A step counter is telemetry even when no step_duration_ms sample came
+	// with it. Only a move counts: the logtail source re-reads the same line
+	// each round, and treating a re-report as progress would make a stalled
+	// job look alive forever.
+	if f.stepIndex >= 0 && f.stepIndexTS > 0 {
+		if !st.hasStepIndex {
+			st.hasStepIndex = true
+			st.lastStepIndex = f.stepIndex
+			st.noteProgress(f.stepIndexTS, progressStep)
+		} else if f.stepIndex > st.lastStepIndex {
+			st.lastStepIndex = f.stepIndex
+			st.noteProgress(f.stepIndexTS, progressStep)
+		}
+	}
+	// A rollout sample is the progress signal of a job that prints no trainer
+	// step. Its value has to change; the same number re-reported is a status
+	// line, not a generation.
+	if f.hasRollout {
+		if !st.hasRollout {
+			st.hasRollout = true
+			st.lastRollout = f.lastRollout
+			st.noteProgress(f.lastRolloutTS, progressRollout)
+		} else if f.lastRollout != st.lastRollout {
+			st.lastRollout = f.lastRollout
+			st.noteProgress(f.lastRolloutTS, progressRollout)
+		}
+	}
+}
+
+// Progress kinds. They are the word the Progressing message uses.
+const (
+	progressStep    = "step"
+	progressRollout = "rollout"
+)
+
+// noteProgress records an advance, keeping the newest one. A round can carry
+// several progress facts (two pods, a step and a rollout); the condition says
+// how long ago the job last moved, so only the newest matters.
+func (st *jobState) noteProgress(ts uint64, kind string) {
+	if ts == 0 {
+		// A fact without a usable timestamp is still telemetry, but it cannot
+		// be aged. Marking it as the last advance would turn a clock problem
+		// into "stalled for fifty years".
+		st.everProgress = true
+		return
+	}
+	st.everProgress = true
+	if ts >= st.lastProgressTS {
+		st.lastProgressTS = ts
+		st.lastProgressKind = kind
 	}
 }
 
@@ -783,14 +863,22 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	if stepTotal == 0 && f.hasConfig {
 		notes = append(notes, "config.total_steps missing: step total unknown")
 	}
-	switch {
-	case expected > 0 && observed < expected:
-		notes = append(notes, plural(expected-observed, "rank is", "ranks are")+
-			" not observed: "+itoa(observed)+" of "+itoa(expected)+" expected"+
-			missingRanksNote(f.ranks, expected))
-	case expected > 0 && observed > expected:
-		notes = append(notes, plural(observed-expected, "rank is", "ranks are")+
-			" observed beyond config.world_size="+itoa(expected)+"; the config may be stale")
+	// A rank gap is only a gap against a configured world size. When the
+	// denominator was derived from the card count, observed != expected is not
+	// evidence of a missing rank: a colocated job runs two ranks per card
+	// (64/32), and one rank per card is the assumption, not a measurement. The
+	// "*" in RANKS carries the provenance, and the Observed condition says
+	// whether ranks are visible at all.
+	if !derivedFromCards {
+		switch {
+		case expected > 0 && observed < expected:
+			notes = append(notes, plural(expected-observed, "rank is", "ranks are")+
+				" not observed: "+itoa(observed)+" of "+itoa(expected)+" expected"+
+				missingRanksNote(f.ranks, expected))
+		case expected > 0 && observed > expected:
+			notes = append(notes, plural(observed-expected, "rank is", "ranks are")+
+				" observed beyond config.world_size="+itoa(expected)+"; the config may be stale")
+		}
 	}
 	if !f.heartbeat {
 		notes = append(notes, "no job.active heartbeat this round: activity inferred from the job's other facts")
@@ -860,7 +948,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
 	case idleStuck:
 		state = stateDegraded
-	case expected > 0 && observed > 0 && observed != expected:
+	case !derivedFromCards && expected > 0 && observed > 0 && observed != expected:
 		state = stateDegraded
 		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
 			itoa(expected)+" expected")
@@ -888,6 +976,12 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		state = stateUnknown
 		notes = append(notes, "no rank observed: neither this job's nodes have an agent "+
 			"nor did it report any rank this round")
+	}
+
+	conditions := []metav1.Condition{
+		scheduledCondition(f, topo),
+		observedCondition(f, topo),
+		progressingCondition(st, now, opt.StallAfter),
 	}
 
 	return View{
@@ -928,13 +1022,15 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			State:            state,
 			Notes:            notes,
 		},
-		Ranks: ranksDisplay(observed, expected),
-		Step:  stepDisplay(stepLast, stepTotal),
-		GPU:   gpuDisplay(p50, p99, low, len(utils) > 0),
-		Wall:  wallDisplay(wall),
-		Fetch: fetchDisplay(fetchP50US, fetchP99US),
-		Net:   netDisplay(retrans, retransPeak, hasTCP),
-		Stuck: stuckDisplay(stuckWchan, stuckRanks),
+		Ranks:      ranksDisplay(observed, expected, derivedFromCards),
+		Step:       stepDisplay(stepLast, stepTotal),
+		Util:       utilDisplay(p50, p99, len(utils) > 0),
+		Low:        lowDisplay(low, len(utils) > 0),
+		Wall:       wallDisplay(wall),
+		Fetch:      fetchDisplay(fetchP50US, fetchP99US),
+		Net:        netDisplay(retrans, retransPeak, hasTCP),
+		Stuck:      stuckDisplay(stuckWchan, stuckRanks),
+		Conditions: conditions,
 	}
 }
 
@@ -963,6 +1059,152 @@ const (
 	computingFloor = 0.02
 )
 
+// Condition types and reasons. The reasons are a closed, CamelCase
+// vocabulary: a condition is a machine-readable claim as well as a sentence,
+// and a lowercase or free-form reason breaks selectors that match on it.
+const (
+	conditionScheduled   = "Scheduled"
+	conditionObserved    = "Observed"
+	conditionProgressing = "Progressing"
+
+	reasonPlaced    = "Placed"
+	reasonNotPlaced = "NotPlaced"
+	reasonNoPods    = "NoPods"
+
+	reasonAgentCovered = "AgentCovered"
+	reasonNoAgent      = "NoAgent"
+	reasonNoRanks      = "NoRanks"
+
+	reasonAdvancing   = "Advancing"
+	reasonNoTelemetry = "NoTelemetry"
+	reasonStalled     = "Stalled"
+
+	reasonNoTimestamp = "NoTimestamp"
+)
+
+// scheduledCondition answers "can the pods run?".
+//
+// True means every pod this round attributed to the job is on a node. A pod
+// counts as placed when the topology index has an accelerator placement for it
+// or when k8s-status says its PodScheduled condition is true; the second path
+// is what covers a CPU coordinator pod that holds no card.
+func scheduledCondition(f *jobFacts, topo *topology.Index) metav1.Condition {
+	placed, total, nodes := f.placementSummary(topo)
+	switch {
+	case total == 0:
+		return newCondition(conditionScheduled, metav1.ConditionUnknown,
+			reasonNoPods, "no pod of this job is known yet")
+	case placed == total:
+		return newCondition(conditionScheduled, metav1.ConditionTrue,
+			reasonPlaced, fmt.Sprintf("%d pod(s) on %d node(s)", total, len(nodes)))
+	default:
+		message := fmt.Sprintf("%d of %d pod(s) placed", placed, total)
+		if placed == 0 {
+			// The gang-scheduling sentence only makes sense when nothing is
+			// placed; a partial placement is waiting for capacity, not for the
+			// whole gang.
+			message += ": waiting for gang scheduling"
+		}
+		return newCondition(conditionScheduled, metav1.ConditionFalse,
+			reasonNotPlaced, message)
+	}
+}
+
+// observedCondition answers "can Odin see the job?".
+//
+// True is positive coverage: every node that holds the job's cards reported at
+// least one rank. False with NoAgent means no node of this job has an agent at
+// all, so ranks and logs are invisible; False with NoRanks means an agent is
+// there but ranks are still not visible. Unknown is used only when no node is
+// known yet, which is a pending job rather than a blind one.
+func observedCondition(f *jobFacts, topo *topology.Index) metav1.Condition {
+	nodes := f.observedNodes(topo)
+	if len(nodes) == 0 {
+		return newCondition(conditionObserved, metav1.ConditionUnknown,
+			reasonNoPods, "no node of this job is known yet")
+	}
+	agents, ranks := 0, 0
+	for node := range nodes {
+		if _, ok := f.agentNodes[node]; ok {
+			agents++
+		}
+		if _, ok := f.rankNodes[node]; ok {
+			ranks++
+		}
+	}
+	if ranks == len(nodes) {
+		return newCondition(conditionObserved, metav1.ConditionTrue,
+			reasonAgentCovered, fmt.Sprintf("%d of %d node(s) report ranks", ranks, len(nodes)))
+	}
+	if agents == 0 {
+		return newCondition(conditionObserved, metav1.ConditionFalse,
+			reasonNoAgent, "no node of this job has an agent, so ranks and logs are invisible")
+	}
+	return newCondition(conditionObserved, metav1.ConditionFalse,
+		reasonNoRanks, fmt.Sprintf("%d of %d node(s) report ranks", ranks, len(nodes)))
+}
+
+// progressingCondition answers "is it moving?".
+//
+// Advance is measured from the job's own step or rollout telemetry, not from
+// the mere presence of a process: a job whose cards are allocated and whose
+// ranks are parked is running and not progressing, and that is a finding.
+func progressingCondition(st *jobState, now time.Time, stallAfter time.Duration) metav1.Condition {
+	if !st.everProgress {
+		return newCondition(conditionProgressing, metav1.ConditionFalse,
+			reasonNoTelemetry, "no step or rollout fact has ever reached this job")
+	}
+	if st.lastProgressTS == 0 {
+		return newCondition(conditionProgressing, metav1.ConditionUnknown,
+			reasonNoTimestamp, "progress telemetry reached this job without a usable timestamp, so its age is unknown")
+	}
+	age := time.Duration(0)
+	if nowMS := now.UnixMilli(); nowMS > int64(st.lastProgressTS) {
+		age = time.Duration(nowMS-int64(st.lastProgressTS)) * time.Millisecond
+	}
+	if age <= stallAfter {
+		kind := st.lastProgressKind
+		if kind == "" {
+			kind = progressStep
+		}
+		return newCondition(conditionProgressing, metav1.ConditionTrue,
+			reasonAdvancing, "last "+kind+" "+shortDuration(age)+" ago")
+	}
+	return newCondition(conditionProgressing, metav1.ConditionFalse,
+		reasonStalled, "no progress for "+shortDuration(age))
+}
+
+func newCondition(typ string, status metav1.ConditionStatus, reason, message string) metav1.Condition {
+	return metav1.Condition{Type: typ, Status: status, Reason: reason, Message: message}
+}
+
+// shortDuration renders an age the way a person says it: "12s", "12m",
+// "1h5m". Duration.String would say "12m0s", which reads like a measurement
+// with a spurious second of precision.
+func shortDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	sec := int64(d.Round(time.Second) / time.Second)
+	if sec < 60 {
+		return i64toa(sec) + "s"
+	}
+	min := sec / 60
+	sec %= 60
+	if min < 60 {
+		if sec == 0 {
+			return i64toa(min) + "m"
+		}
+		return i64toa(min) + "m" + i64toa(sec) + "s"
+	}
+	hour := min / 60
+	min %= 60
+	if min == 0 {
+		return i64toa(hour) + "h"
+	}
+	return i64toa(hour) + "h" + i64toa(min) + "m"
+}
+
 // Job-type and framework vocabularies.
 const (
 	jobTypeUnknown    = "unknown"
@@ -989,14 +1231,23 @@ func jobTypeOf(kind string) string {
 	}
 }
 
-// ranksDisplay renders "31/32", or "31/?" when the config did not state a
-// world size. A dash is the honest placeholder: 31/0 would read as a vastly
-// over-provisioned job.
-func ranksDisplay(observed, expected int) string {
+// ranksDisplay renders "31/32" when the denominator came from
+// config.world_size, and "31/32*" when it was derived from the card count.
+//
+// The star is not decoration. A derived 32/32 only means "one rank per card",
+// not "every rank is present": a colocated job can legitimately report 64/32,
+// and a job with no visible agent reports 0/32 even though its cards exist.
+// "31/?" remains the answer when there is no denominator at all; 31/0 would
+// read as a vastly over-provisioned job.
+func ranksDisplay(observed, expected int, derived ...bool) string {
 	if expected <= 0 {
 		return itoa(observed) + "/?"
 	}
-	return itoa(observed) + "/" + itoa(expected)
+	out := itoa(observed) + "/" + itoa(expected)
+	if len(derived) > 0 && derived[0] {
+		out += "*"
+	}
+	return out
 }
 
 // stepDisplay renders "1200/5000", with "?" for a half that is not known.
@@ -1011,14 +1262,25 @@ func stepDisplay(last, total int64) string {
 	return l + "/" + t
 }
 
-// gpuDisplay renders "p50/p99/low" over the job's cards, or "-/-/-" when no
-// card had a utilisation sample. Zeroes would read as "every card is idle",
-// which is a measurement this cannot make.
-func gpuDisplay(p50, p99 float64, low int, hasData bool) string {
+// utilDisplay renders the two utilisation percentiles as "p50/p99", or "-/-"
+// when no card had a sample. Zeroes would read as "every card is idle", which
+// is a measurement this cannot make.
+func utilDisplay(p50, p99 float64, hasData bool) string {
 	if !hasData {
-		return "-/-/-"
+		return "-/-"
 	}
-	return ftoa(p50) + "/" + ftoa(p99) + "/" + itoa(low)
+	return ftoa(p50) + "/" + ftoa(p99)
+}
+
+// lowDisplay renders the number of cards below the job's own median threshold.
+// It is an integer, not a percentage: the question is "how many cards are
+// behind", and the answer is a count. With no utilisation sample the answer is
+// "-", not 0, because no card was observed to be busy or idle.
+func lowDisplay(low int, hasData bool) string {
+	if !hasData {
+		return "-"
+	}
+	return itoa(low)
 }
 
 // fetchDisplay renders the job's read latency as "p50/p99ms", or "-" when no

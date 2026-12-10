@@ -97,6 +97,12 @@ func TestReconcilerLifecycle(t *testing.T) {
 	if obj.Status.Ranks != "8/8" || obj.Status.Step != "1200/5000" {
 		t.Errorf("status displays = %q %q, want 8/8 1200/5000", obj.Status.Ranks, obj.Status.Step)
 	}
+	if obj.Status.Util != "0.95/0.95" || obj.Status.Low != "0" {
+		t.Errorf("status util/low = %q %q, want 0.95/0.95 0", obj.Status.Util, obj.Status.Low)
+	}
+	if len(obj.Status.Conditions) != 3 {
+		t.Errorf("status conditions = %d, want exactly 3", len(obj.Status.Conditions))
+	}
 	if obj.Status.Fetch != "-" || obj.Status.Net != "-" {
 		t.Errorf("status fetch/net = %q %q, want - - (this round carried no eBPF fact)",
 			obj.Status.Fetch, obj.Status.Net)
@@ -321,5 +327,58 @@ func TestObjectNamespaceFollowsTheJob(t *testing.T) {
 	}
 	if list.Items[0].Name != objName(testSID) {
 		t.Errorf("name = %q, want %q", list.Items[0].Name, objName(testSID))
+	}
+}
+
+// Recomputing the view every round must not make the conditions flicker:
+// LastTransitionTime belongs to the Status, not to the write. The round clock
+// moves, the message ages, and the transition time stays put.
+func TestConditionTransitionsAreStableAcrossRounds(t *testing.T) {
+	ctx := context.Background()
+	r, c := testReconciler(t, Options{})
+	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
+
+	events, topo := buildRound(roundOpts{})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+	var first v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Status.Conditions) != 3 {
+		t.Fatalf("conditions = %d, want 3", len(first.Status.Conditions))
+	}
+	times := make(map[string]time.Time, len(first.Status.Conditions))
+	for _, cond := range first.Status.Conditions {
+		if cond.LastTransitionTime.IsZero() {
+			t.Errorf("%s has no LastTransitionTime", cond.Type)
+		}
+		times[cond.Type] = cond.LastTransitionTime.Time
+	}
+
+	// A minute later, with the same facts: Progressing is still True (20s +
+	// 1m is inside the stall window), so no Status flips.
+	r.now = func() time.Time { return testNow.Add(time.Minute) }
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+	var second v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &second); err != nil {
+		t.Fatal(err)
+	}
+	for _, cond := range second.Status.Conditions {
+		before, ok := times[cond.Type]
+		if !ok {
+			t.Errorf("unexpected condition %q in the second round", cond.Type)
+			continue
+		}
+		if !cond.LastTransitionTime.Time.Equal(before) {
+			t.Errorf("%s transition time moved from %s to %s without a Status change",
+				cond.Type, before, cond.LastTransitionTime.Time)
+		}
+		if cond.Status != metav1.ConditionTrue {
+			t.Errorf("%s = %s, want True in both rounds", cond.Type, cond.Status)
+		}
 	}
 }
