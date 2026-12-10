@@ -726,10 +726,19 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		// named, in the same words the incident uses, so the reader can go to
 		// that object instead of guessing.
 		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
-	case expected > 0 && observed != expected:
+	case expected > 0 && observed > 0 && observed != expected:
 		state = stateDegraded
 		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
 			itoa(expected)+" expected")
+	case expected > 0 && observed == 0:
+		// Nothing was observed. That is not the same as a job with no ranks:
+		// with no agent on its nodes we cannot see ranks at all, and calling
+		// that "0 of 32" turned every job on an unwatched node into a degraded
+		// one -- twenty-nine of them. Absence of observation is not evidence of
+		// a fault; it is evidence of no observation.
+		state = stateUnknown
+		notes = append(notes, "no rank observed: neither this job's nodes have an agent "+
+			"nor did it report any rank this round")
 	case !f.hasStep || !f.hasConfig:
 		state = stateUnknown
 	}

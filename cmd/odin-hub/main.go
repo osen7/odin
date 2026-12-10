@@ -8,9 +8,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"log"
 	"slices"
 	"sort"
@@ -564,6 +566,14 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 		obj := sceneToIncident(ch.Scene)
 		obj.Spec.FirstTS = ch.FirstTS // when the condition started, not this tick
 		if err := k8s.Create(ctx, obj); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				// The condition came back on an object that already exists.
+				// That is one problem recurring, not a new one: reuse the
+				// object so its history stays in one place.
+				reopenIncident(ctx, k8s, obj)
+				tracker.Created(ch.Key, obj.Namespace, obj.Name)
+				return
+			}
 			// ch.Key, not obj.Name: with GenerateName the name comes from the
 			// API server, so a failed create has none to log.
 			log.Printf("create incident for %+v: %v", ch.Key, err)
@@ -611,6 +621,7 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 // Incident phases. Acknowledged is set by humans, never by Odin.
 const (
 	phaseNew      = "New"
+	phaseActive   = "New"
 	phaseResolved = "Resolved"
 )
 
@@ -713,8 +724,14 @@ func sceneToIncident(scene *detector.Scene) *v1alpha1.Incident {
 
 	incident := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: fmt.Sprintf("odin-%s-", dns1123Prefix(scene.ID)),
-			Namespace:    incidentNamespace(scene),
+			// The name is the identity: one condition, one object, for as long
+			// as the condition keeps coming back. GenerateName gave every
+			// recurrence a new object -- fifty-seven "gpu memory unattributed"
+			// records across twenty nodes in half a day, ten of them for one
+			// node -- and an operator reading that list cannot tell eleven
+			// problems from one problem eleven times.
+			Name:      incidentName(scene),
+			Namespace: incidentNamespace(scene),
 		},
 		Spec: v1alpha1.IncidentSpec{
 			Scene:     scene.ID,
@@ -825,4 +842,34 @@ func newK8sClientset(config *rest.Config) (client.Client, error) {
 		return nil, err
 	}
 	return client.New(config, client.Options{Scheme: scheme})
+}
+
+// incidentName is a deterministic object name for one condition.
+//
+// Scene plus subject, hashed so the name is stable across restarts and short
+// enough for the sixty-three character limit. Two conditions on the same scene
+// and the same subject are the same condition, and the API server's uniqueness
+// rule then makes the identity a fact rather than a convention.
+func incidentName(scene *detector.Scene) string {
+	key := incident.KeyOf(scene)
+	sum := sha256.Sum256([]byte(key.Scene + "|" + key.Subject))
+	return fmt.Sprintf("odin-%s-%x", dns1123Prefix(key.Scene), sum[:4])
+}
+
+// reopenIncident reactivates an object whose condition has come back, and
+// counts the recurrence instead of hiding it.
+func reopenIncident(ctx context.Context, k8s client.Client, want *v1alpha1.Incident) {
+	var live v1alpha1.Incident
+	if err := k8s.Get(ctx, types.NamespacedName{Namespace: want.Namespace, Name: want.Name}, &live); err != nil {
+		log.Printf("reopen incident %s/%s: %v", want.Namespace, want.Name, err)
+		return
+	}
+	live.Status.Phase = phaseActive
+	live.Status.Occurrences++
+	live.Spec.LastTS = want.Spec.LastTS
+	live.Spec.Detail = want.Spec.Detail
+	live.Spec.Severity = want.Spec.Severity
+	if err := k8s.Status().Update(ctx, &live); err != nil {
+		log.Printf("reopen incident status %s/%s: %v", want.Namespace, want.Name, err)
+	}
 }

@@ -711,8 +711,11 @@ func TestE2E(t *testing.T) {
 		if obj.Namespace != odinFallbackNamespace {
 			t.Errorf("incident namespace = %q, want %q", obj.Namespace, odinFallbackNamespace)
 		}
-		if want := "odin-rl-phase-imbalance-"; obj.GenerateName != want {
-			t.Errorf("GenerateName = %q, want %q", obj.GenerateName, want)
+		// The name is now the identity: a deterministic prefix plus a hash of
+		// the subject, so a recurrence lands on the same object instead of a
+		// new one.
+		if want := "odin-rl-phase-imbalance-"; !strings.HasPrefix(obj.Name, want) {
+			t.Errorf("Name = %q, want prefix %q", obj.Name, want)
 		}
 
 		// Recovery: the same pipeline over the healthy window produces no

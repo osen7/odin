@@ -190,6 +190,12 @@ type IncidentStatus struct {
 	// days from one that just started.
 	Observations int64 `json:"observations,omitempty"`
 
+	// Occurrences counts how many times this condition has come back after
+	// being resolved. The object is reused rather than recreated, so this is
+	// the number that separates one intermittent fault from eleven distinct
+	// ones -- a distinction the old one-object-per-occurrence could not make.
+	Occurrences int64 `json:"occurrences,omitempty"`
+
 	// LastObservedTS is the newest evidence timestamp, in ms since epoch, so a
 	// reader can tell a live condition from one Odin stopped updating because it
 	// crashed. Same unit as spec.firstTS and spec.lastTS.
