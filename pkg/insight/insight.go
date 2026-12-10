@@ -840,6 +840,14 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		state = stateFailed
 	case stalled:
 		state = stateStalled
+	case pendingStart(otherScenes, cards, len(f.pods)):
+		// A job whose pods have not been placed has nothing to observe: no node,
+		// no card, no process, no log. Calling that degraded reads like a fault
+		// in a running job, and calling it unknown reads like our own blind spot;
+		// it is neither. It is waiting for the scheduler.
+		state = statePending
+		notes = append(notes, "pending: the job's pods are not placed yet, so no "+
+			"card, process or log of it can exist")
 	case len(otherScenes) > 0:
 		// A scene outranks "running": a job whose cards are busy and which has
 		// something wrong with it should read as the problem, not as the work.
@@ -931,6 +939,7 @@ const (
 	stateRunning  = "running"
 	stateWaiting  = "waiting"
 	stateIdle     = "idle"
+	statePending  = "pending"
 	stateStalled  = "stalled"
 	stateFailed   = "failed"
 	stateUnknown  = "unknown"
@@ -1309,4 +1318,21 @@ func intentOf(set string, hasSteps bool) (string, string) {
 // formatPct renders a fraction as a percentage for the notes.
 func formatPct(v float64) string {
 	return strconv.FormatFloat(v*100, 'f', 0, 64) + "%"
+}
+
+// pendingStart reports whether the only thing wrong with a job is that it has not
+// been placed yet.
+//
+// The scheduler says so directly -- a gang that cannot fit is one scene and no
+// placement -- and every empty column then follows from it rather than from a
+// gap in what we collect. Requires cards == 0, so a job that was placed and later
+// lost its cards is not mistaken for one that never started.
+func pendingStart(scenes []string, cards, pods int) bool {
+	if cards != 0 || pods == 0 {
+		return false
+	}
+	if len(scenes) != 1 {
+		return false
+	}
+	return scenes[0] == detector.SceneJobUnschedulable
 }

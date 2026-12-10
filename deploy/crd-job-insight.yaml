@@ -222,10 +222,10 @@ spec:
                 state:
                   type: string
                   description: >-
-                    running(在算) / waiting(没在算,但知道在等什么) / idle(卡可见且闲着) /
+                    running(在算) / waiting(没在算,但知道在等什么) / idle(卡可见且闲着) / pending(还没调度上) /
                     degraded / stalled / failed / unknown(什么数据都没有) /
                     finished(作业已结束,视图冻结)
-                  enum: [running, waiting, idle, degraded, stalled, failed, unknown, finished]
+                  enum: [running, waiting, idle, pending, degraded, stalled, failed, unknown, finished]
                 notes:
                   type: array
                   description: 这份视图缺什么、状态为什么是这样。"看不见"写在这里,而不是写成健康

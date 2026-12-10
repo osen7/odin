@@ -217,5 +217,12 @@ func stuckDisplay(wchan string, ranks int) string {
 	if wchan == "" {
 		return "-"
 	}
+	// A futex wait means an idle thread pool or an uncontended lock: a healthy
+	// Python process sleeps there and a hung one does too. Printing it in the
+	// column produces a value on every row that never tells two jobs apart, so
+	// the column says nothing rather than the same thing.
+	if strings.HasPrefix(wchan, "futex") {
+		return "-"
+	}
 	return wchan + wchanCountSep + itoa(ranks)
 }
