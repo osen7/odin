@@ -80,11 +80,6 @@ func rankOfKind(kind string) int {
 	return len(kindRank)
 }
 
-// sidLabels are the keys carrying this cluster's job identity, which spans
-// every object of one submission: the RayJob, its RayCluster, and all their
-// pods. Both spellings exist and agree.
-var sidLabels = []string{"sid", "ky-sid"}
-
 // roleLabels maps pod labels to roles, in priority order. Each framework
 // publishes its own label; several are checked because versions differ.
 var roleLabels = []string{

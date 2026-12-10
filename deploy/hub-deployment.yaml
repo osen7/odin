@@ -25,29 +25,55 @@ spec:
         # 参数以 `odin-hub -h` 为准。之前这里写的 --ws-listen / --enable-operator
         # 等等在二进制里一个都不存在，Go 的 flag 包遇到未定义参数直接退出，
         # 也就是说这份清单原样部署的结果是 CrashLoopBackOff。
+        #
+        # 集群约定（sid 标签、池标签与角色、DCGM、UFM、ES）都在
+        # deploy/configmap.yaml 里，这里只传路径。文件缺失时 Hub 用内置
+        # 默认值启动，不会因为没写配置而崩溃。
         args:
+          - "-config=/etc/odin/hub.yaml"
           - "-agent-port=9101"        # 必须与 agent 的 -listen 端口一致
-          - "-dcgm-namespace=kube-system"
-          - "-dcgm-port=9400"
           - "-node-exporter-port=9100"
           - "-detect-interval=30s"
           - "-topo-interval=5m"
-          # 训练日志通路默认关闭:没有 -es-url 时 Hub 只跑 DCGM/node-exporter/agent
-          # 三条通路,不会因为缺少 ES 而启动失败。要打开,取消下面四行的注释,
-          # 并按 deploy/README.md 建一个带凭据的 Secret(凭据只走环境变量,
-          # 不走 flag——flag 会出现在 ps 和 pod spec 里)。
+          # 以下 flag 仍然保留，会覆盖 ConfigMap 里的值。只在开发和临时
+          # 调试时用；生产环境把约定写在 ConfigMap 里，否则又回到"换集群
+          # 改一堆 flag"。
+          # - "-dcgm-namespace=kube-system"
+          # - "-dcgm-port=9400"
           # - "-es-url=http://172.28.52.11:9200"
-          # - "-es-index=prod-training-job-log-v2-1-*"
-          # - "-log-window=30m"
-          # - "-log-max-docs=20000"
-        # 打开上面的 -es-url 时,再取消这段的注释:
-        # env:
-        # - name: ODIN_ES_USER
-        #   valueFrom:
-        #     secretKeyRef: {name: odin-es, key: user}
-        # - name: ODIN_ES_PASS
-        #   valueFrom:
-        #     secretKeyRef: {name: odin-es, key: password}
+          # - "-ufm-hosts-compute=10.0.0.10,10.0.0.11"
+        # 凭据只从 Secret 来，不进 ConfigMap。Secret 不存在或键缺失时，
+        # 对应的可选数据源自动保持关闭（optional: true），Hub 照常启动。
+        env:
+        - name: ODIN_ES_USER
+          valueFrom:
+            secretKeyRef:
+              name: odin-es
+              key: user
+              optional: true
+        - name: ODIN_ES_PASS
+          valueFrom:
+            secretKeyRef:
+              name: odin-es
+              key: password
+              optional: true
+        - name: ODIN_UFM_USER
+          valueFrom:
+            secretKeyRef:
+              name: odin-ufm
+              key: user
+              optional: true
+        - name: ODIN_UFM_PASS
+          valueFrom:
+            secretKeyRef:
+              name: odin-ufm
+              key: password
+              optional: true
+        volumeMounts:
+        # 整个目录挂进去，Hub 只读 /etc/odin/hub.yaml。
+        - name: hub-config
+          mountPath: /etc/odin
+          readOnly: true
         # 没有 ports：Hub 目前不监听任何端口。它抓取各个 exporter 和 agent，
         # 把结论写成 Incident CRD，输出路径是 kube-apiserver 而不是 HTTP。
         # 等 CLI/Web 需要查询接口时再加端口和 Service。
@@ -64,3 +90,10 @@ spec:
         #
         # 也没有 Service：没有端口可以暴露。原先那个 Service 指向 8080/8081
         # 两个没人监听的端口，只会把 "连不上 Hub" 变成一个要排查的幻影问题。
+      volumes:
+      # optional: ConfigMap 被删掉时启动仍然成功，Hub 用默认值跑；否则一个
+      # 缺失的配置对象会让整个 Hub 起不来，而配置本身是可选的。
+      - name: hub-config
+        configMap:
+          name: odin-hub-config
+          optional: true
