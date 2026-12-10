@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/logtail"
@@ -36,6 +37,26 @@ const (
 	// the budget is gone, which is what makes the small files cheap and the large
 	// one progressive.
 	tailBytesPerSource = logtail.DefaultMaxBytes
+
+	// maxSignatureFacts bounds how many signatures one job contributes to a
+	// round. Five is enough to name the failures an operator acts on, and small
+	// enough that a job with a long tail of warnings cannot turn one round into
+	// an unbounded event stream.
+	maxSignatureFacts = 5
+
+	// minSignatureCount is when an aggregated signature is worth publishing. A
+	// line that happened once is an incident, not a pattern; the point of the
+	// aggregation is the line that happened three thousand times, and sending
+	// every one-off would rebuild the noise the aggregation exists to remove.
+	minSignatureCount = 3
+
+	// maxSignatureJobs bounds how many jobs keep an aggregator on this node.
+	//
+	// One aggregator is at most logtail.MaxSignatures signatures, so the memory
+	// bound is 32 jobs x 32 signatures, not a function of the number of jobs the
+	// node has ever run. A job that disappears is evicted least-recently-used
+	// when the next job arrives.
+	maxSignatureJobs = 32
 )
 
 // tailTarget is one identified process whose logs this round may read: the
@@ -88,14 +109,22 @@ type tailStats struct {
 	// than a process exiting. A process that exits between the scan and the walk
 	// is churn and is counted by the round's own counters, not here.
 	Errors int64 `json:"tail_errors"`
+	// SigTotal is how many anomalous log lines the signature aggregator has
+	// folded since start, and SigDistinct how many distinct signatures are
+	// retained across the node's jobs now. They are separate numbers on
+	// purpose: SigTotal says the log is producing failures, SigDistinct says
+	// whether they are one failure repeated or a spreading problem.
+	SigTotal    int64 `json:"sig_total"`
+	SigDistinct int   `json:"sig_distinct"`
 }
 
 // String renders the counters on one line for /healthz, in the order a round
 // produces them.
 func (s tailStats) String() string {
 	return fmt.Sprintf("tail_sources=%d tail_bytes=%d tail_lines=%d tail_step_lines=%d tail_rollout_lines=%d "+
-		"tail_rotated=%d tail_dropped=%d tail_errors=%d",
-		s.Sources, s.Bytes, s.Lines, s.StepLines, s.RolloutLines, s.Rotated, s.Dropped, s.Errors)
+		"tail_rotated=%d tail_dropped=%d tail_errors=%d sig_total=%d sig_distinct=%d",
+		s.Sources, s.Bytes, s.Lines, s.StepLines, s.RolloutLines, s.Rotated, s.Dropped, s.Errors,
+		s.SigTotal, s.SigDistinct)
 }
 
 // logTail is the agent's log-file source: discovery, tailing and the step
@@ -124,10 +153,36 @@ type logTail struct {
 	// line's process: 32 rollout servers print the same trainer step.
 	stepIndex map[string]stepMark
 
+	// sigs is one signature aggregator per job, keyed by the same job identity
+	// the source cap and the step index use. sigSeq orders the map for LRU
+	// eviction; sigTotal is the cumulative count of anomalous lines, including
+	// those whose signature was evicted.
+	//
+	// The map is bounded by maxSignatureJobs. A job that disappears is not
+	// detected as such -- the agent cannot tell a finished job from one whose
+	// process is between restarts -- so the bound is enforced when a new job
+	// arrives, and the oldest job's aggregator is the one that goes.
+	sigs     map[string]*jobSignatures
+	sigSeq   uint64
+	sigTotal int64
+
 	stepLines    int64
 	rolloutLines int64
 	dropped      int64
 	walkFailed   int64
+}
+
+// jobSignatures is one job's aggregated failures and the identity the facts are
+// published under.
+//
+// ctx is the identity of the process the lines were read from. All of a pod's
+// ranks share the pod UID the fact is grouped by; the entity is whichever rank
+// last produced a line, which is enough to file the fact and avoids inventing a
+// job-level entity the rest of the agent does not know.
+type jobSignatures struct {
+	agg *logtail.Aggregator
+	ctx logtail.LineContext
+	seq uint64
 }
 
 // newLogTail returns a log source reading procRoot.
@@ -141,6 +196,7 @@ func newLogTail(node, procRoot string, fromStart bool) *logTail {
 		tailer:    &logtail.Tailer{FromStart: fromStart},
 		builder:   steplog.NewBuilder(),
 		stepIndex: make(map[string]stepMark),
+		sigs:      make(map[string]*jobSignatures, 8),
 	}
 }
 
@@ -226,6 +282,10 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 			break
 		}
 	}
+	// The aggregated failures are published after every file has been read: a
+	// job's log is often several files, and one fact per job per round is the
+	// budget; publishing from consume would multiply it by the file count.
+	out = append(out, l.signatureEvents()...)
 	// Republished here, not where the line was read: a log that reports once a
 	// minute and a scrape that happens twice a minute would otherwise leave half
 	// the rounds with no step number at all, and the reader would show "?/?" for
@@ -239,6 +299,8 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 
 // consume turns one file's lines into facts.
 func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event.Event) {
+	l.observeSignatures(ts, t, lines)
+	ctx := l.lineContext(ts, t)
 	for _, line := range lines {
 		sl, seq, ok := logtail.ParseLine(line)
 		if !ok {
@@ -248,25 +310,6 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 			continue
 		}
 		l.stepLines++
-		// No JobID: the platform's job id is not on the node, and inventing one
-		// from the entity would make two different namespaces look like one.
-		// PodUID is what the node can prove, and it is the job-scoped key the
-		// Hub's step detectors group on.
-		//
-		// Namespace stays empty by the same rule. Resolving a pod UID to a
-		// namespace needs the Kubernetes API, which this process deliberately
-		// does not have; the Hub owns that index and resolves the UID when it
-		// renders a scene. Filling the field from a guess would be worse than
-		// leaving it for the component that can prove it.
-		ctx := logtail.LineContext{
-			TS:       ts,
-			EntityID: t.entity,
-			Source:   logtail.SourceName,
-			NodeID:   l.node,
-			PodName:  t.binding.PodName,
-			PodUID:   t.binding.PodUID,
-			PID:      t.binding.PID,
-		}
 		// A RolloutServerStatus line answers "which step and how long" and
 		// nothing else. It is deliberately not fed to StepEvents: its step is
 		// reprinted once a minute and may not move at all, so two consecutive
@@ -309,12 +352,143 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 	}
 }
 
+// lineContext is the identity every fact from one process's lines carries.
+//
+// No JobID: the platform's job id is not on the node, and inventing one from the
+// entity would make two different namespaces look like one. PodUID is what the
+// node can prove, and it is the job-scoped key the Hub's detectors group on.
+// Namespace stays empty by the same rule: resolving a pod UID needs the
+// Kubernetes API, which this process deliberately does not have.
+func (l *logTail) lineContext(ts uint64, t tailTarget) logtail.LineContext {
+	return logtail.LineContext{
+		TS:       ts,
+		EntityID: t.entity,
+		Source:   logtail.SourceName,
+		NodeID:   l.node,
+		PodName:  t.binding.PodName,
+		PodUID:   t.binding.PodUID,
+		PID:      t.binding.PID,
+	}
+}
+
+// observeSignatures folds one file's lines into its job's aggregator.
+//
+// It runs before the step parser because a line that is not a step is still an
+// exception: the whole point is that the 3321 lines which never produced a step
+// were the answer.
+func (l *logTail) observeSignatures(ts uint64, t tailTarget, lines []string) {
+	if l == nil || len(lines) == 0 {
+		return
+	}
+	key := t.job
+	if key == "" {
+		key = t.entity
+	}
+	js := l.sigs[key]
+	if js == nil {
+		if len(l.sigs) >= maxSignatureJobs {
+			l.evictSignatureJob()
+		}
+		js = &jobSignatures{agg: &logtail.Aggregator{}}
+		l.sigs[key] = js
+	}
+	l.sigSeq++
+	js.seq = l.sigSeq
+	js.ctx = l.lineContext(ts, t)
+	before := js.agg.Total()
+	for _, line := range lines {
+		js.agg.Observe(ts, line)
+	}
+	l.sigTotal += js.agg.Total() - before
+}
+
+// evictSignatureJob drops the job whose aggregator has gone longest without a
+// line. It is the capacity bound, not a liveness test: a job that exited is
+// simply the next one to be old.
+func (l *logTail) evictSignatureJob() {
+	var victim string
+	var seq uint64
+	for key, js := range l.sigs {
+		if victim == "" || js.seq < seq {
+			victim, seq = key, js.seq
+		}
+	}
+	if victim != "" {
+		delete(l.sigs, victim)
+	}
+}
+
+// signatureEvents renders every tracked job's facts: at most maxSignatureFacts
+// signatures per job, each one seen at least minSignatureCount times.
+//
+// It republishes every round, like step_index, because a round's event stream is
+// the whole of what a stateless consumer sees: publishing only when a new line
+// arrives would make a failure vanish from the view that happened to scrape
+// between two occurrences. The fact carries the last sighting time, so a count
+// that stopped growing is visible as such.
+//
+// A one-off is skipped rather than sent: the fact stream is what an operator
+// reads to decide where to look, and a job with a long tail of warnings would
+// otherwise hide the failure that repeated three thousand times.
+func (l *logTail) signatureEvents() []*event.Event {
+	if l == nil || len(l.sigs) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(l.sigs))
+	for key := range l.sigs {
+		keys = append(keys, key)
+	}
+	// The map has no order, and a fact stream whose order changes between
+	// rounds is harder to diff. Oldest first is the order the lines arrived.
+	sort.Slice(keys, func(i, j int) bool { return l.sigs[keys[i]].seq < l.sigs[keys[j]].seq })
+
+	var out []*event.Event
+	for _, key := range keys {
+		js := l.sigs[key]
+		top := js.agg.Top(logtail.MaxSignatures)
+		n := 0
+		// Actionable signatures first, traceback context only to fill the slots
+		// that are left. A traceback is several lines -- header, "Original
+		// exception", the raise line, the frames -- and each is its own
+		// signature; ranked purely by count they bury the exception header that
+		// says what failed. See logtail.IsTraceContext.
+		var context []logtail.Signature
+		for _, sig := range top {
+			if sig.Count < minSignatureCount {
+				// Top is sorted by count, so every later signature is rarer.
+				break
+			}
+			if logtail.IsTraceContext(sig.Text) {
+				context = append(context, sig)
+				continue
+			}
+			out = append(out, logtail.SignatureEvent(js.ctx, sig))
+			n++
+			if n == maxSignatureFacts {
+				break
+			}
+		}
+		for _, sig := range context {
+			if n == maxSignatureFacts {
+				break
+			}
+			out = append(out, logtail.SignatureEvent(js.ctx, sig))
+			n++
+		}
+	}
+	return out
+}
+
 // snapshot renders this round's counters plus the tailer's cumulative ones.
 func (l *logTail) snapshot(sources int) tailStats {
 	if l == nil {
 		return tailStats{}
 	}
 	s := l.tailer.Stats()
+	distinct := 0
+	for _, js := range l.sigs {
+		distinct += js.agg.Distinct()
+	}
 	return tailStats{
 		Sources:      sources,
 		Bytes:        s.Bytes,
@@ -324,6 +498,8 @@ func (l *logTail) snapshot(sources int) tailStats {
 		Rotated:      s.Rotated,
 		Dropped:      l.dropped,
 		Errors:       s.Errors + l.walkFailed,
+		SigTotal:     l.sigTotal,
+		SigDistinct:  distinct,
 	}
 }
 
