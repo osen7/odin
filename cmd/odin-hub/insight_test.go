@@ -45,7 +45,7 @@ func TestRunDetectionWritesJobInsight(t *testing.T) {
 	}}}
 
 	rec := insight.NewReconciler(k8s, insight.Options{})
-	if err := runDetection(context.Background(), k8s, scrapers, nil,
+	if err := runDetection(context.Background(), k8s, scrapers, nil, nil,
 		topology.NewIndex(), incident.NewTracker(), rec); err != nil {
 		t.Fatalf("runDetection: %v", err)
 	}
