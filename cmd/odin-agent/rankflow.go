@@ -81,6 +81,10 @@ type factSource struct {
 	// it doing. The difference is that a rank binding proves identity and the
 	// log proves progress, and the second one does not need an index to exist.
 	logs *logTail
+	// procinv inventories every process on the node, including the ones with
+	// no rank and no card: a debug machine's leftover python is a fact about
+	// the machine, not about any job.
+	procinv *procInvSource
 }
 
 // newFactSource roots the reads at the host's procfs, derived from -sys-root.
@@ -98,6 +102,7 @@ func newFactSource(node, sysRoot string, tailFromStart bool) *factSource {
 		maxProcs: maxFactProcsPerRound,
 		maxPeers: maxPeersPerProc,
 		logs:     newLogTail(node, procRoot, tailFromStart),
+		procinv:  newProcInvSource(node, procRoot),
 		config:   newConfigSource(node, sysRoot),
 		vm: vmFacts{
 			users:   make(map[string]int, 8),
@@ -129,6 +134,11 @@ func procRootFor(sysRoot string) string {
 // all five, and the one that matters most — a node full of ranks the agent cannot
 // read — would be indistinguishable from an idle node.
 type factStats struct {
+	// ProcInv is the node's process inventory: what was scanned, what was kept,
+	// and how long it took. It is here rather than on the source so /healthz and
+	// /events carry it with the rest of the round.
+	ProcInv procInvStats `json:"procinv,omitempty"`
+
 	// From rankinfo.ScanWithStats: process directories seen, processes whose
 	// environ, cgroup or comm could not be read, and processes not attempted
 	// because of the package's own PID ceiling.
@@ -602,6 +612,12 @@ func (f *factSource) collect(ts uint64) ([]*event.Event, factStats) {
 	tailEvents, tailStats := f.logs.collect(ts, tailTargets)
 	stats.Tail = tailStats
 	out = append(out, tailEvents...)
+
+	// The inventory runs last: it is the widest read of the round, and nothing
+	// below depends on it.
+	invEvents, invStats := f.procinv.collect(ts)
+	stats.ProcInv = invStats
+	out = append(out, invEvents...)
 
 	out = append(out, userEvents(ts, users, f.nodeName, &stats)...)
 

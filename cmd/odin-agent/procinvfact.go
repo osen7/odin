@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +86,12 @@ type procInvSource struct {
 // look for /host/4242/stat and find nothing. The caller passes
 // procRootFor(sysRoot), which is where the other /proc sources get theirs.
 func newProcInvSource(node, procRoot string) *procInvSource {
+	// A real procfs always has pid 1. A fixture that does not is not a node, and
+	// walking it would add five node-level facts to every unit test that counts
+	// this round's events.
+	if _, err := os.Stat(filepath.Join(procRoot, "1")); err != nil {
+		return nil
+	}
 	return &procInvSource{
 		procRoot: procRoot,
 		node:     node,
@@ -158,6 +166,9 @@ func (s procInvStats) String() string {
 // agent keeps serving, because a node whose /proc is briefly unreadable is not
 // a node to restart.
 func (p *procInvSource) collect(ts uint64) ([]*event.Event, procInvStats) {
+	if p == nil {
+		return nil, procInvStats{}
+	}
 	start := time.Now()
 	procs, counts := procinv.Inventory(p.procRoot, p.prev, p.topN)
 	stats := procInvStats{

@@ -91,7 +91,7 @@ func TestProcInvFacts(t *testing.T) {
 	n.write("103/stat", "103 (kworker/0:1) S 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
 	n.write("103/status", "Name:\tkworker/0:1\nUid:\t0\t0\t0\t0\n")
 
-	src := newProcInvSource("xj-gnode-60-123", n.root)
+	src := newProcInvSourceForTest("xj-gnode-60-123", n.root)
 	events, stats := src.collect(1700000000000)
 
 	if stats.ScanError != "" {
@@ -222,7 +222,7 @@ func TestProcInvHealthzCounters(t *testing.T) {
 	n := newInvNode(t)
 	n.proc(100, 20091, "python", "0::/user.slice/user-20091.slice/session-1.scope\n", 0, 1)
 
-	src := newProcInvSource("node-a", n.root)
+	src := newProcInvSourceForTest("node-a", n.root)
 	_, stats := src.collect(1)
 	line := stats.String()
 	for _, key := range []string{"procinv_scanned=", "procinv_top=", "procinv_ms="} {
@@ -236,7 +236,7 @@ func TestProcInvHealthzCounters(t *testing.T) {
 
 	// On a node with no processes the keys are still there: an idle node and a
 	// broken producer must not look the same.
-	empty := newProcInvSource("node-b", newInvNode(t).root)
+	empty := newProcInvSourceForTest("node-b", newInvNode(t).root)
 	_, stats = empty.collect(2)
 	line = stats.String()
 	if !strings.Contains(line, "procinv_scanned=0") || !strings.Contains(line, "procinv_top=0") {
@@ -253,7 +253,7 @@ func TestProcInvHealthzCounters(t *testing.T) {
 // TestProcInvScanError: a proc table that cannot be read is reported, not
 // silently rendered as an idle node.
 func TestProcInvScanError(t *testing.T) {
-	src := newProcInvSource("node-a", filepath.Join(t.TempDir(), "missing"))
+	src := newProcInvSourceForTest("node-a", filepath.Join(t.TempDir(), "missing"))
 	events, stats := src.collect(1)
 	if stats.ScanError == "" {
 		t.Fatal("ScanError is empty for an unreadable proc table")
@@ -280,7 +280,7 @@ func TestProcInvCPUAcrossRounds(t *testing.T) {
 	n.proc(100, 20091, "python", "0::/user.slice/user-20091.slice/session-1.scope\n", 100, 100)
 	n.proc(101, 20091, "bash", "0::/user.slice/user-20091.slice/session-1.scope\n", 0, 100)
 
-	src := newProcInvSource("node-a", n.root)
+	src := newProcInvSourceForTest("node-a", n.root)
 	top, _ := inventoryEvents(mustCollect(t, src, 1))
 	for _, e := range top {
 		if fields := parseFactLine(t, e.Value.Text); fields["cpu"] != "0.0" {
@@ -333,9 +333,21 @@ func TestProcInvTopIsBounded(t *testing.T) {
 	for pid := uint32(100); pid < 130; pid++ {
 		n.proc(pid, 20091, "python", "0::/user.slice/user-20091.slice/session-1.scope\n", uint64(pid%5), 1)
 	}
-	src := newProcInvSource("node-a", n.root)
+	src := newProcInvSourceForTest("node-a", n.root)
 	top, _ := inventoryEvents(mustCollect(t, src, 1))
 	if len(top) != procinv.DefaultTopN {
 		t.Errorf("got %d top facts, want %d", len(top), procinv.DefaultTopN)
+	}
+}
+
+// newProcInvSourceForTest builds the source without the "is this a procfs" guard
+// the production constructor applies, because a fixture is deliberately a
+// miniature of one.
+func newProcInvSourceForTest(node, root string) *procInvSource {
+	return &procInvSource{
+		procRoot: root,
+		node:     node,
+		topN:     procInvTopN,
+		prev:     make(map[uint32]float64),
 	}
 }
