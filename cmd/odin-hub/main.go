@@ -53,7 +53,8 @@ var (
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
 	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
-	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished job's JobInsight object is kept before it is deleted")
+	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished JobInsight object is kept before it is deleted")
+	ckptMaxAge         = flag.Duration("ckpt-max-age", 4*time.Hour, "Report a training job whose newest checkpoint is older than this")
 	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Override sources.ufm hosts for the compute fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 	ufmHostsStorage    = flag.String("ufm-hosts-storage", "", "Override sources.ufm hosts for the storage fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
 )
@@ -299,6 +300,13 @@ func newDetectors() []detector.Detector {
 		&detector.RLRewardSaturationDetector{},
 		&detector.RLPhaseImbalanceDetector{},
 		&detector.RLSeqImbalanceDetector{},
+		// The two training-semantics detectors read the facts the node agent
+		// derives from the trainer's own lines: the per-step numerics (loss,
+		// gradient norm, learning rate, loss scale) and the checkpoint save
+		// lines. They keep per-subject history across cycles, so they are
+		// constructed once here.
+		&detector.TrainNumericsDetector{},
+		&detector.CkptStallDetector{MaxAge: *ckptMaxAge},
 		// Consumers of the agent's rank and peer facts. RankIntegrityDetector
 		// catches duplicate/drifting/missing ranks (a job that hangs rather than
 		// slows); PeerGraphDetector catches a pod that kept running but lost its

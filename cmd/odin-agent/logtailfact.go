@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/logtail"
@@ -145,6 +146,9 @@ type logTail struct {
 	root    string
 	tailer  *logtail.Tailer
 	builder *steplog.Builder
+	// ckpt joins a save's start line to its completion line. It is stateful
+	// because the two lines are separated by the save itself.
+	ckpt *logtail.CheckpointTracker
 
 	// stepIndex remembers the last step counter published per job. A rollout
 	// server prints training_step once a minute, so publishing every line would
@@ -195,6 +199,7 @@ func newLogTail(node, procRoot string, fromStart bool) *logTail {
 		root:      procRoot,
 		tailer:    &logtail.Tailer{FromStart: fromStart},
 		builder:   steplog.NewBuilder(),
+		ckpt:      &logtail.CheckpointTracker{},
 		stepIndex: make(map[string]stepMark),
 		sigs:      make(map[string]*jobSignatures, 8),
 	}
@@ -248,7 +253,10 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 		kept = append(kept, s)
 	}
 	if len(kept) == 0 {
-		return nil, l.snapshot(0)
+		// No tailable log is not a reason to skip the filesystem witness: a job
+		// whose stdout is a pipe still writes checkpoints, and that is exactly
+		// the case the filesystem side exists for.
+		return l.checkpointEvents(ts, targets), l.snapshot(0)
 	}
 
 	var out []*event.Event
@@ -286,6 +294,11 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 	// job's log is often several files, and one fact per job per round is the
 	// budget; publishing from consume would multiply it by the file count.
 	out = append(out, l.signatureEvents()...)
+	// Checkpoint age is a filesystem fact, not a log fact: a save that fails
+	// before writing its completion line leaves no line to read, and only the
+	// directory's mtime keeps aging. It is collected once per round per job,
+	// after the logs, so one job's 32 ranks do not each stat the same directory.
+	out = append(out, l.checkpointEvents(ts, targets)...)
 	// Republished here, not where the line was read: a log that reports once a
 	// minute and a scrape that happens twice a minute would otherwise leave half
 	// the rounds with no step number at all, and the reader would show "?/?" for
@@ -301,7 +314,21 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event.Event) {
 	l.observeSignatures(ts, t, lines)
 	ctx := l.lineContext(ts, t)
+	scope := t.job
+	if scope == "" {
+		scope = t.entity
+	}
 	for _, line := range lines {
+		// Checkpoint lines are not step lines, so they are consumed before the
+		// step parser and do not touch tail_step_lines. A line that is neither
+		// returns nil here and costs two failed regexp matches.
+		if facts := l.ckpt.ObserveFor(scope, line, ts); len(facts) > 0 {
+			*out = append(*out, logtail.CheckpointFactEvents(ctx, facts)...)
+			// A checkpoint line is not a training step. The "saving checkpoint
+			// at iteration N" spelling would otherwise match Generic's
+			// iteration-number fallback and be counted in tail_step_lines.
+			continue
+		}
 		sl, seq, ok := logtail.ParseLine(line)
 		if !ok {
 			// Rollout output is most of a production log and none of it is a
@@ -344,12 +371,57 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 		marker := steplog.Marker{Step: sl.Step, Process: t.entity + "/" + seq}
 		*out = append(*out, logtail.StepEvents(ctx, marker, l.builder)...)
 		*out = append(*out, logtail.TokenEvents(ctx, sl.Tokens)...)
+		*out = append(*out, logtail.TrainMetricEvents(ctx, sl.Train)...)
 		// Metrics only for a line that parsed: the ES path gets a server-side
 		// filter that keeps only metric-bearing lines, and the equivalent here is
 		// the parser. Without it every rollout line would be split into 1409
 		// fields per round for nothing.
 		*out = append(*out, logtail.MetricEvents(ctx, line)...)
 	}
+}
+
+// checkpointEvents reads each job's checkpoint directory once per round.
+//
+// The cwd is resolved per process because that is where the run directory is;
+// candidates are deduped by directory so a job's 32 ranks cost one listing, not
+// 32. A process whose cwd cannot be read is skipped silently: it is usually a
+// rank that exited between discovery and this walk, which is churn, not a
+// checkpoint fault.
+func (l *logTail) checkpointEvents(ts uint64, targets []tailTarget) []*event.Event {
+	if l == nil || len(targets) == 0 {
+		return nil
+	}
+	now := time.UnixMilli(int64(ts))
+	seenCWD := make(map[string]struct{}, 8)
+	seenDir := make(map[string]struct{}, 8)
+	var out []*event.Event
+	for _, t := range targets {
+		cwd, ok := logtail.ProcessCWD(l.root, t.binding.PID)
+		if !ok {
+			continue
+		}
+		if _, dup := seenCWD[cwd]; dup {
+			continue
+		}
+		seenCWD[cwd] = struct{}{}
+		dir, ok := logtail.FindCheckpointDir(cwd)
+		if !ok {
+			continue
+		}
+		if _, dup := seenDir[dir]; dup {
+			continue
+		}
+		seenDir[dir] = struct{}{}
+		obs, ok := logtail.ObserveCheckpointDir(dir, now)
+		if !ok {
+			continue
+		}
+		out = append(out, logtail.CheckpointEvents(l.lineContext(ts, t), obs)...)
+		if len(seenDir) >= 64 {
+			break
+		}
+	}
+	return out
 }
 
 // lineContext is the identity every fact from one process's lines carries.

@@ -1,6 +1,8 @@
 package logtail
 
 import (
+	"math"
+
 	"github.com/osen7/odin/pkg/event"
 	"github.com/osen7/odin/pkg/metrics"
 	"github.com/osen7/odin/pkg/steplog"
@@ -143,6 +145,46 @@ func StepEvents(ctx LineContext, m steplog.Marker, b *steplog.Builder) []*event.
 		out = append(out, ctx.event(MetricStepSpan, span))
 	}
 	return out
+}
+
+// TrainMetricEvents renders the numeric signals one trainer line states.
+//
+// A finite value is a normal numeric event. A NaN or an infinity is encoded as
+// text, not as float64, because the agent publishes /events as JSON and
+// encoding/json refuses to marshal a non-finite float: one NaN would otherwise
+// fail the whole node's payload, which is the opposite of "report it". The
+// detector normalizes the text back to float64 before it applies any rule, so
+// the fault the value represents is still visible; what changes is only the
+// wire spelling, and the comment on trainNumber in pkg/detector states the
+// same contract from the consumer side.
+func TrainMetricEvents(ctx LineContext, metrics []TrainMetric) []*event.Event {
+	if len(metrics) == 0 {
+		return nil
+	}
+	out := make([]*event.Event, 0, len(metrics))
+	for _, m := range metrics {
+		e := ctx.event(m.Name, m.Value)
+		if text, special := trainSpecialText(m.Value); special {
+			e.Value = event.Value{Kind: event.ValueText, Text: text}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// trainSpecialText is the JSON-safe spelling of a non-finite value. It is the
+// one place the wire format is chosen; the parser and the detector both keep
+// the float.
+func trainSpecialText(v float64) (string, bool) {
+	switch {
+	case math.IsNaN(v):
+		return "NaN", true
+	case math.IsInf(v, 1):
+		return "+Inf", true
+	case math.IsInf(v, -1):
+		return "-Inf", true
+	}
+	return "", false
 }
 
 // MetricEvents returns one event per whitelisted metric in line.
