@@ -132,8 +132,13 @@ type Value struct {
 	HWError   *HWError  `json:"hw_error,omitempty"`
 	NetError  *NetError `json:"net_error,omitempty"`
 	ProcState ProcState `json:"proc_state,omitempty"`
-	Numeric   float64   `json:"numeric,omitempty"`
-	Text      string    `json:"text,omitempty"`
+	// No omitempty. Zero is the most informative value this field ever carries
+	// -- a job stuck at step zero, a counter that has not moved, an idle
+	// device -- and omitting it made those look like "no value at all". The
+	// kind field already says whether a numeric is meant, so always writing it
+	// costs a few bytes and removes a whole class of silent absence.
+	Numeric float64 `json:"numeric"`
+	Text    string  `json:"text,omitempty"`
 }
 
 type ValueKind string
