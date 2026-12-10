@@ -13,6 +13,7 @@
 ## 架构与实现
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - 系统架构与数据流
+- [IMPLEMENTATION.md](IMPLEMENTATION.md) - 底层实现细节：每个决定背后的反例
 - [CALIBRATION.md](CALIBRATION.md) - 阈值与判据的实测依据
 - [CONFIG.md](CONFIG.md) - 集群约定配置：换集群要改哪几行
 - [WORKSPACE_ARCHITECTURE.md](WORKSPACE_ARCHITECTURE.md) - workspace 边界与职责
