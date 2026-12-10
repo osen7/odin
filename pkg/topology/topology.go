@@ -8,6 +8,7 @@ package topology
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -380,4 +381,33 @@ func (idx *Index) RemovePod(pod PodKey) {
 // Format: "gpu-3@node-a" or "npu-1@node-b"
 func DeviceID(deviceIndex int, nodeID, deviceType string) string {
 	return fmt.Sprintf("%s-%d@%s", deviceType, deviceIndex, nodeID)
+}
+
+// NodeIDs lists the nodes the index has placement for.
+//
+// Added for a consumer that needs to recognise a host name in free text -- the
+// fabric manager names hosts in its alarms -- and matching against the names the
+// cluster has is portable in a way a name pattern is not.
+func (idx *Index) NodeIDs() []string {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	seen := make(map[string]struct{}, len(idx.podDevices))
+	for _, devs := range idx.podDevices {
+		for _, dev := range devs {
+			// Device keys are "<device>@<node>"; the node is what a fabric
+			// manager names in its alarms.
+			if at := strings.LastIndex(dev, "@"); at >= 0 && at+1 < len(dev) {
+				seen[dev[at+1:]] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }

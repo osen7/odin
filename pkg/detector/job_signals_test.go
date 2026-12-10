@@ -103,9 +103,9 @@ func detailText(s *Scene) string { return strings.Join(s.Detail, "\n") }
 
 // A job that holds cards, uses none of them and does not progress must become
 // a finding on the tenth consecutive round -- not on the first, and not never.
-func TestJobIdleFiresAfterTenRounds(t *testing.T) {
+func TestJobIdleFiresAfterTwentyRounds(t *testing.T) {
 	det := &JobIdleDetector{}
-	rounds := runSignal(t, det, 10, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		return signalRound(ts, sigSID, 8, 0.001, "ep_poll×8")
 	})
 
@@ -126,12 +126,12 @@ func TestJobIdleFiresAfterTenRounds(t *testing.T) {
 	if len(s.Pods) != 8 {
 		t.Errorf("pods = %d, want 8", len(s.Pods))
 	}
-	for _, want := range []string{"8 card", "4m30s", "0.10"} {
+	for _, want := range []string{"8 card", "9m30s", "0.10"} {
 		if !strings.Contains(s.RootCause, want) {
 			t.Errorf("RootCause = %q, want it to contain %q", s.RootCause, want)
 		}
 	}
-	for _, want := range []string{"median GPU utilisation", "no step progress", "8 rank(s) wait in ep_poll"} {
+	for _, want := range []string{"peak GPU utilisation", "no step progress", "8 rank(s) wait in ep_poll"} {
 		if !strings.Contains(detailText(s), want) {
 			t.Errorf("Detail = %v, want it to contain %q", s.Detail, want)
 		}
@@ -166,9 +166,12 @@ func TestJobIdleResetsOnABusyRound(t *testing.T) {
 // run even though the cards are empty.
 func TestJobIdleResetsOnRolloutProgress(t *testing.T) {
 	det := &JobIdleDetector{}
-	rounds := runSignal(t, det, 11, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobIdleRounds+1, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
-		if i == 9 {
+		// A rollout sample moves late in the streak, which must reset it: an
+		// asynchronous pipeline that is still producing is not holding cards
+		// for nothing, however idle its cards look between phases.
+		if i == jobIdleRounds-1 {
 			evs = append(evs, &event.Event{
 				TS: ts, Kind: event.KindComputeUtil, Source: "logtail",
 				Metric: metricRolloutSample, Value: numVal(float64(i)),
@@ -177,12 +180,12 @@ func TestJobIdleResetsOnRolloutProgress(t *testing.T) {
 		}
 		return evs, topo
 	})
-	for i := 0; i < 10; i++ {
+	for i := 0; i < jobIdleRounds; i++ {
 		if len(rounds[i]) != 0 {
 			t.Fatalf("round %d reported a scene, but a rollout sample advanced at round 10", i+1)
 		}
 	}
-	if len(rounds[10]) != 0 {
+	if len(rounds[jobIdleRounds-1]) != 0 {
 		t.Errorf("round 11 reported a scene with only one round of progress behind it")
 	}
 }
@@ -227,10 +230,10 @@ func TestJobIdleResetsWhenTheJobDisappears(t *testing.T) {
 // absence of progress is an absence of facts rather than a frozen counter.
 func TestJobIdleReportsAJobWithNoStepFacts(t *testing.T) {
 	det := &JobIdleDetector{}
-	rounds := runSignal(t, det, 10, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		return signalRound(ts, sigSID, 32, 0.0001, "")
 	})
-	s := oneScene(t, rounds[9], SceneJobIdle)
+	s := oneScene(t, rounds[jobIdleRounds-1], SceneJobIdle)
 	if !strings.Contains(detailText(s), "no step fact") {
 		t.Errorf("Detail = %v, want it to say no step fact reached the job", s.Detail)
 	}
@@ -331,7 +334,7 @@ func TestLogStormFiresWithCountAndSignature(t *testing.T) {
 func TestLogStormBelowThreshold(t *testing.T) {
 	det := &LogErrorStormDetector{}
 	sig := "count=50 first=2026-12-10T03:00:00Z last=2026-12-10T03:05:00Z | transient: connection reset by peer"
-	rounds := runSignal(t, det, 10, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
 		return append(evs, signatureRound(ts, sigSID, sig)...), topo
 	})
@@ -455,7 +458,7 @@ func TestParseLogSignature(t *testing.T) {
 // A malformed summary is dropped whole; it must never produce a scene.
 func TestLogStormMalformedFactIsIgnored(t *testing.T) {
 	det := &LogErrorStormDetector{}
-	rounds := runSignal(t, det, 10, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
 		return append(evs, signatureRound(ts, sigSID, "count=oops | broken")...), topo
 	})

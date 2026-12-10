@@ -23,6 +23,10 @@ import (
 
 // Config describes one fabric's UFM deployment.
 type Config struct {
+	// NodeNames are the cluster's node names, as the hub knows them. The alarm
+	// text names hosts; matching against this list is what turns that name into
+	// a join key without hardcoding one cluster's naming scheme.
+	NodeNames []string
 	// Hosts are tried in order on every scrape, so a failed master falls
 	// through to its standby in the same round. Accepts "10.0.0.1",
 	// "https://10.0.0.1" or "https://10.0.0.1/ufm"; the REST API itself is
@@ -239,7 +243,7 @@ func (s *Source) signal(a alarm, ts time.Time) netobs.Signal {
 	text := a.text()
 
 	return netobs.Signal{
-		Node:        extractNode(text),
+		Node:        extractNode(text, s.cfg.NodeNames),
 		Device:      extractDevice(text, a.ObjectPath),
 		Kind:        classifyKind(counter, text),
 		Severity:    classifySeverity(a.Severity),
@@ -250,4 +254,19 @@ func (s *Source) signal(a alarm, ts time.Time) netobs.Signal {
 		Source:      "ufm",
 		TS:          ts,
 	}
+}
+
+// SetNodeNames tells the source which node names this cluster uses.
+//
+// The hub knows them from its own topology read, imports them into the selector
+// against which every alarm's host name is matched. It is a setter rather than a
+// constructor argument because the names are only known after the first
+// Kubernetes read, which happens after this source is built.
+func (s *Source) SetNodeNames(names []string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cfg.NodeNames = names
+	s.mu.Unlock()
 }

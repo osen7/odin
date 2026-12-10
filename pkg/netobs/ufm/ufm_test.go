@@ -202,7 +202,7 @@ func TestExtractNode(t *testing.T) {
 		{"Computer: r-ufm77 / mlx5_0", ""},
 	}
 	for _, tc := range cases {
-		if got := extractNode(tc.text); got != tc.want {
+		if got := extractNode(tc.text, nil); got != tc.want {
 			t.Errorf("extractNode(%q) = %q, want %q", tc.text, got, tc.want)
 		}
 	}

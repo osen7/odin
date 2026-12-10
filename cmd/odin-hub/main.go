@@ -380,6 +380,11 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 		if !p.Available() {
 			continue
 		}
+		// A fabric witness names hosts; the cluster's own node list is what
+		// turns that name into a join key, and it is portable by construction.
+		if nn, ok := p.(interface{ SetNodeNames([]string) }); ok && topo != nil {
+			nn.SetNodeNames(topo.NodeIDs())
+		}
 		signals, err := p.Collect()
 		if err != nil {
 			log.Printf("%s scrape: %s", p.Name(), summariseScrapeError(err))

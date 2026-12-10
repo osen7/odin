@@ -116,12 +116,37 @@ func containsAny(s string, subs ...string) bool {
 	return false
 }
 
-// nodeRE matches this cluster's compute-node names. Only nodes are named this
-// way: a switch is "Leaf1-A01-13" and the UFM server itself is "r-ufm77", so a
-// match is a real join key for a job and everything else is left empty.
+// nodeRE is a fallback for callers that supply no node list. A hardcoded name
+// pattern works on exactly one cluster: the next one names its nodes something
+// else, and every alarm would arrive with an empty Node and no join to a job.
+// The hub knows its node names, so the list is the mechanism and this pattern is
+// only what happens without one.
 var nodeRE = regexp.MustCompile(`(?i)\bxj-gnode-60-\d+\b`)
 
-func extractNode(text string) string {
+// extractNode finds a known node name in the alarm text.
+//
+// Matching against the names the cluster actually has is both more portable and
+// more precise than a pattern: a switch called "xj-gnode-60-something" would
+// match a regex and cannot match a node list, and a cluster whose nodes are
+// "gpu-a-01" needs no code change at all.
+func extractNode(text string, nodes []string) string {
+	best := ""
+	for _, n := range nodes {
+		if n == "" {
+			continue
+		}
+		if !strings.Contains(text, n) {
+			continue
+		}
+		// Prefer the longest match: a cluster with "node-1" and "node-10" must
+		// not resolve node-10's alarms to node-1.
+		if len(n) > len(best) {
+			best = n
+		}
+	}
+	if best != "" {
+		return best
+	}
 	return nodeRE.FindString(text)
 }
 

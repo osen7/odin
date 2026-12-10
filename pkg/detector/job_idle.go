@@ -10,7 +10,7 @@ import (
 
 // Idle-job detection: a job that holds cards and is not using them.
 //
-// The view already says idle when a job's median utilisation is below two
+// The view already says idle when a job's peak utilisation is below two
 // percent. That state is honest and silent: a job holding 32 H200s for two
 // hours produces no Incident, because no detector has an opinion about a job
 // that is merely not computing. This detector supplies the opinion, under the
@@ -61,12 +61,19 @@ const (
 	// is not progressing.
 	SceneJobIdle = "job_idle"
 
+	// Twenty rounds, not ten. Ten was measured in the field and reported a job
+	// that had finished one rollout phase and was waiting for the next: six
+	// minutes of an asynchronous pipeline look exactly like a job that is
+	// holding cards for nothing. Ten minutes is longer than any phase boundary
+	// seen on this platform and still shorter than the time it takes to notice
+	// that thirty-two cards are being wasted.
+	//
 	// jobIdleRounds is how many consecutive rounds of idle cards without
 	// progress make the finding. Ten rounds is five minutes at the hub's
 	// thirty-second interval: longer than any checkpoint or phase boundary
 	// observed on this cluster, and short enough that an operator hears about
 	// a hung job while the GPUs are still worth reclaiming.
-	jobIdleRounds = 10
+	jobIdleRounds = 20
 
 	// jobIdleStateRounds is how long a job's detector state survives after the
 	// job disappears. It is longer than the scene's own confirm window so a
@@ -180,10 +187,10 @@ func idleScene(sid string, j *jobSignal, st *jobIdleState, roundTS uint64) *Scen
 		Severity: event.SeverityWarning,
 		Subject:  sid,
 		RootCause: fmt.Sprintf(
-			"%s holds %d card(s) idle for %s (median utilisation %s%%), no step progress in %d rounds",
+			"%s holds %d card(s) idle for %s (peak utilisation %s%%), no step progress in %d rounds",
 			jobLabel(sid), st.cards, idleFor.Round(time.Second), pct(st.p50), st.lowStreak),
 		Detail: []string{
-			fmt.Sprintf("%d card(s) held; median GPU utilisation %s%% for %d consecutive rounds (threshold %.0f%%)",
+			fmt.Sprintf("%d card(s) held; peak GPU utilisation %s%% for %d consecutive rounds (threshold %.0f%%)",
 				st.cards, pct(st.p50), st.lowStreak, jobGPUFloor*100),
 			progressNote(st.progressBaseline, st.lowStreak),
 		},
