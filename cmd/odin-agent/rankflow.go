@@ -13,6 +13,7 @@ import (
 	"github.com/osen7/odin/pkg/flow"
 	"github.com/osen7/odin/pkg/hostjob"
 	"github.com/osen7/odin/pkg/jobconfig"
+	"github.com/osen7/odin/pkg/netobs/host"
 	"github.com/osen7/odin/pkg/rankinfo"
 )
 
@@ -276,6 +277,12 @@ type factStats struct {
 	// are what tell "no ranked process on this node" (procs=0) from "ranked
 	// processes the /proc walk could not read" (procs=8, read_failed=256).
 	Wchan wchanStats `json:"wchan"`
+
+	// Net is the host-side network read: how many signals the witnesses on this
+	// node produced, how many of them could speak, and what they failed to read.
+	// It is in this struct for the same reason as the tail and the wait channel
+	// -- "this node has ports and net_sources=0" has to be visible on one line.
+	Net host.Round `json:"net"`
 }
 
 // String renders the counters on one line for /healthz.
@@ -307,7 +314,8 @@ func (s factStats) String() string {
 	// pids=400 says the log read is not finding anything, which is a different
 	// fault from tail_sources=0 on an idle node, and wchan_threads=0 next to
 	// wchan_procs=8 says the threads were read but none was asleep.
-	return line + " " + s.Wchan.String() + " " + s.Config.String() + " " + s.Tail.String()
+	return line + " " + s.Wchan.String() + " " + s.Config.String() + " " + s.Tail.String() +
+		" " + netHealthLine(s.Net)
 }
 
 // collect runs one round.
