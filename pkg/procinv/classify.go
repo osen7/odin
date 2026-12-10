@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/osen7/odin/pkg/hostjob"
 )
@@ -26,6 +30,22 @@ const (
 	// hostjob's own guard; the value is repeated rather than imported so this
 	// package does not depend on rankinfo for a constant.
 	maxSchedulerIDLen = 128
+
+	// minContainerIDLen is the shortest container id this package will accept.
+	// Every runtime writes a full 64-hex id, so a 12-hex floor accepts what
+	// they produce and rejects the short names systemd uses for units
+	// ("docker.service", "containerd.service") -- which are the runtimes'
+	// daemons, not containers.
+	minContainerIDLen = 12
+
+	// maxPathLen bounds a run root or an executable name before it is
+	// published as an entity. Linux's PATH_MAX is 4096; anything at or past it
+	// cannot name a real file.
+	maxPathLen = 4096
+
+	// maxExeNameLen bounds the executable basename this package accepts as a
+	// last-resort identity.
+	maxExeNameLen = 128
 )
 
 // The environment keys this package reads. They are byte slices so the scan
@@ -52,6 +72,12 @@ type cgroupInfo struct {
 	// be reclassified as a user's host process.
 	inKubepods bool
 
+	// containerID is the plain (non-Kubernetes) container the process is in:
+	// docker, CRI-O, podman/libpod or containerd, empty when the cgroup names
+	// none. It is the runtime's own id for the container, and it is the unit
+	// that groups the processes of one container together -- see classify.
+	containerID string
+
 	// uid is the uid from a systemd user-<uid>.slice segment, or -1. It is the
 	// fallback for a kernel that hides /proc/<pid>/status.
 	uid int
@@ -75,12 +101,41 @@ var cgroupPodPrefixes = [][]byte{
 	[]byte("pod"),
 }
 
-// parseCgroup pulls the pod UID and the fallback uid out of a cgroup file.
+// containerPrefixes are the systemd scope names the container runtimes write
+// for a container: "docker-<id>.scope", "crio-<id>.scope" (with a conmon
+// companion scope "crio-conmon-<id>.scope" that belongs to the same container),
+// "libpod-<id>.scope" for podman and "containerd-<id>.scope". Longest first so
+// "crio-conmon-" is not read as "crio-" with a bogus id.
+var containerPrefixes = [][]byte{
+	[]byte("crio-conmon-"),
+	[]byte("containerd-"),
+	[]byte("docker-"),
+	[]byte("libpod-"),
+	[]byte("crio-"),
+}
+
+// containerRuntimes are the cgroupfs directory names that hold containers
+// instead of systemd scopes, for a node whose runtime does not use the systemd
+// driver: "/docker/<id>", "/libpod-<id>" and so on.
+var containerRuntimes = [...][]byte{
+	[]byte("docker"),
+	[]byte("crio"),
+	[]byte("libpod"),
+	[]byte("containerd"),
+}
+
+// parseCgroup pulls the pod UID, the container id and the fallback uid out of a
+// cgroup file.
 //
 // cgroup v2 has one line, "0::/kubepods.slice/..."; cgroup v1 has one line per
 // controller, "11:devices:/kubepods/...". Splitting on the first two colons
 // leaves the path intact in both forms. A path that never mentions kubepods is
 // a host process, and yields an empty pod and no guess.
+//
+// A path under kubepods is only ever read for a pod: a Kubernetes pod's
+// container scope ("cri-containerd-<id>.scope") is the pod's business, and its
+// id must not be mistaken for a plain container's. Everything else is read for
+// a container id.
 func parseCgroup(raw []byte) cgroupInfo {
 	out := cgroupInfo{uid: -1}
 	for len(raw) > 0 {
@@ -90,37 +145,53 @@ func parseCgroup(raw []byte) cgroupInfo {
 		} else {
 			line, raw = raw, nil
 		}
-		rest, ok := pathOfCgroupLine(line)
+		path, ok := pathOfCgroupLine(line)
 		if !ok {
 			continue
 		}
 		if out.uid < 0 {
-			out.uid = userUIDFromPath(rest)
+			out.uid = userUIDFromPath(path)
 		}
-		if !bytes.Contains(rest, kubepodsPath) {
-			continue
+		inKubepods := bytes.Contains(path, kubepodsPath)
+		if inKubepods {
+			out.inKubepods = true
 		}
-		out.inKubepods = true
-		if out.podUID != "" {
-			continue
-		}
-		for len(rest) > 0 {
-			var seg []byte
-			if i := bytes.IndexAny(rest, "/:"); i >= 0 {
-				seg, rest = rest[:i], rest[i+1:]
-			} else {
-				seg, rest = rest, nil
-			}
+
+		var prev []byte
+		for len(path) > 0 {
+			seg, rest := nextSegment(path)
+			path = rest
 			if len(seg) == 0 {
 				continue
 			}
-			if uid, ok := podUIDFromSegment(seg); ok {
-				out.podUID = uid
-				break
+			switch {
+			case inKubepods:
+				if out.podUID == "" {
+					if uid, ok := podUIDFromSegment(seg); ok {
+						out.podUID = uid
+					}
+				}
+			case out.containerID == "":
+				if id, ok := containerIDFromSegment(seg); ok {
+					out.containerID = id
+				} else if isContainerRuntimeSegment(prev) && isHexID(seg) {
+					// The cgroupfs spelling: "/docker/<id>".
+					out.containerID = string(seg)
+				}
 			}
+			prev = seg
 		}
 	}
 	return out
+}
+
+// nextSegment splits off the first segment of a cgroup path. Segments are
+// separated by '/' (cgroupfs) or ':' (some systemd escapes).
+func nextSegment(path []byte) (seg, rest []byte) {
+	if i := bytes.IndexAny(path, "/:"); i >= 0 {
+		return path[:i], path[i+1:]
+	}
+	return path, nil
 }
 
 // pathOfCgroupLine returns the path of one "hierarchy:controllers:path" line.
@@ -135,6 +206,51 @@ func pathOfCgroupLine(line []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return rest[j+1:], true
+}
+
+// containerIDFromSegment extracts a container id from one cgroup segment.
+//
+// The container runtimes that are not Kubernetes write their containers into
+// systemd scopes named "<runtime>-<id>.scope". The id is required to be hex and
+// at least minContainerIDLen long, which is what keeps the runtime's *daemon*
+// out: "/system.slice/docker.service" and
+// "/system.slice/containerd.service" are the daemons, not containers, and carry
+// no id.
+func containerIDFromSegment(seg []byte) (string, bool) {
+	seg = bytes.TrimSuffix(seg, []byte(".scope"))
+	seg = bytes.TrimSuffix(seg, []byte(".slice"))
+	for _, prefix := range containerPrefixes {
+		rest, ok := bytes.CutPrefix(seg, prefix)
+		if ok && isHexID(rest) {
+			return string(rest), true
+		}
+	}
+	return "", false
+}
+
+// isContainerRuntimeSegment reports whether seg is a cgroupfs runtime directory
+// whose child would be a container id ("/docker/<id>").
+func isContainerRuntimeSegment(seg []byte) bool {
+	for _, r := range containerRuntimes {
+		if bytes.Equal(seg, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHexID reports whether b is a container id: hexadecimal, and long enough that
+// it cannot be a unit name.
+func isHexID(b []byte) bool {
+	if len(b) < minContainerIDLen {
+		return false
+	}
+	for _, c := range b {
+		if !isHexByte(c) {
+			return false
+		}
+	}
+	return true
 }
 
 // podUIDFromSegment extracts the UID from one cgroup path segment.
@@ -199,10 +315,9 @@ func normalizePodUID(uid []byte) string {
 func userUIDFromPath(path []byte) int {
 	for len(path) > 0 {
 		var seg []byte
-		if i := bytes.IndexAny(path, "/:"); i >= 0 {
-			seg, path = path[:i], path[i+1:]
-		} else {
-			seg, path = path, nil
+		seg, path = nextSegment(path)
+		if len(seg) == 0 {
+			continue
 		}
 		seg = bytes.TrimSuffix(seg, []byte(".slice"))
 		rest, ok := bytes.CutPrefix(seg, []byte("user-"))
@@ -328,25 +443,33 @@ func validSchedulerID(id string) bool {
 //  2. Without a pod, RANK or a scheduler job id means the process was still
 //     started by a job system: torchrun exports RANK, Ray and Slurm export
 //     their ids. It is a job that happens to run outside Kubernetes (a debug
-//     node), and it outranks the account-based rules below because a training
-//     launcher can run as root.
-//  3. Then the account decides. A uid at or above systemUIDMax outside
+//     node), and it outranks every rule below because a training launcher can
+//     run as root.
+//  3. A plain container -- docker, CRI-O, podman or containerd, outside
+//     kubepods -- is a host process whatever its uid. A "docker run" vllm
+//     server runs as root inside its container, and reading that uid as "the
+//     system" hides the largest thing on the machine behind a daemon count.
+//     The uid rules below are about *accounts*, and a container's root is not
+//     the node's root. Its entity is the container's own id.
+//  4. Then the account decides. A uid at or above systemUIDMax outside
 //     kubepods is a person: class host, with the identity hostjob derives from
-//     the command line when it can derive one.
-//  4. Anything below that is the system: uid 0, or a daemon's reserved uid.
-//  5. Everything else is unidentified: a process in kubepods whose path names
+//     the command line when it can derive one, and a coarse identity from the
+//     working directory when it cannot.
+//  5. Anything below that is the system: uid 0, or a daemon's reserved uid.
+//  6. Everything else is unidentified: a process in kubepods whose path names
 //     no pod UID, or one whose uid could not be read at all.
 //
 // The second half of rule 2 -- "under an entity this round already identified"
 // -- is not decided here. The identities this package can name are the ones the
-// kernel states: a pod UID, a scheduler job id, a path on the command line.
-// Knowing that a process sits under an entity the *agent* identified needs that
-// round's rank and host bindings, which is a caller-side join; the parent chain
-// is the alternative, and on the measured debug node it would name only the
-// multiprocessing children of an already-named script while risking the
-// attribution of a job's helper processes to the job. A process that neither
-// its cgroup nor its own environment names is therefore a host process, which
-// is where the caller can still see it -- by pid, account, CPU and memory.
+// kernel states: a pod UID, a container id, a scheduler job id, a path on the
+// command line. Knowing that a process sits under an entity the *agent*
+// identified needs that round's rank and host bindings, which is a caller-side
+// join; the parent chain is the alternative, and on the measured debug node it
+// would name only the multiprocessing children of an already-named script while
+// risking the attribution of a job's helper processes to the job. A process
+// that neither its cgroup nor its own environment names is therefore a host
+// process, which is where the caller can still see it -- by pid, account, CPU
+// and memory.
 //
 // The distinction between job and host is where the process came from, not
 // whether it is training. A bare "python train.py" on a debug node is a host
@@ -358,6 +481,12 @@ func classify(r *reader, dir string, uid int, uidOK bool, cg cgroupInfo) (class,
 	env, denied := readEnvFacts(r, dir)
 	if env.rank || env.sched.ID != "" {
 		return ClassJob, hostEntity(r, dir, uid, env.sched), denied
+	}
+	if cg.containerID != "" {
+		// The container, not the account, is the unit here: one "docker run"
+		// of a model server is thirteen processes under one id, and they belong
+		// together however the container was started.
+		return ClassHost, "container:" + cg.containerID, denied
 	}
 	switch {
 	case !uidOK:
@@ -371,26 +500,34 @@ func classify(r *reader, dir string, uid int, uidOK bool, cg cgroupInfo) (class,
 	}
 }
 
-// mayNameAPath reports whether a command line contains anything pkg/hostjob
-// could turn into an identity: a .sh or .py argument, or a --runtime flag.
-func mayNameAPath(cmdline []byte) bool {
-	return bytes.Contains(cmdline, []byte(".sh")) ||
-		bytes.Contains(cmdline, []byte(".py")) ||
-		bytes.Contains(cmdline, []byte("--runtime"))
-}
-
 // hostEntity derives the stable job identity of a process outside a pod.
 //
-// A scheduler job id is used first and needs no file read at all: it is the
-// only name a Ray worker's rewritten argv still has. Without one, the command
-// line and the working directory are what pkg/hostjob reads, and both are read
-// only here -- for a process that has already been classified as a job or a
-// host process. Everything else on the node (system daemons, kernel threads)
-// never pays for them.
+// pkg/hostjob's rules come first, because a script or a runtime directory names
+// a job precisely. They are followed by a coarser chain for the processes those
+// rules cannot name -- which on the measured debug node was 95% of host
+// processes, because "python -u -", "python -B -m package.module" and
+// "node .../dsh" put no path on the command line at all:
 //
-// An empty return is an answer: the process's command line names no script, no
-// runtime directory and no scheduler job, so there is no stable identity to
-// publish. The process is still listed by pid and account.
+//	the working directory -> "host:<uid>:<cwd>"
+//	the -m module         -> "host:<uid>:<module>"
+//	the executable name   -> "host:<uid>:<exe>"
+//
+// The working directory is the run root in the ordinary sense: it is where the
+// person started the job, it does not change for the life of the process, and
+// it is the same after a restart. What it costs is precision: two different
+// jobs a user starts from one directory share an entity. That is the accepted
+// trade -- an entity that is coarser than a script path but true beats no
+// entity at all, and the alternative for these processes is being invisible as
+// a group. The -m module is only consulted when the working directory cannot be
+// used, and only for a Python interpreter, and the executable name is the last
+// resort before giving up.
+//
+// A containerised process never reaches here: its cgroup already names the
+// container (see classify), and a container is a better unit than its cwd.
+//
+// An empty return is an answer: none of the sources named anything -- a zombie
+// outside a container, for instance, which has no command line, no working
+// directory and no executable. The process is still listed by pid and account.
 func hostEntity(r *reader, dir string, uid int, sched hostjob.Scheduler) string {
 	if sched.Kind != "" && sched.ID != "" {
 		if id, ok := hostjob.IdentifyScheduled(uid, nil, "", sched); ok {
@@ -398,25 +535,142 @@ func hostEntity(r *reader, dir string, uid int, sched hostjob.Scheduler) string 
 		}
 	}
 	raw, err := r.read(dir+"/cmdline", maxProcFile)
-	if err != nil || len(raw) == 0 {
-		return ""
+	if err != nil {
+		raw = nil
 	}
-	// cwd is only consulted for a relative path argument, and reading it anyway
-	// is a syscall for every host process on the node -- most of which (a
-	// shell, "python -m module", "node server.js") name no path hostjob could
-	// use. The gate is sound rather than heuristic: a command line that fails
-	// it cannot match hostjob's path rules, because a path ending in .sh
-	// contains ".sh" and a --runtime flag contains "--runtime".
-	//
 	// Best effort: an unreadable or deleted cwd leaves this empty, and hostjob
 	// decides whether the paths in the command line still suffice.
-	var cwd string
-	if mayNameAPath(raw) {
-		cwd, _ = os.Readlink(dir + "/cwd")
+	cwd, _ := os.Readlink(dir + "/cwd")
+	if len(raw) > 0 {
+		if id, ok := hostjob.IdentifyScheduled(uid, splitCmdline(raw), cwd, sched); ok {
+			return id.Entity()
+		}
 	}
-	id, ok := hostjob.IdentifyScheduled(uid, splitCmdline(raw), cwd, sched)
-	if !ok {
+
+	prefix := "host:" + strconv.Itoa(uid) + ":"
+	if root := usableRunRoot(cwd); root != "" {
+		return prefix + root
+	}
+	// The executable is read only now: it is one more readlink per host
+	// process, and on the measured node the working directory answers for
+	// almost all of them. It is also the gate for "-m", which means a module
+	// only to a Python interpreter.
+	exe := exeName(dir)
+	if mod := moduleArg(raw, exe); mod != "" {
+		return prefix + mod
+	}
+	if exe != "" {
+		return prefix + exe
+	}
+	return ""
+}
+
+// usableRunRoot reports whether a process's working directory can stand in for
+// the job's run root.
+//
+// "/" is rejected: every daemon and every container started from the filesystem
+// root would otherwise merge into one identity, which is the same reason
+// pkg/hostjob refuses it for a --runtime directory. A deleted working directory
+// is rejected because the kernel reports it as "/path (deleted)" and that
+// suffix is not part of the path.
+func usableRunRoot(cwd string) string {
+	if cwd == "" || len(cwd) > maxPathLen || !filepath.IsAbs(cwd) {
 		return ""
 	}
-	return id.Entity()
+	if strings.HasSuffix(cwd, " (deleted)") {
+		return ""
+	}
+	if !printablePath(cwd) || !utf8.ValidString(cwd) {
+		return ""
+	}
+	clean := filepath.Clean(cwd)
+	if clean == "/" {
+		return ""
+	}
+	return clean
+}
+
+// exeName returns the basename of the process's executable, or empty when it
+// cannot be read (a zombie has no executable, and a process whose binary was
+// replaced or removed reports " (deleted)").
+//
+// It is the last-resort identity, and deliberately the *name* and not the path:
+// "host:<uid>:python" groups a user's Python processes that have neither a
+// script nor a usable working directory, which is a weaker claim than a
+// directory but is still a claim that they are that user's Python work.
+func exeName(dir string) string {
+	exe, err := os.Readlink(dir + "/exe")
+	if err != nil || exe == "" {
+		return ""
+	}
+	exe = strings.TrimSuffix(exe, " (deleted)")
+	base := filepath.Base(exe)
+	if base == "" || base == "." || base == "/" || len(base) > maxExeNameLen {
+		return ""
+	}
+	if !printablePath(base) || !utf8.ValidString(base) {
+		return ""
+	}
+	return base
+}
+
+// moduleArg returns the Python module named by "-m" on a command line, or "".
+//
+// "-m" is only a module name to a Python interpreter: a "git commit -m" carries
+// a message, and "docker run -m 4g" a memory limit. The gate is therefore the
+// executable, which the caller has already read. Both spellings Python accepts
+// are handled ("-m mod" and "-mmod"), and a token that is not shaped like a
+// module name ends the search rather than being repaired.
+func moduleArg(raw []byte, exe string) string {
+	if !isPythonExe(exe) || len(raw) == 0 {
+		return ""
+	}
+	args := splitCmdline(raw)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-m" {
+			if i+1 < len(args) && validModule(args[i+1]) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if rest, ok := strings.CutPrefix(args[i], "-m"); ok && rest != "" && validModule(rest) {
+			return rest
+		}
+	}
+	return ""
+}
+
+// isPythonExe reports whether an executable name is a Python interpreter.
+func isPythonExe(exe string) bool {
+	return strings.HasPrefix(exe, "python") || strings.HasPrefix(exe, "pypy")
+}
+
+// validModule reports whether s is shaped like a Python module name. It is the
+// name that becomes part of an entity, so it is a conservative character set:
+// letters, digits, underscore, dot and dash.
+func validModule(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '_', c == '.', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// printablePath rejects control characters, which would make an entity
+// ambiguous on one line of a log or in a JSON string.
+func printablePath(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }

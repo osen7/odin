@@ -225,13 +225,18 @@ func TestProcInvHealthzCounters(t *testing.T) {
 	src := newProcInvSource("node-a", n.root)
 	_, stats := src.collect(1)
 	line := stats.String()
-	for _, key := range []string{"procinv_scanned=", "procinv_top=", "procinv_ms="} {
+	for _, key := range []string{"procinv_scanned=", "procinv_top=", "procinv_ms=", "procinv_unnamed="} {
 		if !strings.Contains(line, key) {
 			t.Errorf("healthz line %q does not carry %s", line, key)
 		}
 	}
 	if !strings.Contains(line, "procinv_scanned=1") || !strings.Contains(line, "procinv_top=1") {
 		t.Errorf("healthz line = %q, want scanned=1 top=1", line)
+	}
+	// The one host process has no command line, no working directory and no
+	// executable, so the inventory says so instead of implying it named it.
+	if !strings.Contains(line, "procinv_unnamed=1") {
+		t.Errorf("healthz line = %q, want procinv_unnamed=1", line)
 	}
 
 	// On a node with no processes the keys are still there: an idle node and a

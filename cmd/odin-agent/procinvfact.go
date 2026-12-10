@@ -126,19 +126,30 @@ type procInvStats struct {
 	Truncated     int    `json:"truncated"`
 	Unreadable    int    `json:"unreadable"`
 	ScanError     string `json:"scan_error,omitempty"`
+
+	// Unnamed is how many host and job processes the round could not name: no
+	// pod, no container, no scheduler id, no path, no working directory. It is
+	// the measure of what the inventory can *not* say about a node, which is
+	// why it belongs next to the counters that say how much it could.
+	Unnamed int `json:"unnamed"`
 }
 
 // String renders the counters for /healthz, in the order a round produces them.
 //
-// The three procinv_ keys are always present, including on a node with no
-// processes and on a round whose walk failed: an operator comparing two nodes
-// needs the same keys on both, and procinv_scanned=0 next to pids=400 is the
-// line that says the inventory is not running. A scan failure appends the
-// reason, the same way factStats does, because a silent zero is the one reading
-// that cannot be told from an idle machine.
+// The procinv_ keys are always present, including on a node with no processes
+// and on a round whose walk failed: an operator comparing two nodes needs the
+// same keys on both, and procinv_scanned=0 next to pids=400 is the line that
+// says the inventory is not running. A scan failure appends the reason, the
+// same way factStats does, because a silent zero is the one reading that cannot
+// be told from an idle machine.
+//
+// procinv_unnamed is on the same line because it is the one counter that says
+// how much of the node the inventory still cannot explain; a node whose host
+// processes have no identity is not the same node as one whose processes were
+// named, even though both report the same scanned count.
 func (s procInvStats) String() string {
-	line := fmt.Sprintf("procinv_scanned=%d procinv_top=%d procinv_ms=%.1f",
-		s.Scanned, s.Top, s.MS)
+	line := fmt.Sprintf("procinv_scanned=%d procinv_top=%d procinv_ms=%.1f procinv_unnamed=%d",
+		s.Scanned, s.Top, s.MS, s.Unnamed)
 	if s.ScanError != "" {
 		line += " procinv_scan_error=" + strconv.Quote(s.ScanError)
 	}
@@ -172,6 +183,7 @@ func (p *procInvSource) collect(ts uint64) ([]*event.Event, procInvStats) {
 		Truncated:     counts.Truncated,
 		Unreadable:    counts.Unreadable,
 		ScanError:     counts.ScanError,
+		Unnamed:       counts.Unnamed,
 	}
 
 	entity := "node:" + p.node

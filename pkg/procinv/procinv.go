@@ -48,15 +48,19 @@
 //
 //  1. job          -- the cgroup is under kubepods and names a pod UID.
 //  2. job          -- the environment carries RANK or a scheduler job id.
-//  3. host         -- a non-system uid (>= 1000) outside kubepods.
-//  4. system       -- uid 0 or any other uid below 1000.
-//  5. unidentified -- nothing above applies, including a process whose uid
+//  3. host         -- the cgroup names a plain container (docker, CRI-O,
+//     podman, containerd) outside kubepods, whatever the uid.
+//  4. host         -- a non-system uid (>= 1000) outside kubepods.
+//  5. system       -- uid 0 or any other uid below 1000, outside a container.
+//  6. unidentified -- nothing above applies, including a process whose uid
 //     could not be read.
 //
 // The distinction between job and host is the Kubernetes boundary, not "is it
 // training": a job is a workload the cluster scheduled, a host is a process a
 // person started on the machine. Both are work; only one of them has a pod the
-// Hub can join to.
+// Hub can join to. A container someone started by hand is a host workload even
+// when it runs as root: the uid rules are about accounts, and a container's
+// root is not the node's root.
 package procinv
 
 import (
@@ -202,13 +206,24 @@ type Process struct {
 	//     name, and the UID is what the Hub joins to the Kubernetes API.
 	//   - a job named by a scheduler: "<ray|slurm|pbs|lsf>:<job-id>", the
 	//     identity pkg/hostjob publishes for the same process.
+	//   - a process in a plain container outside Kubernetes:
+	//     "container:<container-id>", the runtime's own id from the cgroup. The
+	//     container is the unit, not the account: one "docker run" of a model
+	//     server is a dozen processes under one id, and they belong together
+	//     however the container was started. The id is stable for the life of
+	//     the container; a recreated container is a new workload instance.
 	//   - any other job or host process: "host:<uid>:<entry-or-run-root>",
-	//     the identity pkg/hostjob derives from the command line.
+	//     the identity pkg/hostjob derives from the command line when it can,
+	//     and otherwise the coarser "host:<uid>:<cwd>", then
+	//     "host:<uid>:<module>" for a Python -m, then "host:<uid>:<exe>".
+	//     The cwd form merges two different jobs a user starts from one
+	//     directory; that is the accepted cost of naming the processes whose
+	//     command line carries no path at all.
 	//
-	// A system process has no entity, and neither does a host process whose
-	// command line names no script, runtime directory or scheduler job -- that
-	// process is still listed, with its pid and account, under an empty
-	// Entity.
+	// A system process has no entity, and neither does a host process that no
+	// source could name -- a zombie outside a container, with no command line,
+	// no working directory and no executable. That process is still listed,
+	// with its pid and account, under an empty Entity.
 	Entity string
 
 	// CPUPct is the CPU used since the previous sample as a percentage of one
@@ -274,10 +289,11 @@ type Counts struct {
 	// from Unreadable because the process itself was read fine.
 	EnvDenied int `json:"env_denied"`
 
-	// Unnamed is how many host or job processes had no stable identity: no pod
-	// UID, no scheduler job id, and no script or runtime directory on the
-	// command line. They are listed by pid and account; what they are running
-	// is what the node cannot say.
+	// Unnamed is how many host or job processes had no stable identity: no pod,
+	// no container, no scheduler job id, no script or runtime directory on the
+	// command line, and no usable working directory, -m module or executable
+	// name. They are listed by pid and account; what they are running is what
+	// the node cannot say.
 	Unnamed int `json:"unnamed"`
 
 	// ScanError is set when the process table itself could not be read, in

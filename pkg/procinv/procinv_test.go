@@ -12,6 +12,7 @@ const (
 	testPodUID        = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b"
 	testPodUIDSystemd = "3f2a1b4c_5d6e_7f80_9a1b_2c3d4e5f6a7b"
 	testUserUID       = 20091
+	testContainerID   = "189dc898d9212b21f51ead48df65cc64ececee89c0c0895502b606555c957a61"
 )
 
 // fakeNode is a procfs tree that a test can build process by process, plus the
@@ -63,6 +64,7 @@ type fakeProc struct {
 	args     []string
 	environ  []string
 	cwd      string
+	exe      string
 	rssPages uint64
 	threads  int
 	utime    uint64
@@ -119,6 +121,11 @@ func (n *fakeNode) proc(p fakeProc) {
 	if p.cwd != "" {
 		if err := os.Symlink(p.cwd, filepath.Join(n.root, dir, "cwd")); err != nil {
 			n.t.Fatalf("symlink cwd for %d: %v", p.pid, err)
+		}
+	}
+	if p.exe != "" {
+		if err := os.Symlink(p.exe, filepath.Join(n.root, dir, "exe")); err != nil {
+			n.t.Fatalf("symlink exe for %d: %v", p.pid, err)
 		}
 	}
 }
@@ -225,20 +232,40 @@ func TestInventoryClassifiesEveryRule(t *testing.T) {
 	})
 	// Rule 5 by unreadable uid: no status and no user slice in the cgroup.
 	n.proc(fakeProc{pid: 108, uid: testUserUID, comm: "mystery", skipStatus: true, skipCgroup: true})
+	// A plain docker container outside Kubernetes, running as root. It is the
+	// shape a hand-started model server has on this cluster, and it must not
+	// be counted as a system process just because the container's root is 0.
+	n.proc(fakeProc{
+		pid:    110,
+		uid:    0,
+		comm:   "vllm",
+		cgroup: "0::/system.slice/docker-" + testContainerID + ".scope\n",
+	})
+	// A process whose command line names no path: the working directory is
+	// missing, so the -m module names it.
+	n.proc(fakeProc{
+		pid:  111,
+		uid:  testUserUID,
+		args: []string{"python", "-B", "-m", "scripts_my.visual_agent"},
+		exe:  "/usr/bin/python3.12",
+	})
 	// A kernel thread: no status, no cgroup, no command line, and it must not
 	// appear in the inventory at all.
 	n.proc(fakeProc{pid: 109, uid: 0, comm: "kworker/0:1", flags: pfKthread, skipStatus: true, skipCgroup: true})
 
 	procs, counts := Inventory(n.root, nil, DefaultTopN)
 	checkCounts(t, counts)
-	if counts.PIDs != 10 {
-		t.Errorf("PIDs = %d, want 10", counts.PIDs)
+	if counts.PIDs != 12 {
+		t.Errorf("PIDs = %d, want 12", counts.PIDs)
 	}
 	if counts.KernelThreads != 1 {
 		t.Errorf("KernelThreads = %d, want 1", counts.KernelThreads)
 	}
-	if counts.Scanned != 9 {
-		t.Errorf("Scanned = %d, want 9", counts.Scanned)
+	if counts.Scanned != 11 {
+		t.Errorf("Scanned = %d, want 11", counts.Scanned)
+	}
+	if counts.Job != 3 || counts.Host != 4 || counts.System != 2 || counts.Unidentified != 2 {
+		t.Errorf("counts = %+v, want job=3 host=4 system=2 unidentified=2", counts)
 	}
 
 	tests := []struct {
@@ -256,6 +283,8 @@ func TestInventoryClassifiesEveryRule(t *testing.T) {
 		{106, ClassSystem, "", "systemd-resolve"},
 		{107, ClassUnidentified, "", "20091"},
 		{108, ClassUnidentified, "", ""},
+		{110, ClassHost, "container:" + testContainerID, "root"},
+		{111, ClassHost, "host:20091:scripts_my.visual_agent", "20091"},
 	}
 	for _, tc := range tests {
 		p := find(t, procs, tc.pid)
@@ -275,9 +304,10 @@ func TestInventoryClassifiesEveryRule(t *testing.T) {
 		}
 	}
 
-	// 101 and 102 have no nameable pod, but both have a stable identity; 108
-	// has an unreadable account and 107 is in kubepods without a pod UID, so
-	// only 104 is a host process with no identity at all.
+	// Every host and job process is named except 104, the interactive shell
+	// with no command line path, no working directory and no executable: that
+	// is what the coarse chain cannot answer, and it is one process on this
+	// fake node.
 	if counts.Unnamed != 1 {
 		t.Errorf("Unnamed = %d, want 1 (the interactive shell)", counts.Unnamed)
 	}

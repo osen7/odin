@@ -9,17 +9,21 @@ import (
 	"github.com/osen7/odin/pkg/hostjob"
 )
 
-// TestParseCgroup pins the two kubelet cgroup drivers and the host layout,
-// because everything the job class promises rests on this parse. The fixtures
-// are the same shapes pkg/rankinfo's tests use, so the two parsers are held to
-// one answer.
+// testCtrID is a real docker container id, as the cgroup writes it.
+const testCtrID = "189dc898d9212b21f51ead48df65cc64ececee89c0c0895502b606555c957a61"
+
+// TestParseCgroup pins the kubelet's two cgroup drivers, the host layout and
+// the plain-container scopes, because everything the job and container classes
+// promise rests on this parse. The pod fixtures are the same shapes
+// pkg/rankinfo's tests use, so the two parsers are held to one answer.
 func TestParseCgroup(t *testing.T) {
 	tests := []struct {
-		name       string
-		raw        string
-		podUID     string
-		inKubepods bool
-		uid        int
+		name        string
+		raw         string
+		podUID      string
+		inKubepods  bool
+		containerID string
+		uid         int
 	}{
 		{
 			name:       "systemd v2 pod",
@@ -30,10 +34,12 @@ func TestParseCgroup(t *testing.T) {
 		},
 		{
 			name:       "cgroupfs v1 pod",
-			raw:        "11:devices:/kubepods/burstable/pod" + testPodUID + "/deadbeef\n",
+			raw:        "11:devices:/kubepods/burstable/pod" + testPodUID + "/" + testCtrID + "\n",
 			podUID:     testPodUID,
 			inKubepods: true,
-			uid:        -1,
+			// A pod's container scope is the pod's business; its id must not
+			// be read as a plain container.
+			uid: -1,
 		},
 		{
 			name:       "guaranteed qos",
@@ -63,6 +69,57 @@ func TestParseCgroup(t *testing.T) {
 			raw:        "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-deadbeef.scope\n",
 			inKubepods: true,
 			uid:        -1,
+		},
+		{
+			name:        "docker container",
+			raw:         "0::/system.slice/docker-" + testCtrID + ".scope\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			// conmon is the container's monitor process and belongs to the same
+			// container, so it must not become a container of its own.
+			name:        "crio conmon scope",
+			raw:         "0::/system.slice/crio-conmon-" + testCtrID + ".scope\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			name:        "crio container",
+			raw:         "0::/system.slice/crio-" + testCtrID + ".scope\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			name:        "podman libpod container",
+			raw:         "0::/machine.slice/libpod-" + testCtrID + ".scope\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			name:        "containerd task",
+			raw:         "0::/system.slice/containerd-" + testCtrID + ".scope\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			// The cgroupfs driver names the runtime's directory instead of a
+			// systemd scope.
+			name:        "cgroupfs docker",
+			raw:         "11:devices:/docker/" + testCtrID + "\n",
+			containerID: testCtrID,
+			uid:         -1,
+		},
+		{
+			// The runtime's own daemon is not a container: it has no id.
+			name: "docker daemon",
+			raw:  "0::/system.slice/docker.service\n",
+			uid:  -1,
+		},
+		{
+			name: "containerd daemon",
+			raw:  "0::/system.slice/containerd.service\n",
+			uid:  -1,
 		},
 		{
 			name:       "system slice",
@@ -97,6 +154,9 @@ func TestParseCgroup(t *testing.T) {
 			if got.inKubepods != tc.inKubepods {
 				t.Errorf("inKubepods = %v, want %v", got.inKubepods, tc.inKubepods)
 			}
+			if got.containerID != tc.containerID {
+				t.Errorf("containerID = %q, want %q", got.containerID, tc.containerID)
+			}
 			if got.uid != tc.uid {
 				t.Errorf("uid = %d, want %d", got.uid, tc.uid)
 			}
@@ -110,6 +170,9 @@ func TestClassifyRules(t *testing.T) {
 	podCg := cgroupInfo{podUID: testPodUID, inKubepods: true, uid: -1}
 	podlessCg := cgroupInfo{inKubepods: true, uid: -1}
 	hostCg := cgroupInfo{uid: testUserUID}
+
+	containerCg := cgroupInfo{containerID: testCtrID}
+	bothCg := cgroupInfo{podUID: testPodUID, inKubepods: true, containerID: testCtrID, uid: -1}
 
 	tests := []struct {
 		name   string
@@ -131,6 +194,45 @@ func TestClassifyRules(t *testing.T) {
 			cg:     podCg,
 			class:  ClassJob,
 			entity: "pod:" + testPodUID,
+		},
+		{
+			// A container's root is not the node's root: a docker-run model
+			// server must be a host workload, not a system process.
+			name:   "container beats root",
+			uid:    0,
+			uidOK:  true,
+			cg:     containerCg,
+			class:  ClassHost,
+			entity: "container:" + testCtrID,
+		},
+		{
+			// ...and the container id names the workload whatever the account.
+			name:   "container with a user uid",
+			uid:    testUserUID,
+			uidOK:  true,
+			cg:     containerCg,
+			class:  ClassHost,
+			entity: "container:" + testCtrID,
+		},
+		{
+			// A pod outranks a container: a k8s pod's processes are the pod's.
+			name:   "pod beats container",
+			uid:    0,
+			uidOK:  true,
+			cg:     bothCg,
+			class:  ClassJob,
+			entity: "pod:" + testPodUID,
+		},
+		{
+			// A ranked process in a container is still a job.
+			name:   "rank beats container",
+			env:    []string{"RANK=0"},
+			args:   []string{"python", "/opt/train.py"},
+			uid:    0,
+			uidOK:  true,
+			cg:     containerCg,
+			class:  ClassJob,
+			entity: "host:0:/opt/train.py",
 		},
 		{
 			// A root-owned torchrun is a job, not a system process: that is why
@@ -246,19 +348,23 @@ func TestClassifyRules(t *testing.T) {
 	}
 }
 
-// TestHostEntity covers the three identities pkg/hostjob can derive, and the
-// empty answer when it can derive none.
+// TestHostEntity covers the identities pkg/hostjob can derive and the coarser
+// chain that names the processes it cannot.
 func TestHostEntity(t *testing.T) {
 	tests := []struct {
 		name  string
 		args  []string
-		cwd   string
+		cwd   string // symlink target; empty means no cwd
+		exe   string // symlink target; empty means no exe
 		sched hostjob.Scheduler
 		want  string
 	}{
 		{
-			name: "entry script",
+			// hostjob's own rules win over the coarse chain: a script path is
+			// precise and stable, a directory is neither.
+			name: "entry script beats the working directory",
 			args: []string{"bash", "/xj-home/cog8/hlfan5/launch.sh", "arg"},
+			cwd:  "/xj-home/cog8/hlfan5",
 			want: "host:20091:/xj-home/cog8/hlfan5/launch.sh",
 		},
 		{
@@ -280,14 +386,49 @@ func TestHostEntity(t *testing.T) {
 			want:  "ray:02000000",
 		},
 		{
-			// A launcher that names nothing leaves the process unnamed rather
-			// than guessed at.
-			name: "nothing to name",
-			args: []string{"python", "-c", "print(1)"},
-			want: "",
+			// The coarse chain: a bare shell in a directory is that user's work
+			// in that directory.
+			name: "working directory",
+			args: []string{"python", "-u", "-"},
+			cwd:  "/xj-home/pretraininfra/chengyan3",
+			want: "host:20091:/xj-home/pretraininfra/chengyan3",
 		},
 		{
-			name: "empty command line",
+			// A Python -m names the module when there is no working directory
+			// to use.
+			name: "python module",
+			args: []string{"python", "-B", "-m", "scripts_my.visual_agent"},
+			exe:  "/usr/bin/python3.12",
+			want: "host:20091:scripts_my.visual_agent",
+		},
+		{
+			// The -m flag is a module only to Python: a git commit message is
+			// not an identity, so the executable name is the answer here.
+			name: "not a python -m",
+			args: []string{"git", "commit", "-m", "fix the thing"},
+			exe:  "/usr/bin/git",
+			want: "host:20091:git",
+		},
+		{
+			// "/" would merge every daemon and container started from the root.
+			name: "root directory is not a run root",
+			args: []string{"node", "/usr/local/bin/dsh"},
+			cwd:  "/",
+			exe:  "/usr/bin/node",
+			want: "host:20091:node",
+		},
+		{
+			// The kernel reports a removed working directory with a suffix that
+			// is not part of the path.
+			name: "deleted working directory",
+			args: []string{"sleep", "100"},
+			cwd:  "/tmp/gone (deleted)",
+			exe:  "/usr/bin/sleep",
+			want: "host:20091:sleep",
+		},
+		{
+			// A zombie outside a container has nothing to name.
+			name: "nothing to name",
 			want: "",
 		},
 	}
@@ -300,6 +441,11 @@ func TestHostEntity(t *testing.T) {
 			}
 			if tc.cwd != "" {
 				if err := os.Symlink(tc.cwd, filepath.Join(dir, "cwd")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.exe != "" {
+				if err := os.Symlink(tc.exe, filepath.Join(dir, "exe")); err != nil {
 					t.Fatal(err)
 				}
 			}
