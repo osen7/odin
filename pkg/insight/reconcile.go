@@ -187,26 +187,29 @@ func (r *Reconciler) apply(ctx context.Context, v View) (string, error) {
 		}
 		// status is a subresource: the API server drops what Create carried
 		// there, so the phase and the display strings go in a second call.
-		return "created", r.patchStatus(ctx, v, phaseActive)
+		return "created", r.patchStatus(ctx, v, phaseActive, nil)
 	case err != nil:
 		return "", err
 	}
 
 	if reflect.DeepEqual(cur.Spec, v.Spec) {
-		return "unchanged", r.patchStatus(ctx, v, phaseActive)
+		return "unchanged", r.patchStatus(ctx, v, phaseActive, cur.Status.Conditions)
 	}
 	cur.Spec = v.Spec
 	if err := r.client.Update(ctx, &cur); err != nil {
 		return "", err
 	}
-	return "updated", r.patchStatus(ctx, v, phaseActive)
+	return "updated", r.patchStatus(ctx, v, phaseActive, cur.Status.Conditions)
 }
 
 // patchStatus merges the derived fields into one object's status.
 //
 // A merge patch, not a read-modify-write: nothing here needs the old value, and
-// a patch cannot lose a concurrent edit to a field it does not mention.
-func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string) error {
+// a patch cannot lose a concurrent edit to a field it does not mention. The
+// one exception is conditions: LastTransitionTime must survive a round in
+// which the Status did not change, so the stored conditions are carried in and
+// merged with meta.SetStatusCondition before the patch is built.
+func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, existing []metav1.Condition) error {
 	status := map[string]any{
 		"phase":      phase,
 		"lastUpdate": r.now().UTC().Format(time.RFC3339),
@@ -214,11 +217,18 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string) erro
 	if phase == phaseActive {
 		status["ranks"] = v.Ranks
 		status["step"] = v.Step
-		status["gpu"] = v.GPU
+		status["util"] = v.Util
+		status["low"] = v.Low
 		status["fetch"] = v.Fetch
 		status["net"] = v.Net
 		status["wall"] = v.Wall
 		status["stuck"] = v.Stuck
+
+		conditions := existing
+		for i := range v.Conditions {
+			meta.SetStatusCondition(&conditions, v.Conditions[i])
+		}
+		status["conditions"] = conditions
 		// A job that came back is a new life: the previous finish's timestamp
 		// and reason must not survive into it. An explicit null removes the
 		// key in a merge patch; leaving them would make `kubectl get` show a

@@ -1,6 +1,10 @@
 package v1alpha1
 
-import "testing"
+import (
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 // The deep copy in zz_generated.deepcopy.go is hand-maintained here
 // (controller-gen is not available on the build host), and controller-runtime
@@ -49,5 +53,37 @@ func TestEvidenceAndCoverageDeepCopy(t *testing.T) {
 	got.Used[0], got.Missing[0], got.Blind[0] = "x", "y", "z"
 	if cov.Used[0] != "dcgm" || cov.Missing[0] != "ufm" || cov.Blind[0] != "sdc" {
 		t.Errorf("Coverage.DeepCopy() shares slices with the original: %+v", *cov)
+	}
+}
+
+// Status conditions and the finished-at pointer are the two reference-shaped
+// fields in a JobInsight status. A shallow copy would let a reconciliation of
+// one object move another object's transition time.
+func TestJobInsightStatusDeepCopy(t *testing.T) {
+	now := metav1.Now()
+	in := &JobInsightStatus{
+		FinishedAt: &now,
+		Conditions: []metav1.Condition{{
+			Type:               "Observed",
+			Status:             metav1.ConditionFalse,
+			Reason:             "NoAgent",
+			Message:            "no node of this job has an agent",
+			LastTransitionTime: now,
+		}},
+	}
+
+	out := in.DeepCopy()
+	out.Conditions[0].Message = "changed"
+	out.Conditions = append(out.Conditions, metav1.Condition{Type: "extra"})
+	*out.FinishedAt = metav1.NewTime(now.Add(1))
+
+	if in.Conditions[0].Message != "no node of this job has an agent" {
+		t.Errorf("copy shares the conditions slice: original message = %q", in.Conditions[0].Message)
+	}
+	if len(in.Conditions) != 1 {
+		t.Errorf("copy shares the conditions slice: original length = %d", len(in.Conditions))
+	}
+	if !in.FinishedAt.Equal(&now) {
+		t.Errorf("copy shares the finishedAt pointer: original = %s", in.FinishedAt)
 	}
 }

@@ -29,10 +29,26 @@ const (
 	// is landing separately; until it does, WPS stays -1.
 	metricStepTokens = "step_tokens"
 
-	// metricStepIndex is the trainer's own step counter as a fact. Nothing
-	// emits it yet -- the value exists in the log line logpipe parses but is
-	// not published -- so stepLast stays -1.
+	// metricStepIndex is the trainer's own step counter as a fact. It reaches
+	// the view from the log pipeline and from the node's logtail source.
 	metricStepIndex = "step_index"
+
+	// metricRolloutSample is the rollout server's generation counter. It comes
+	// from the node's logtail source (pkg/logtail) and advances while a
+	// rollout is generating, so it is progress evidence for a job that prints
+	// no trainer step.
+	metricRolloutSample = "rollout_sample"
+
+	// metricPodScheduled is k8s-status's per-pod PodScheduled answer. It covers
+	// every pod, including the CPU pods the topology index does not index for
+	// accelerators, and it is what separates "unscheduled" from "not in the
+	// accelerator index".
+	metricPodScheduled = "pod.scheduled"
+
+	// k8sStatusSource is the hub-side lifecycle source. Its facts carry a node
+	// but prove nothing about an odin-agent running there, so they must not
+	// count towards agent coverage.
+	k8sStatusSource = "k8s-status"
 
 	// Pod-scoped facts from the node agent (cmd/odin-agent/rankflow.go and
 	// devicefact.go). EntityID is a pod name or "pid-<n>"; PodName carries the
@@ -112,7 +128,16 @@ type jobFacts struct {
 	stepMS     []float64
 	stepTokens []float64
 	// stepIndex is the trainer's step counter, -1 until a fact carries it.
-	stepIndex int64
+	// stepIndexTS is the newest timestamp that carried it, which is what makes
+	// "the counter moved" measurable across rounds.
+	stepIndex   int64
+	stepIndexTS uint64
+
+	// hasRollout, lastRollout and lastRolloutTS are the newest rollout_sample
+	// fact. A sample that keeps its value is not progress; a changed value is.
+	hasRollout    bool
+	lastRollout   float64
+	lastRolloutTS uint64
 
 	// frameworkFact is the framework set the node named from evidence: the
 	// PYTHONPATH it was started with, the shared objects it mapped, and the
@@ -133,6 +158,21 @@ type jobFacts struct {
 	nodes map[string]struct{}
 	users map[string]int
 	pods  map[topology.PodKey]struct{}
+
+	// scheduled is the set of pods whose PodScheduled condition is true. A
+	// pod can be scheduled without the topology index having an accelerator
+	// placement for it (a CPU coordinator pod), so this covers every pod.
+	scheduled map[topology.PodKey]struct{}
+	// podNode is the node each pod was reported on. It is the node half of the
+	// scheduling answer for pods the topology index does not hold.
+	podNode map[topology.PodKey]string
+
+	// agentNodes is the set of nodes from which at least one non-hub fact for
+	// this job arrived. rankNodes is the subset that reported a rank. Together
+	// they separate the two invisible states: no agent at all, and an agent
+	// that is running but has not found a rank.
+	agentNodes map[string]struct{}
+	rankNodes  map[string]struct{}
 
 	// devices are the cards DCGM attributed to the job's pods, keyed by DCGM's
 	// "gpu-<n>@<node>". util is keyed the same way, so a card with no sample is
@@ -193,6 +233,10 @@ func newJobFacts(sid string) *jobFacts {
 		nodes:      make(map[string]struct{}),
 		users:      make(map[string]int),
 		pods:       make(map[topology.PodKey]struct{}),
+		scheduled:  make(map[topology.PodKey]struct{}),
+		podNode:    make(map[topology.PodKey]string),
+		agentNodes: make(map[string]struct{}),
+		rankNodes:  make(map[string]struct{}),
 		devices:    make(map[string]struct{}),
 		util:       make(map[string]float64),
 		fbUsed:     make(map[string]float64),
@@ -346,6 +390,15 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 			f.heartbeatTS = e.TS
 		}
 
+	case e.Metric == metricPodScheduled:
+		// k8s-status publishes this on the job entity with the pod name beside
+		// it. It is the scheduling answer for a pod the accelerator index does
+		// not hold -- a CPU coordinator or submitter pod -- so it belongs in
+		// the pod set alongside the pod itself.
+		if v, ok := numericOf(e); ok && v != 0 && e.PodName != "" {
+			f.scheduled[topology.PodKey{Namespace: e.Namespace, Name: e.PodName}] = struct{}{}
+		}
+
 	case e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config."):
 		f.hasConfig = true
 		if v, ok := numericOf(e); ok {
@@ -383,8 +436,22 @@ func (f *jobFacts) addLogpipeFact(e *event.Event) {
 			f.stepTokens = append(f.stepTokens, v)
 		}
 	case metricStepIndex:
-		if v >= 0 && v > float64(f.stepIndex) {
+		if v < 0 {
+			return
+		}
+		if v > float64(f.stepIndex) {
 			f.stepIndex = int64(v)
+		}
+		if e.TS > f.stepIndexTS {
+			f.stepIndexTS = e.TS
+		}
+	case metricRolloutSample:
+		// The node normally publishes this on the pod, but the log pipeline can
+		// publish the same counter on the job. Both are the same evidence.
+		f.hasRollout = true
+		if e.TS >= f.lastRolloutTS {
+			f.lastRollout = v
+			f.lastRolloutTS = e.TS
 		}
 	default:
 		if hasAnyPrefix(e.Metric, logpipeMetricPrefixes) {
@@ -399,6 +466,23 @@ func (f *jobFacts) addLogpipeFact(e *event.Event) {
 // namespace/name: a rank fact arrives without a namespace and must still land on
 // the pod the lifecycle source already filed.
 func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
+	// A pod-scoped fact names the pod and, usually, the node. Recording both
+	// before the config branch keeps a config-only pod in the job's pod set,
+	// which is what the Scheduled and Observed conditions count.
+	f.pods[pod] = struct{}{}
+	if e.NodeID != "" {
+		f.nodes[e.NodeID] = struct{}{}
+		if f.podNode[pod] == "" {
+			f.podNode[pod] = e.NodeID
+		}
+		// DCGM is scraped by the hub and k8s-status is read by the hub; neither
+		// proves an odin-agent is running on the node. Every other pod-scoped
+		// fact here was produced on the node.
+		if e.Source != dcgmSourceName && e.Source != k8sStatusSource {
+			f.agentNodes[e.NodeID] = struct{}{}
+		}
+	}
+
 	if strings.HasPrefix(e.Metric, "config.") {
 		if v, ok := numericOf(e); ok {
 			f.hasConfig = true
@@ -406,10 +490,6 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 		}
 		return
 	}
-	if e.NodeID != "" {
-		f.nodes[e.NodeID] = struct{}{}
-	}
-	f.pods[pod] = struct{}{}
 
 	switch e.Metric {
 	case jobconfig.MetricFramework:
@@ -433,6 +513,27 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 		if int64(v) > f.stepIndex {
 			f.stepIndex = int64(v)
 		}
+		if e.TS > f.stepIndexTS {
+			f.stepIndexTS = e.TS
+		}
+
+	case metricRolloutSample:
+		v, ok := numericOf(e)
+		if !ok {
+			return
+		}
+		f.hasRollout = true
+		// The newest sample wins; a tie is harmless because equal samples are
+		// not progress either way.
+		if e.TS >= f.lastRolloutTS {
+			f.lastRollout = v
+			f.lastRolloutTS = e.TS
+		}
+
+	case metricPodScheduled:
+		if v, ok := numericOf(e); ok && v != 0 {
+			f.scheduled[pod] = struct{}{}
+		}
 
 	case metricRank:
 		v, ok := numericOf(e)
@@ -440,6 +541,9 @@ func (f *jobFacts) addPodFact(e *event.Event, pod topology.PodKey) {
 			return
 		}
 		f.ranks[int(v)] = struct{}{}
+		if e.NodeID != "" {
+			f.rankNodes[e.NodeID] = struct{}{}
+		}
 
 	case metricUser:
 		if name := strings.TrimSpace(e.Value.Text); name != "" {
@@ -574,7 +678,11 @@ func (f *jobFacts) observeCommon(e *event.Event) {
 		f.nodes[e.NodeID] = struct{}{}
 	}
 	if e.PodName != "" {
-		f.pods[topology.PodKey{Namespace: e.Namespace, Name: e.PodName}] = struct{}{}
+		pod := topology.PodKey{Namespace: e.Namespace, Name: e.PodName}
+		f.pods[pod] = struct{}{}
+		if e.NodeID != "" && f.podNode[pod] == "" {
+			f.podNode[pod] = e.NodeID
+		}
 	}
 	// A job's pods all run in one namespace, so first-wins is stable. The
 	// fallback is only for the sources that do not label a namespace at all.
@@ -953,6 +1061,76 @@ func (f *jobFacts) sortedPods() []topology.PodKey {
 		return out[i].Name < out[j].Name
 	})
 	return out
+}
+
+// placementSummary answers "how many of this job's pods are on a node?".
+//
+// A pod counts as placed when the topology index has an accelerator placement
+// for it or when k8s-status reports its PodScheduled condition true. The
+// second path is what covers a CPU coordinator pod, which the accelerator
+// index does not hold. total is every pod this round attributed to the job.
+func (f *jobFacts) placementSummary(topo *topology.Index) (placed, total int, nodes map[string]struct{}) {
+	total = len(f.pods)
+	nodes = make(map[string]struct{}, total)
+	for _, pk := range f.sortedPods() {
+		if topo != nil {
+			if p, ok := topo.GetPlacement(pk); ok {
+				placed++
+				if p.NodeID != "" {
+					nodes[p.NodeID] = struct{}{}
+				}
+				continue
+			}
+		}
+		if _, ok := f.scheduled[pk]; !ok {
+			continue
+		}
+		placed++
+		if n := f.podNode[pk]; n != "" {
+			nodes[n] = struct{}{}
+		}
+	}
+	return placed, total, nodes
+}
+
+// jobNodes is every node this job is known to touch: placements, pod facts
+// and node-bearing job facts, unioned. The Observed condition narrows it to
+// the accelerator nodes; a message that counts nodes uses this full set.
+func (f *jobFacts) jobNodes(topo *topology.Index) map[string]struct{} {
+	nodes := make(map[string]struct{}, len(f.nodes)+len(f.pods))
+	for n := range f.nodes {
+		nodes[n] = struct{}{}
+	}
+	for _, pk := range f.sortedPods() {
+		if topo != nil {
+			if p, ok := topo.GetPlacement(pk); ok && p.NodeID != "" {
+				nodes[p.NodeID] = struct{}{}
+			}
+		}
+		if n := f.podNode[pk]; n != "" {
+			nodes[n] = struct{}{}
+		}
+	}
+	return nodes
+}
+
+// observedNodes is the node set the Observed condition measures: the nodes
+// that hold the job's accelerators, or every known node when no accelerator
+// placement is known. CPU coordinator pods are excluded because they never
+// report ranks and would make full coverage unreachable.
+func (f *jobFacts) observedNodes(topo *topology.Index) map[string]struct{} {
+	cardNodes := make(map[string]struct{}, len(f.pods))
+	if topo != nil {
+		for _, pk := range f.sortedPods() {
+			if p, ok := topo.GetPlacement(pk); ok && p.DeviceCount > 0 && p.NodeID != "" {
+				cardNodes[p.NodeID] = struct{}{}
+			}
+		}
+	}
+	if len(cardNodes) > 0 {
+		return cardNodes
+	}
+	return f.jobNodes(topo)
 }
 
 // numericOf returns a finite numeric value from a fact.

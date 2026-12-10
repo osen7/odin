@@ -7,6 +7,7 @@
 package v1alpha1
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -324,6 +325,17 @@ func (in *Parallelism) DeepCopy() *Parallelism {
 func (in *JobInsightStatus) DeepCopyInto(out *JobInsightStatus) {
 	*out = *in
 	in.LastUpdate.DeepCopyInto(&out.LastUpdate)
+	if in.FinishedAt != nil {
+		t := *in.FinishedAt
+		out.FinishedAt = &t
+	}
+	if in.Conditions != nil {
+		l := make([]metav1.Condition, len(in.Conditions))
+		for i := range in.Conditions {
+			in.Conditions[i].DeepCopyInto(&l[i])
+		}
+		out.Conditions = l
+	}
 }
 
 // DeepCopy creates a new JobInsightStatus.

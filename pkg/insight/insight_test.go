@@ -40,6 +40,25 @@ type roundOpts struct {
 	podConfig bool
 	noSteps   bool
 	noStepIdx bool
+	// noAgent removes every node-agent fact for the job: no rank, user or
+	// device. The pods, their placement and DCGM's utilisation stay, so the
+	// job is scheduled and computing but ranks and logs are invisible.
+	noAgent bool
+	// noRanks removes only the rank facts: the agent is there (user, device)
+	// but no rank is visible.
+	noRanks bool
+	// noUtil removes the gr_engine_active samples, leaving the cards known but
+	// their utilisation unmeasured.
+	noUtil bool
+	// noPlacement removes the scheduler's placement, so the pods are known but
+	// not scheduled.
+	noPlacement bool
+	// podScheduled emits k8s-status's per-pod PodScheduled fact. It is the
+	// answer for a CPU pod the accelerator topology index does not hold.
+	podScheduled bool
+	// rollout, when set, adds a rollout_sample fact at stepAge, the progress
+	// signal of a job that prints no trainer step.
+	rollout *float64
 	// nodeStep emits the step counter the way the node publishes it: as a
 	// pod-scoped logtail fact rather than a job-scoped logpipe one.
 	nodeStep float64
@@ -104,7 +123,9 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		pod := "train-" + itoa(i)
 		node := factNode(i)
 		key := topology.PodKey{Namespace: testNS, Name: pod}
-		topo.SetPodPlacement(key, node, 1)
+		if !opt.noPlacement {
+			topo.SetPodPlacement(key, node, 1)
+		}
 		if !opt.noWorkload {
 			topo.SetPodWorkload(key, topology.WorkloadInfo{
 				Kind: "RayJob", Name: "verl-prod", Namespace: testNS,
@@ -114,24 +135,32 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 		// The join. EntityID is the sid, PodName is the pod.
 		e := add(now, event.KindProcessState, "k8s-status", sid, "pod.phase", text("Running"))
 		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		if opt.podScheduled {
+			e = add(now, event.KindProcessState, "k8s-status", sid, metricPodScheduled, number(1))
+			e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		}
 
-		if !opt.skipRanks[i] {
-			e = add(now, event.KindConfigFact, "procfs", pod, metricRank, number(float64(i)))
+		if !opt.noAgent {
+			if !opt.skipRanks[i] && !opt.noRanks {
+				e = add(now, event.KindConfigFact, "procfs", pod, metricRank, number(float64(i)))
+				e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
+			}
+			e = add(now, event.KindConfigFact, "procfs", pod, metricUser, text("alice"))
+			e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
+
+			e = add(now, event.KindConfigFact, "procfs", pod, metricGPUDevice, text("nvidia"+itoa(i)))
 			e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
 		}
-		e = add(now, event.KindConfigFact, "procfs", pod, metricUser, text("alice"))
-		e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
-
-		e = add(now, event.KindConfigFact, "procfs", pod, metricGPUDevice, text("nvidia"+itoa(i)))
-		e.PodName, e.NodeID, e.PID = pod, node, factPID(i)
 
 		device := "gpu-" + itoa(i) + "@" + node
 		util := 0.95
 		if i < len(opt.utils) {
 			util = opt.utils[i]
 		}
-		e = add(now, event.KindComputeUtil, "dcgm", device, "gr_engine_active", number(util))
-		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		if !opt.noUtil {
+			e = add(now, event.KindComputeUtil, "dcgm", device, "gr_engine_active", number(util))
+			e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		}
 		e = add(now, event.KindComputeMem, "dcgm", device, "fb_used_bytes", number(60*1024*1024*1024))
 		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
 
@@ -167,6 +196,11 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 
 	// The training-log pipeline: step wall time, the step counter, throughput,
 	// and one whitelisted metric (which is what makes this job verl).
+	if opt.rollout != nil {
+		e := add(now-int64(opt.stepAge/time.Millisecond), event.KindComputeUtil, "logtail",
+			"train-0", metricRolloutSample, number(*opt.rollout))
+		e.PodName, e.NodeID = "train-0", factNode(0)
+	}
 	if !opt.noSteps {
 		stepTS := now - int64(opt.stepAge/time.Millisecond)
 		add(stepTS, event.KindComputeUtil, "verl-log", sid, "step_duration_ms", number(testWall))
@@ -304,8 +338,9 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 	if len(spec.Notes) != 0 {
 		t.Errorf("notes = %v, want none: a healthy view has nothing missing", spec.Notes)
 	}
-	if v.Ranks != "8/8" || v.Step != "1200/5000" || v.GPU != "0.95/0.95/0" {
-		t.Errorf("display = %q %q %q, want 8/8 1200/5000 0.95/0.95/0", v.Ranks, v.Step, v.GPU)
+	if v.Ranks != "8/8" || v.Step != "1200/5000" || v.Util != "0.95/0.95" || v.Low != "0" {
+		t.Errorf("display = %q %q %q %q, want 8/8 1200/5000 0.95/0.95 0",
+			v.Ranks, v.Step, v.Util, v.Low)
 	}
 }
 
@@ -320,6 +355,9 @@ func TestMissingConfigIsUnknownNotHealthy(t *testing.T) {
 	// that came from the placement must not look like a configured one.
 	if v.Spec.RanksExpected != 8 {
 		t.Errorf("ranksExpected = %d, want 8 (derived from the cards held)", v.Spec.RanksExpected)
+	}
+	if v.Ranks != "8/8*" {
+		t.Errorf("ranks display = %q, want 8/8*: the denominator was derived from cards", v.Ranks)
 	}
 	if !noteContains(v.Spec.Notes, "world size unknown") {
 		t.Errorf("notes = %v, want the derived-world-size disclosure", v.Spec.Notes)
@@ -381,8 +419,8 @@ func TestOneLowGPUCard(t *testing.T) {
 	if v.Spec.GPUUtilP99 != 0.95 {
 		t.Errorf("gpuUtilP99 = %v, want 0.95 (the highest card)", v.Spec.GPUUtilP99)
 	}
-	if v.GPU != "0.95/0.95/1" {
-		t.Errorf("display = %q, want 0.95/0.95/1", v.GPU)
+	if v.Util != "0.95/0.95" || v.Low != "1" {
+		t.Errorf("display = %q/%q, want 0.95/0.95 and 1", v.Util, v.Low)
 	}
 	if !noteContains(v.Spec.Notes, "1 card is below") {
 		t.Errorf("notes = %v, want the low-card note", v.Spec.Notes)
@@ -838,5 +876,257 @@ func TestIdleSceneMakesTheViewDegraded(t *testing.T) {
 	}
 	if !noteContains(v.Spec.Notes, "degraded by scene: "+detector.SceneJobIdle) {
 		t.Errorf("notes = %v, want the scene named", v.Spec.Notes)
+	}
+}
+
+// conditionOf returns one condition, failing the test when it is absent.
+func conditionOf(t *testing.T, v View, typ string) metav1.Condition {
+	t.Helper()
+	for _, c := range v.Conditions {
+		if c.Type == typ {
+			return c
+		}
+	}
+	t.Fatalf("no %s condition in %+v", typ, v.Conditions)
+	return metav1.Condition{}
+}
+
+func ptrFloat(v float64) *float64 { return &v }
+
+// RANKS must state where its denominator came from. Without the star, a
+// derived 32/32 reads as "every rank is present" when it only means "one rank
+// per card".
+func TestRanksDisplayProvenance(t *testing.T) {
+	cases := []struct {
+		name     string
+		observed int
+		expected int
+		derived  bool
+		want     string
+	}{
+		{name: "configured denominator", observed: 32, expected: 32, want: "32/32"},
+		{name: "derived denominator", observed: 32, expected: 32, derived: true, want: "32/32*"},
+		{name: "derived denominator with a gap", observed: 31, expected: 32, derived: true, want: "31/32*"},
+		{name: "no denominator", observed: 31, expected: 0, want: "31/?"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ranksDisplay(tc.observed, tc.expected, tc.derived); got != tc.want {
+				t.Errorf("ranksDisplay(%d, %d, %v) = %q, want %q",
+					tc.observed, tc.expected, tc.derived, got, tc.want)
+			}
+		})
+	}
+}
+
+// A denominator derived from the card count is an assumption, not a
+// measurement. A gap against it must not be degraded, and a colocated job
+// reporting twice as many ranks as cards must not be either.
+func TestDerivedDenominatorDoesNotDegrade(t *testing.T) {
+	t.Run("one rank per card", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{world: 32, noConfig: true}))
+		if v.Spec.RanksObserved != 32 || v.Spec.RanksExpected != 32 {
+			t.Fatalf("ranks = %d/%d, want 32/32", v.Spec.RanksObserved, v.Spec.RanksExpected)
+		}
+		if v.Ranks != "32/32*" {
+			t.Errorf("ranks display = %q, want 32/32*", v.Ranks)
+		}
+		if v.Spec.State == stateDegraded {
+			t.Errorf("state = degraded on a derived denominator that matches the cards: %v", v.Spec.Notes)
+		}
+	})
+
+	t.Run("a gap against the cards is not a rank gap", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{
+			world: 8, noConfig: true, skipRanks: map[int]bool{7: true},
+		}))
+		if v.Ranks != "7/8*" {
+			t.Errorf("ranks display = %q, want 7/8*", v.Ranks)
+		}
+		if v.Spec.State == stateDegraded {
+			t.Errorf("state = degraded on a derived denominator gap: %v", v.Spec.Notes)
+		}
+		if noteContains(v.Spec.Notes, "not observed: 7 of 8") {
+			t.Errorf("notes = %v, want no configured-rank-gap note for a derived denominator", v.Spec.Notes)
+		}
+	})
+
+	t.Run("colocated two ranks per card", func(t *testing.T) {
+		events, topo := buildRound(roundOpts{world: 32, noConfig: true})
+		// A colocated deployment runs two ranks on each card. The rank facts
+		// are per process, so the job reports 64 ranks while holding 32 cards.
+		for i := 0; i < 32; i++ {
+			pod, node := "train-"+itoa(i), factNode(i)
+			e := &event.Event{
+				TS: uint64(testNow.UnixMilli()), Kind: event.KindConfigFact, Source: "procfs",
+				EntityID: pod, Metric: metricRank, Value: number(float64(i + 32)),
+				PodName: pod, NodeID: node, PID: factPID(i),
+			}
+			events = append(events, e)
+		}
+		v := single(t, New(Options{}).Observe(events, topo, nil, testNow))
+		if v.Spec.RanksObserved != 64 || v.Spec.RanksExpected != 32 {
+			t.Fatalf("ranks = %d/%d, want 64/32", v.Spec.RanksObserved, v.Spec.RanksExpected)
+		}
+		if v.Ranks != "64/32*" {
+			t.Errorf("ranks display = %q, want 64/32*", v.Ranks)
+		}
+		if v.Spec.State == stateDegraded {
+			t.Errorf("state = degraded on a colocated job: %v", v.Spec.Notes)
+		}
+		if noteContains(v.Spec.Notes, "beyond config.world_size") {
+			t.Errorf("notes = %v, want no stale-config note when the denominator was derived", v.Spec.Notes)
+		}
+	})
+}
+
+// UTIL is the spread and LOW is the count of cards behind it. They are two
+// answers, not one string with three parts.
+func TestUtilAndLowAreSeparate(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{
+		utils: []float64{0.4, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95},
+	}))
+	if v.Util != "0.95/0.95" {
+		t.Errorf("util = %q, want the p50/p99 pair 0.95/0.95", v.Util)
+	}
+	if v.Low != "1" {
+		t.Errorf("low = %q, want the integer 1", v.Low)
+	}
+
+	none := single(t, observe(t, New(Options{}), roundOpts{noUtil: true}))
+	if none.Util != "-/-" || none.Low != "-" {
+		t.Errorf("util/low without a sample = %q/%q, want -/- and - (not zero)",
+			none.Util, none.Low)
+	}
+}
+
+// The three conditions are the describe layer: positive semantics, bounded to
+// three, and distinct in the four cases the view has to separate.
+func TestConditionsCoverTheFourCases(t *testing.T) {
+	t.Run("normal", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{}))
+		if len(v.Conditions) != 3 {
+			t.Fatalf("conditions = %d, want exactly 3", len(v.Conditions))
+		}
+		gotTypes := v.Conditions[0].Type + "," + v.Conditions[1].Type + "," + v.Conditions[2].Type
+		if gotTypes != "Scheduled,Observed,Progressing" {
+			t.Errorf("condition order = %s, want Scheduled,Observed,Progressing", gotTypes)
+		}
+
+		scheduled := conditionOf(t, v, conditionScheduled)
+		if scheduled.Status != metav1.ConditionTrue || scheduled.Reason != reasonPlaced {
+			t.Errorf("Scheduled = %s/%s, want True/Placed", scheduled.Status, scheduled.Reason)
+		}
+		if scheduled.Message != "8 pod(s) on 2 node(s)" {
+			t.Errorf("Scheduled message = %q", scheduled.Message)
+		}
+
+		observed := conditionOf(t, v, conditionObserved)
+		if observed.Status != metav1.ConditionTrue || observed.Reason != reasonAgentCovered {
+			t.Errorf("Observed = %s/%s, want True/AgentCovered", observed.Status, observed.Reason)
+		}
+		if observed.Message != "2 of 2 node(s) report ranks" {
+			t.Errorf("Observed message = %q", observed.Message)
+		}
+
+		progressing := conditionOf(t, v, conditionProgressing)
+		if progressing.Status != metav1.ConditionTrue || progressing.Reason != reasonAdvancing {
+			t.Errorf("Progressing = %s/%s, want True/Advancing", progressing.Status, progressing.Reason)
+		}
+		if progressing.Message != "last step 20s ago" {
+			t.Errorf("Progressing message = %q, want last step 20s ago", progressing.Message)
+		}
+	})
+
+	t.Run("no agent", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{noAgent: true}))
+		observed := conditionOf(t, v, conditionObserved)
+		if observed.Status != metav1.ConditionFalse || observed.Reason != reasonNoAgent {
+			t.Errorf("Observed = %s/%s, want False/NoAgent", observed.Status, observed.Reason)
+		}
+		if observed.Message != "no node of this job has an agent, so ranks and logs are invisible" {
+			t.Errorf("Observed message = %q", observed.Message)
+		}
+		// Invisible ranks are not a scheduling failure.
+		if scheduled := conditionOf(t, v, conditionScheduled); scheduled.Status != metav1.ConditionTrue {
+			t.Errorf("Scheduled = %s, want True: the pods are placed", scheduled.Status)
+		}
+	})
+
+	t.Run("no telemetry", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{noSteps: true}))
+		progressing := conditionOf(t, v, conditionProgressing)
+		if progressing.Status != metav1.ConditionFalse || progressing.Reason != reasonNoTelemetry {
+			t.Errorf("Progressing = %s/%s, want False/NoTelemetry", progressing.Status, progressing.Reason)
+		}
+		if progressing.Message != "no step or rollout fact has ever reached this job" {
+			t.Errorf("Progressing message = %q", progressing.Message)
+		}
+	})
+
+	t.Run("stalled", func(t *testing.T) {
+		v := single(t, observe(t, New(Options{}), roundOpts{stepAge: 12 * time.Minute}))
+		progressing := conditionOf(t, v, conditionProgressing)
+		if progressing.Status != metav1.ConditionFalse || progressing.Reason != reasonStalled {
+			t.Errorf("Progressing = %s/%s, want False/Stalled", progressing.Status, progressing.Reason)
+		}
+		if progressing.Message != "no progress for 12m" {
+			t.Errorf("Progressing message = %q, want no progress for 12m", progressing.Message)
+		}
+	})
+}
+
+// A pod the scheduler has not placed is not a blind spot: it is a scheduling
+// wait, and the condition says which.
+func TestScheduledConditionNotPlaced(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{noPlacement: true}))
+	scheduled := conditionOf(t, v, conditionScheduled)
+	if scheduled.Status != metav1.ConditionFalse || scheduled.Reason != reasonNotPlaced {
+		t.Errorf("Scheduled = %s/%s, want False/NotPlaced", scheduled.Status, scheduled.Reason)
+	}
+	if scheduled.Message != "0 of 8 pod(s) placed: waiting for gang scheduling" {
+		t.Errorf("Scheduled message = %q", scheduled.Message)
+	}
+}
+
+// A CPU coordinator pod has no accelerator placement, so the topology index
+// cannot answer whether it is scheduled. k8s-status can, and without that path
+// a running job would read as partially unscheduled forever.
+func TestScheduledConditionUsesPodScheduledFact(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{noPlacement: true, podScheduled: true}))
+	scheduled := conditionOf(t, v, conditionScheduled)
+	if scheduled.Status != metav1.ConditionTrue || scheduled.Reason != reasonPlaced {
+		t.Errorf("Scheduled = %s/%s, want True/Placed", scheduled.Status, scheduled.Reason)
+	}
+	if scheduled.Message != "8 pod(s) on 2 node(s)" {
+		t.Errorf("Scheduled message = %q, want 8 pod(s) on 2 node(s)", scheduled.Message)
+	}
+}
+
+// An agent that is present but has not found a rank is a different blind spot
+// from no agent at all.
+func TestObservedConditionNoRanks(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{noRanks: true}))
+	observed := conditionOf(t, v, conditionObserved)
+	if observed.Status != metav1.ConditionFalse || observed.Reason != reasonNoRanks {
+		t.Errorf("Observed = %s/%s, want False/NoRanks", observed.Status, observed.Reason)
+	}
+	if observed.Message != "0 of 2 node(s) report ranks" {
+		t.Errorf("Observed message = %q", observed.Message)
+	}
+}
+
+// A rollout-style job has no trainer step; a changed rollout sample is still
+// progress, and the message says which counter moved.
+func TestProgressingFromRollout(t *testing.T) {
+	v := single(t, observe(t, New(Options{}), roundOpts{
+		noSteps: true, rollout: ptrFloat(42), stepAge: 10 * time.Second,
+	}))
+	progressing := conditionOf(t, v, conditionProgressing)
+	if progressing.Status != metav1.ConditionTrue || progressing.Reason != reasonAdvancing {
+		t.Errorf("Progressing = %s/%s, want True/Advancing", progressing.Status, progressing.Reason)
+	}
+	if progressing.Message != "last rollout 10s ago" {
+		t.Errorf("Progressing message = %q, want last rollout 10s ago", progressing.Message)
 	}
 }

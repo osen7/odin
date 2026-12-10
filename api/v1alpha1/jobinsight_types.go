@@ -45,36 +45,46 @@ import (
 // spec write the same round performs, and so a reader that patches status
 // (marking an object finished by hand, say) cannot rewrite the numbers.
 // +kubebuilder:subresource:status
-// The columns are chosen for `kubectl get jobinsights`, which is the only
-// human-readable view of a job that exists. NAME is the object name, which is
-// the sid normalised to a DNS name; SID keeps the exact value when the
-// normalisation changed it.
-// +kubebuilder:printcolumn:name="SID",type=string,JSONPath=`.spec.sid`,priority=1
+// The columns are split into two layers. `kubectl get jobinsights` shows
+// NAME plus the eight default-priority columns below; `kubectl get -o wide`
+// adds the nine priority-1 columns. The default layer answers "whose job is
+// it, is it whole, is it moving"; the wide layer answers "what exactly is it
+// running and what is wrong with it". Everything at once was unreadable.
+//
+// NAME is the object name, which is the sid normalised to a DNS name, and is
+// the only identity column. There is no separate SID column: a normalised
+// NAME is the same job, and .spec.sid still carries the exact value for a
+// reader that needs it. RANKS, STEP, UTIL, LOW and the wide display strings
+// are status strings because a printer column cannot compute "31/32": it
+// evaluates one JSONPath and supports no arithmetic. The fields they render
+// are spec.ranksObserved/ranksExpected, spec.stepLast/stepTotal,
+// spec.gpuUtilP50/gpuUtilP99/gpuLowCards, spec.fetchLatP50US/fetchLatP99US
+// and spec.tcpRetrans/tcpRetransMax10s.
+//
+// RANKS prints "31/32" when 32 is config.world_size and "31/32*" when the
+// denominator was derived from the card count; see JobInsightStatus.Ranks.
 // +kubebuilder:printcolumn:name="USER",type=string,JSONPath=`.spec.user`
-// +kubebuilder:printcolumn:name="TYPE",type=string,JSONPath=`.spec.jobType`
-// +kubebuilder:printcolumn:name="STACK",type=string,JSONPath=`.spec.framework`
-// +kubebuilder:printcolumn:name="INTENT",type=string,JSONPath=`.spec.intent`
-// RANKS, STEP, GPU, FETCH and NET are status strings because a column cannot
-// compute "31/32": CRD printer columns evaluate one JSONPath and support no
-// arithmetic. The fields they render are spec.ranksObserved/ranksExpected,
-// spec.stepLast/stepTotal, spec.gpuUtilP50/gpuUtilP99/gpuLowCards,
-// spec.fetchLatP50US/fetchLatP99US and spec.tcpRetrans/tcpRetransMax10s.
-// +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
-// +kubebuilder:printcolumn:name="STEP",type=string,JSONPath=`.status.step`
-// +kubebuilder:printcolumn:name="WALL",type=string,JSONPath=`.status.wall`
-// +kubebuilder:printcolumn:name="WPS",type=number,JSONPath=`.spec.wps`
-// +kubebuilder:printcolumn:name="CARDS",type=integer,JSONPath=`.spec.cards`
-// +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu`
-// +kubebuilder:printcolumn:name="FETCH",type=string,JSONPath=`.status.fetch`
-// +kubebuilder:printcolumn:name="NET",type=string,JSONPath=`.status.net`
-// STUCK is the wait channel most of the job's ranks are blocked in. It is a
-// status string for the same reason RANKS is: the column reads
-// "ep_poll×8", which is spec.stuckWchan and spec.stuckRanks rendered together,
-// and a printer column cannot join two fields.
-// +kubebuilder:printcolumn:name="STUCK",type=string,JSONPath=`.status.stuck`
 // +kubebuilder:printcolumn:name="STATE",type=string,JSONPath=`.spec.state`
-// +kubebuilder:printcolumn:name="PHASE",type=string,JSONPath=`.status.phase`,priority=1
+// +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
+// +kubebuilder:printcolumn:name="GPUS",type=integer,JSONPath=`.spec.cards`
+// +kubebuilder:printcolumn:name="UTIL",type=string,JSONPath=`.status.util`
+// +kubebuilder:printcolumn:name="LOW",type=string,JSONPath=`.status.low`
+// +kubebuilder:printcolumn:name="STEP",type=string,JSONPath=`.status.step`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+//
+// The wide layer. STUCK is the wait channel most of the job's ranks are
+// blocked in; it is a status string for the same reason RANKS is, because the
+// column reads "ep_poll×8", which is spec.stuckWchan and spec.stuckRanks
+// rendered together.
+// +kubebuilder:printcolumn:name="TYPE",type=string,JSONPath=`.spec.jobType`,priority=1
+// +kubebuilder:printcolumn:name="STACK",type=string,JSONPath=`.spec.framework`,priority=1
+// +kubebuilder:printcolumn:name="INTENT",type=string,JSONPath=`.spec.intent`,priority=1
+// +kubebuilder:printcolumn:name="WALL",type=string,JSONPath=`.status.wall`,priority=1
+// +kubebuilder:printcolumn:name="WPS",type=number,JSONPath=`.spec.wps`,priority=1
+// +kubebuilder:printcolumn:name="FETCH",type=string,JSONPath=`.status.fetch`,priority=1
+// +kubebuilder:printcolumn:name="NET",type=string,JSONPath=`.status.net`,priority=1
+// +kubebuilder:printcolumn:name="STUCK",type=string,JSONPath=`.status.stuck`,priority=1
+// +kubebuilder:printcolumn:name="PHASE",type=string,JSONPath=`.status.phase`,priority=1
 type JobInsight struct {
 	metav1.TypeMeta `json:",inline"`
 	// +optional
@@ -138,12 +148,16 @@ type JobInsightSpec struct {
 	Nodes []string `json:"nodes,omitempty"`
 
 	// RanksObserved is how many distinct ranks the node agents reported for
-	// this job this round. RanksExpected is what the job's own config says the
-	// world size is (config.world_size), or 0 when the config did not say.
+	// this job this round: "how much of the job can we actually see?"
+	// RanksExpected is the size the job says it has: "how big does the job
+	// claim to be?" It is config.world_size when the config was readable, or
+	// the card count when the config was not (the RANKS column then prints a
+	// trailing "*" so the substitution is visible).
 	//
 	// The pair is the honest way to state rank coverage: a job with 31 of 32
 	// ranks visible is neither healthy nor invisible, and a single number
-	// cannot say that.
+	// cannot say that. The two numbers answer different questions, which is
+	// why the derived denominator must not be read as a configured one.
 	RanksObserved int `json:"ranksObserved"`
 	RanksExpected int `json:"ranksExpected"`
 
@@ -204,9 +218,15 @@ type JobInsightSpec struct {
 	FetchLatP50US int64 `json:"fetchLatP50US"`
 	FetchLatP99US int64 `json:"fetchLatP99US"`
 
-	// Cards is how many accelerators the job holds: the sum of the scheduler's
-	// per-pod requests when the topology knows them, otherwise the number of
-	// distinct devices DCGM or the node agent attributed to the job.
+	// Cards is how many accelerators the job holds: "how much hardware did the
+	// scheduler give this job?" It is the sum of the scheduler's per-pod
+	// requests when the topology knows them, otherwise the number of distinct
+	// devices DCGM or the node agent attributed to the job.
+	//
+	// It is a scale, not a health signal. GPUS in `kubectl get` prints it; the
+	// per-card distribution is GPUUtilP50, GPUUtilP99 and GPULowCards, and the
+	// rank count is RanksObserved. A job can hold 32 cards and still have no
+	// visible rank.
 	Cards int `json:"cards"`
 
 	// GPUUtilP50, GPUUtilP99 and GPULowCards describe the job's cards as a
@@ -215,9 +235,12 @@ type JobInsightSpec struct {
 	// A job runs tens to hundreds of cards, so per-card columns would be
 	// unreadable and a job-wide mean would hide exactly the case that matters:
 	// seven cards at 95% and one at 40% is a straggler, and its mean is 88%.
-	// The percentiles say how wide the spread is, and GPULowCards says how many
-	// cards sit below 60% of the job's median utilisation -- the count of
-	// "cards that are not pulling their weight".
+	// The percentiles say how wide the spread is -- P50 "how busy is a typical
+	// card", P99 "how busy is the busiest card" -- and GPULowCards says how
+	// many cards sit below 60% of the job's median utilisation: "how many
+	// cards are not pulling their weight". UTIL prints the two percentiles and
+	// LOW prints this count, so the three numbers answer three different
+	// questions instead of being one unreadable string.
 	//
 	// The values are fractions in [0,1] (gr_engine_active), the same unit DCGM
 	// reports, not percentages.
@@ -323,18 +346,30 @@ type JobInsightStatus struct {
 	// normally.
 	FinishReason string `json:"finishReason,omitempty"`
 
-	// Ranks, Step, GPU, Fetch, Net and Stuck are the printer-column renderings
-	// of the spec numbers: "31/32", "1200/5000", "0.94/0.99/1", "3/400ms",
-	// "12/7", "ep_poll×8".
+	// Ranks, Step, Util, Low, Fetch, Net, Wall and Stuck are the printer-column
+	// renderings of the spec numbers: "31/32", "1200/5000", "0.94/0.99",
+	// "1", "3/400ms", "12/7", "1.6s", "ep_poll×8".
 	//
 	// They exist because a CRD printer column evaluates exactly one JSONPath
 	// and cannot combine two fields, and "31/32" is the reading that makes a
 	// missing rank obvious at a glance. They are derived on every write and
 	// never read back by Odin, so they cannot disagree with the spec for
 	// longer than one round.
+	//
+	// Ranks carries the denominator's provenance: "31/32" means the 32 came
+	// from config.world_size and a gap is a real missing rank; "31/32*" means
+	// the 32 was derived from the card count because the config was not
+	// readable. The star is the whole point -- without it "32/32" would look
+	// like "all ranks present" when it only means "one rank per card", which
+	// is not the same claim.
 	Ranks string `json:"ranks,omitempty"`
 	Step  string `json:"step,omitempty"`
-	GPU   string `json:"gpu,omitempty"`
+	// Util is the two utilisation percentiles, "p50/p99", and Low is the
+	// count of cards below the job's median threshold. They were one column
+	// ("0.94/0.99/1") before; split apart, UTIL answers "how wide is the
+	// spread" and LOW answers "how many cards are behind".
+	Util string `json:"util,omitempty"`
+	Low  string `json:"low,omitempty"`
 	// Fetch is the read-latency pair and Net the retransmit pair. Both print
 	// "-" when the eBPF probe delivered nothing for the job.
 	Fetch string `json:"fetch,omitempty"`
@@ -348,6 +383,17 @@ type JobInsightStatus struct {
 	// blocked in ep_poll, "-" when no wchan fact reached the job. The dash is
 	// the same statement Fetch and Net print it for: nothing was measured.
 	Stuck string `json:"stuck,omitempty"`
+
+	// Conditions is the bounded, three-part answer `kubectl describe` renders:
+	// Scheduled (can the pods run), Observed (can Odin see the job) and
+	// Progressing (is it moving). They are recomputed every round, but
+	// LastTransitionTime only moves when a Status flips.
+	//
+	// This is deliberately not another notes list. Notes explain individual
+	// missing inputs and can grow to ten or more; conditions are the three
+	// questions a reader starts with, and `kubectl describe` already knows how
+	// to print metav1.Condition without a custom template.
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // JobInsightList contains a list of JobInsight.
