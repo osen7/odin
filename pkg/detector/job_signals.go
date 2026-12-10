@@ -108,6 +108,14 @@ type jobSignal struct {
 	// when the topology has no placement for the job.
 	cards int
 
+	// ranks are the process ranks the node agents observed this round. They are
+	// the coverage half of "can this job's progress be judged": a utilisation
+	// sample arrives from DCGM for every node, but the step and wait-channel
+	// facts only exist on nodes that run an agent. A job with no rank and no
+	// progress fact is unmeasured, not stalled, and the compute-stalled rule
+	// refuses to judge it (see JobComputeStalledDetector).
+	ranks map[int]struct{}
+
 	// util is keyed by DCGM's device key ("gpu-3@node-a"). The three maps are
 	// kept apart because they are different gauges: gr_engine_active answers
 	// "is the engine issuing work", gpu_util_ratio says only that a kernel is
@@ -122,8 +130,14 @@ type jobSignal struct {
 	// an unchanged value across rounds is the absence of progress.
 	hasStepIndex bool
 	stepIndex    int64
-	hasStepDur   bool
-	stepDurTS    uint64
+	// stepIndexTS is when the counter last moved, not when it was read. The
+	// agent republishes the fact every round with the older timestamp of the
+	// last move (see logtail.StepIndexEvent), which is what makes "the counter
+	// has been still for eighteen hours" measurable even on the first round
+	// after the Hub starts.
+	stepIndexTS uint64
+	hasStepDur  bool
+	stepDurTS   uint64
 
 	hasRollout    bool
 	rolloutSample int64
@@ -134,8 +148,13 @@ type jobSignal struct {
 	wchan     map[string]*wchanCount
 	wchanSelf map[string]*wchanCount
 
-	// signatures are this round's log.signature summaries, keyed by text.
-	signatures map[string]*logSignature
+	// signatures are this round's log.signature summaries that the strict
+	// parser accepted, keyed by text. rawSignatures keeps every signature fact
+	// this round, including the producer's clock-only form, because the stall
+	// scene only needs the count and the text and must not lose a clue to a
+	// timestamp format the strict parser rejects.
+	signatures    map[string]*logSignature
+	rawSignatures []*event.Event
 
 	// Evidence, one bounded slice per kind. The scene builder concatenates and
 	// caps them; keeping them apart means a chatty category cannot push the
@@ -164,6 +183,7 @@ type pidKey struct {
 func newJobSignal() *jobSignal {
 	return &jobSignal{
 		pods:       make(map[topology.PodKey]struct{}),
+		ranks:      make(map[int]struct{}),
 		util:       make(map[string]float64),
 		smActive:   make(map[string]float64),
 		utilOther:  make(map[string]float64),
@@ -370,6 +390,19 @@ func (j *jobSignal) addFact(e *event.Event) {
 			j.utilSample = append(j.utilSample, e)
 		}
 
+	case metricRank:
+		// A rank is the node agent's statement that it can see this process.
+		// It is the coverage signal the compute-stalled rule needs: DCGM reads
+		// every node, but step facts only exist where an agent runs.
+		if e.Kind != event.KindConfigFact || e.Source != agentFactSource {
+			return
+		}
+		v, ok := numericFact(e)
+		if !ok || v < 0 || math.Trunc(v) != v {
+			return
+		}
+		j.ranks[int(v)] = struct{}{}
+
 	case metricStepDuration:
 		if !isStepDurationEvent(e) {
 			return
@@ -387,9 +420,15 @@ func (j *jobSignal) addFact(e *event.Event) {
 		if !ok || v < 0 || math.Trunc(v) != v {
 			return
 		}
-		if !j.hasStepIndex || int64(v) > j.stepIndex {
+		switch {
+		case !j.hasStepIndex || int64(v) > j.stepIndex:
 			j.stepIndex = int64(v)
 			j.hasStepIndex = true
+			j.stepIndexTS = e.TS
+		case int64(v) == j.stepIndex && e.TS > j.stepIndexTS:
+			// Several ranks report the same counter at different times. The
+			// job moved when the last of them reached this value.
+			j.stepIndexTS = e.TS
 		}
 		if len(j.stepSample) < 6 {
 			j.stepSample = append(j.stepSample, e)
@@ -427,6 +466,9 @@ func (j *jobSignal) addFact(e *event.Event) {
 	case MetricLogSignature:
 		if e.Value.Kind != event.ValueText {
 			return
+		}
+		if len(j.rawSignatures) < 8 {
+			j.rawSignatures = append(j.rawSignatures, e)
 		}
 		sig, ok := parseLogSignature(e.Value.Text)
 		if !ok {
@@ -490,6 +532,31 @@ func (j *jobSignal) bumpWchan(dst map[string]*wchanCount, name string, e *event.
 // reported a gauge. The three gauges are tried in order of strength, not mixed:
 // their units and meanings differ.
 func (j *jobSignal) medianUtil() (float64, bool) {
+	vals, ok := j.utilValues()
+	if !ok {
+		return 0, false
+	}
+	return vals[(len(vals)-1)/2], true
+}
+
+// computing reports whether the cards are doing work. It is the complement of
+// "idle" only when a gauge exists; a job with no utilisation sample is
+// unmeasured, not idle.
+func (j *jobSignal) computing() bool {
+	p50, ok := j.medianUtil()
+	return ok && p50 >= jobGPUFloor
+}
+
+// rankCount is how many process ranks the node agents reported for the job.
+// Zero means no agent sees a process of this job, which is the coverage
+// condition the compute-stalled rule checks before judging progress.
+func (j *jobSignal) rankCount() int { return len(j.ranks) }
+
+// utilValues returns the job's per-card utilisation from the strongest gauge
+// that reported any, sorted ascending. The order of the maps is the same as
+// medianUtil's: gr_engine_active, then sm_active, then gpu_util_ratio. The
+// values are not mixed across gauges, because their units differ.
+func (j *jobSignal) utilValues() ([]float64, bool) {
 	for _, m := range []map[string]float64{j.util, j.smActive, j.utilOther} {
 		if len(m) == 0 {
 			continue
@@ -499,17 +566,44 @@ func (j *jobSignal) medianUtil() (float64, bool) {
 			vals = append(vals, v)
 		}
 		sort.Float64s(vals)
-		return vals[(len(vals)-1)/2], true
+		return vals, true
 	}
-	return 0, false
+	return nil, false
 }
 
-// computing reports whether the cards are doing work. It is the complement of
-// "idle" only when a gauge exists; a job with no utilisation sample is
-// unmeasured, not idle.
-func (j *jobSignal) computing() bool {
-	p50, ok := j.medianUtil()
-	return ok && p50 >= jobGPUFloor
+// stragglerStats counts the cards below ratio of the job's median utilisation,
+// the same definition pkg/insight publishes as GPULowCards (below 60% of the
+// job's median). It returns the measured card count as total: a card with no
+// utilisation sample cannot be called low or healthy, and including it in the
+// denominator would dilute the share with cards the rule did not judge.
+//
+// The median is the lower median of the sorted values, which for the 50th
+// percentile is the same value pkg/insight's nearest-rank percentile returns.
+func (j *jobSignal) stragglerStats(ratio float64) (low, total int, med, lowest float64, ok bool) {
+	vals, ok := j.utilValues()
+	if !ok {
+		return 0, 0, 0, 0, false
+	}
+	total = len(vals)
+	med = vals[(total-1)/2]
+	lowest = vals[0]
+	threshold := med * ratio
+	for _, v := range vals {
+		if v < threshold {
+			low++
+		}
+	}
+	return low, total, med, lowest, true
+}
+
+// maxUtil returns the highest card utilisation from the strongest gauge that
+// reported any, for the "median X%, max Y%" sentence a stall needs.
+func (j *jobSignal) maxUtil() (float64, bool) {
+	vals, ok := j.utilValues()
+	if !ok {
+		return 0, false
+	}
+	return vals[len(vals)-1], true
 }
 
 // cardCount is the number of cards the job holds: the scheduler's placement
@@ -643,25 +737,53 @@ func parseWchanSelf(text string) (string, bool) {
 	return name, true
 }
 
+// Progress kinds name which fact moved, so a report can say "step" or
+// "rollout" instead of only "something advanced".
+const (
+	progressKindStepIndex    = "step_index"
+	progressKindStepDuration = "step_duration_ms"
+	progressKindRollout      = "rollout_sample"
+)
+
 // progressBaseline is what the idle, waiting and storm rules need to answer
 // "has this job advanced". It survives rounds because the answer spans them: a
 // round with no step fact is exactly the round a stalled job produces.
 type progressBaseline struct {
 	lastSeenTS uint64
-	// lastProgressTS is when the job last showed progress. Zero means no
-	// progress fact has ever been seen, which is a different statement from
-	// "progress stopped at the zero time".
+	// lastProgressTS is when the job last showed progress, dated by the fact
+	// that moved rather than by the round that noticed it. The step counter is
+	// republished with the timestamp of its last move, so this survives a Hub
+	// restart: a job stuck for eighteen hours reports eighteen hours even on
+	// the first round Odin sees it. Zero means no progress fact has ever been
+	// seen, which is a different statement from "progress stopped at the zero
+	// time".
 	lastProgressTS uint64
+	// lastProgressKind is progressKind* for the fact behind lastProgressTS.
+	lastProgressKind string
 
 	lastStepIndex    int64
 	hasStepIndex     bool
 	lastStepDurTS    uint64
 	lastRollout      int64
 	hasRolloutSample bool
+	// rolloutChanged is whether the rollout sample moved this round. The
+	// straggler rule ages the generation phase by rounds from this signal.
+	rolloutChanged bool
 
 	// missed counts consecutive rounds the job was absent. It resets the
 	// streak, because an absent job is not evidence for a continuing one.
 	missed int
+}
+
+// progressObserved reports whether any progress fact has ever reached the job.
+//
+// It is not the same as "the job has advanced": a step counter that has never
+// moved is still a counter that can be watched, and a job whose ranks an agent
+// can see is covered even before its first step. The compute-stalled rule uses
+// this as one half of its coverage test -- a job with neither a rank nor a
+// progress fact is unmeasured, not stalled (see JobComputeStalledDetector).
+func (b *progressBaseline) progressObserved() bool {
+	return b.hasStepIndex || b.lastStepDurTS > 0 || b.hasRolloutSample
 }
 
 // observe records this round's progress facts and reports whether the job
@@ -674,14 +796,30 @@ type progressBaseline struct {
 func (b *progressBaseline) observe(j *jobSignal, roundTS uint64) bool {
 	returned := b.missed > 0
 	b.missed = 0
+	b.rolloutChanged = false
 	if roundTS > b.lastSeenTS {
 		b.lastSeenTS = roundTS
 	}
 
+	// progressed is the round's answer; kind/factTS carry the newest progress
+	// fact behind it, so the report can name what moved and date it by the
+	// fact's own clock rather than by this round's.
 	progressed := false
+	kind := ""
+	factTS := uint64(0)
+	consider := func(k string, ts uint64) {
+		if ts == 0 {
+			ts = roundTS
+		}
+		if factTS == 0 || ts > factTS {
+			factTS, kind = ts, k
+		}
+	}
+
 	if j.hasStepIndex {
 		if !b.hasStepIndex || j.stepIndex > b.lastStepIndex {
 			progressed = true
+			consider(progressKindStepIndex, j.stepIndexTS)
 		}
 		if !b.hasStepIndex || j.stepIndex > b.lastStepIndex {
 			b.lastStepIndex = j.stepIndex
@@ -690,17 +828,23 @@ func (b *progressBaseline) observe(j *jobSignal, roundTS uint64) bool {
 	}
 	if j.hasStepDur && j.stepDurTS > b.lastStepDurTS {
 		progressed = true
+		consider(progressKindStepDuration, j.stepDurTS)
 		b.lastStepDurTS = j.stepDurTS
 	}
 	if j.hasRollout {
 		if !b.hasRolloutSample || j.rolloutSample != b.lastRollout {
 			progressed = true
+			b.rolloutChanged = true
+			consider(progressKindRollout, j.rolloutTS)
 		}
 		b.lastRollout = j.rolloutSample
 		b.hasRolloutSample = true
 	}
-	if progressed {
-		b.lastProgressTS = roundTS
+	// Never move the timestamp backwards: a counter republished with an old
+	// move time is older evidence than a duration fact that arrived after it.
+	if progressed && kind != "" && factTS >= b.lastProgressTS {
+		b.lastProgressTS = factTS
+		b.lastProgressKind = kind
 	}
 	// A job returning after an absence is not a confirmed streak even when its
 	// counters happen to look new; the caller resets on true.
