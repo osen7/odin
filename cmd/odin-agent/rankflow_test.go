@@ -327,6 +327,15 @@ func TestFactSource_RankAndPeerFacts(t *testing.T) {
 			CmdlineGone: 3,
 		},
 	}
+	// The network round's wall-clock duration belongs to the machine running the
+	// test, so it is asserted for being a duration and then taken out of the
+	// comparison. The fixture has no RDMA tree, so every other net counter is
+	// zero and stays in it: "no witness could speak here" is part of what this
+	// round is asserting.
+	if stats.Net.MS <= 0 {
+		t.Errorf("net_ms = %v, want the round's duration", stats.Net.MS)
+	}
+	stats.Net.MS = 0
 	if stats != wantStats {
 		t.Errorf("stats = %s\nwant    %s", stats, wantStats)
 	}

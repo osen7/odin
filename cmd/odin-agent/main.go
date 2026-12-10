@@ -58,6 +58,7 @@ import (
 	"time"
 
 	"github.com/osen7/odin/pkg/event"
+	"github.com/osen7/odin/pkg/netobs/host"
 	"github.com/osen7/odin/pkg/source"
 	"github.com/osen7/odin/pkg/vmexport"
 )
@@ -178,6 +179,11 @@ type collection struct {
 	rdma  *source.RDMASource
 	proc  *source.ProcSource
 	facts *factSource
+	// net is the host-side network witness: the RDMA port counters and the
+	// ethtool tables, stated in the one vocabulary pkg/netobs defines. It is
+	// here and not in the Hub for the same reason as /sys itself: a node's
+	// counters describe only the machine reading them.
+	net *host.Collector
 	// ebpf is the kernel-side probe. Empty without -tags ebpf, and its
 	// collection returns nothing rather than an error, so the rest of the round
 	// is unaffected on kernels that cannot attach it.
@@ -212,6 +218,7 @@ func newCollection(node, root string, tailFromStart bool) *collection {
 		rdma:  source.NewRDMASourceAt(root, node),
 		proc:  source.NewProcSourceAt(root, node),
 		facts: newFactSource(node, root, tailFromStart),
+		net:   host.NewCollector(root, node),
 		ebpf:  newEBPFIO(),
 	}
 }
@@ -230,6 +237,11 @@ func (c *collection) refresh() {
 
 	events := append(c.rdma.Collect(), c.proc.Collect()...)
 	events = append(events, facts...)
+	// Host-side network signals. A witness that is not on this node is skipped
+	// silently; the round's counters are what says how many spoke.
+	netEvents, netRound := c.collectNet(ts)
+	events = append(events, netEvents...)
+	stats.Net = netRound
 	// Kernel-side IO latency and retransmits. Attributed per pid, which is the
 	// only granularity the probe can promise; the hub maps pid to job.
 	events = append(events, c.ebpf.Collect(ts)...)
