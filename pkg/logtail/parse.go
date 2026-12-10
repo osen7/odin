@@ -2,6 +2,7 @@ package logtail
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -52,7 +53,34 @@ type StepLine struct {
 	// therefore not a step boundary and must not be fed to a step-duration
 	// builder; Rollout is how a consumer tells the two kinds of line apart.
 	Rollout *RolloutStatus
+
+	// Train carries the numeric signals this line states, in the order they
+	// appeared, already reduced to Odin's canonical names. It is separate from
+	// Rest and from pkg/metrics on purpose: pkg/metrics skips NaN and Inf
+	// because a detector cannot compare them, and these signals must keep them
+	// (a non-finite loss is the fault, not a malformed sample).
+	Train []TrainMetric
 }
+
+// TrainMetric is one numeric training signal read from a progress line.
+//
+// Value is a float64 even when it is NaN or an infinity: the producer formatted
+// a float, the detector needs to see the float, and turning it into a string or
+// dropping it would hide exactly the value that matters.
+type TrainMetric struct {
+	Name  string
+	Value float64
+}
+
+// Canonical names of the training signals this package produces. They are wire
+// names, like the step metrics in event.go; a producer and a detector that spell
+// one differently would silently stop meeting.
+const (
+	MetricTrainGradNorm  = "train.grad_norm"
+	MetricTrainLoss      = "train.loss"
+	MetricTrainLR        = "train.lr"
+	MetricTrainLossScale = "train.loss_scale"
+)
 
 // RolloutStatus is the payload of one RolloutServerStatus line.
 //
@@ -189,7 +217,8 @@ func parseVerl(line string) (StepLine, string, bool) {
 		// The marker the parser consumed, so Rest is the metric block. The
 		// local step is the token to cut at: the global one is printed as
 		// training/global_step and appears after it.
-		Rest: afterMarker(line, "step:"+strconv.Itoa(s.Step)),
+		Rest:  afterMarker(line, "step:"+strconv.Itoa(s.Step)),
+		Train: verlTrainMetrics(line),
 	}
 	return out, seq, true
 }
@@ -260,7 +289,115 @@ func (Megatron) Parse(line string) (StepLine, bool) {
 		// what a caller with the config can do instead.
 		Tokens: 0,
 		Rest:   strings.TrimLeft(line[m[1]:], " |"),
+		Train:  megatronTrainMetrics(line),
 	}, true
+}
+
+// verlTrainMetrics reads the three training signals verl prints on its
+// per-step trainer line:
+//
+//	... - actor/loss:0.00018074455776694395 - actor/grad_norm:0.04948007728878065 - actor/lr:1e-06 - ...
+//
+// The keys are matched exactly as verl prints them. A line from the RL pipeline
+// can carry a thousand fields; three map lookups do not need a regexp, and the
+// split on " - " is the same delimiter pkg/metrics uses, so a field cannot be
+// found by one parser and missed by the other.
+func verlTrainMetrics(line string) []TrainMetric {
+	var out []TrainMetric
+	for _, field := range strings.Split(line, " - ") {
+		key, value, ok := strings.Cut(field, ":")
+		if !ok {
+			continue
+		}
+		var name string
+		switch strings.TrimSpace(key) {
+		case "actor/loss":
+			name = MetricTrainLoss
+		case "actor/grad_norm":
+			name = MetricTrainGradNorm
+		case "actor/lr":
+			name = MetricTrainLR
+		default:
+			continue
+		}
+		if v, ok := parseTrainFloat(value); ok {
+			out = append(out, TrainMetric{Name: name, Value: v})
+		}
+	}
+	return out
+}
+
+// megatronTrainMetrics reads the numeric signals from Megatron-LM's iteration
+// line. The line states them as "key: value |" fields after the progress
+// marker; the exact spellings come from megatron/training/training.py:
+//
+//	learning rate: 1.000000E-06 | ... | lm loss: 1.234567E+00 | loss scale: 65536.0 | grad norm: 0.123 |
+//
+// loss scale is emitted only when the line prints it. This Megatron version
+// prints it unconditionally, but a configuration that omits it must not produce
+// a fabricated 1.0: "the line did not say" and "the scale is one" are different
+// facts, and only the second is evidence about FP16.
+func megatronTrainMetrics(line string) []TrainMetric {
+	var out []TrainMetric
+	for _, field := range strings.Split(line, " | ") {
+		// The last field ends with "|" and no trailing space, so TrimSuffix
+		// rather than Split alone; otherwise the final numeric keeps a pipe and
+		// is silently skipped.
+		field = strings.TrimSuffix(strings.TrimSpace(field), "|")
+		key, value, ok := strings.Cut(field, ":")
+		if !ok {
+			continue
+		}
+		var name string
+		switch strings.TrimSpace(key) {
+		case "lm loss":
+			name = MetricTrainLoss
+		case "grad norm":
+			name = MetricTrainGradNorm
+		case "learning rate":
+			name = MetricTrainLR
+		case "loss scale":
+			name = MetricTrainLossScale
+		default:
+			continue
+		}
+		if v, ok := parseTrainFloat(value); ok {
+			out = append(out, TrainMetric{Name: name, Value: v})
+		}
+	}
+	return out
+}
+
+// parseTrainFloat parses a value from either producer and keeps NaN and the
+// infinities. strconv owns the normal decimal and exponent forms; the special
+// spellings are handled explicitly because Python prints the three
+// lower-case forms ("nan", "inf", "-inf") that strconv does not all accept, and
+// because Python's numpy wrapper is printed around a value on some verl lines.
+func parseTrainFloat(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	// np.float64(0.001) / np.int64(3), as verl prints a metric when the
+	// aggregation returned a numpy scalar. Unwrap only a balanced call.
+	if strings.HasPrefix(s, "np.") {
+		if i := strings.IndexByte(s, '('); i >= 0 && strings.HasSuffix(s, ")") {
+			s = strings.TrimSpace(s[i+1 : len(s)-1])
+		}
+	}
+	switch strings.ToLower(s) {
+	case "nan", "+nan", "-nan":
+		return math.NaN(), true
+	case "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), true
+	case "-inf", "-infinity":
+		return math.Inf(-1), true
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // RolloutServerStatus recognises the asynchronous rollout server's status line,
