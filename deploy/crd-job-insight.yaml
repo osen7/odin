@@ -217,8 +217,10 @@ spec:
                   description: 报出该 wchan 的 rank 数(一个 rank 一条事实)
                 state:
                   type: string
-                  description: healthy / degraded / stalled / failed / unknown
-                  enum: [healthy, degraded, stalled, failed, unknown]
+                  description: >-
+                    running(在算) / waiting(没在算,但知道在等什么) / idle(卡可见且闲着) /
+                    degraded / stalled / failed / unknown(什么数据都没有)
+                  enum: [running, waiting, idle, degraded, stalled, failed, unknown]
                 notes:
                   type: array
                   description: 这份视图缺什么、状态为什么是这样。"看不见"写在这里,而不是写成健康
