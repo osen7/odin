@@ -754,6 +754,15 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	case stuckWchan != "":
 		state = stateWaiting
 		notes = append(notes, "waiting: no compute, and ranks are parked in "+stuckWchan)
+	case len(utils) > 0:
+		// The cards are visible and they are not working. That is a finding, not
+		// an absence: "allocated, idle" is what a job waiting on its own
+		// pipeline looks like from the GPU side, and it is worth a row of its
+		// own. Unknown is reserved for a job nothing reached at all.
+		state = stateIdle
+		notes = append(notes, "idle: the job's cards are visible and the median "+
+			"utilisation is below "+formatPct(computingFloor)+", with no wait "+
+			"channel to say why")
 	case expected > 0 && observed == 0:
 		// Nothing was observed. That is not the same as a job with no ranks:
 		// with no agent on its nodes we cannot see ranks at all.
@@ -816,6 +825,7 @@ const (
 	stateDegraded = "degraded"
 	stateRunning  = "running"
 	stateWaiting  = "waiting"
+	stateIdle     = "idle"
 	stateStalled  = "stalled"
 	stateFailed   = "failed"
 	stateUnknown  = "unknown"
@@ -1159,4 +1169,9 @@ func intentOf(set string, hasSteps bool) (string, string) {
 	default:
 		return "", ""
 	}
+}
+
+// formatPct renders a fraction as a percentage for the notes.
+func formatPct(v float64) string {
+	return strconv.FormatFloat(v*100, 'f', 0, 64) + "%"
 }
