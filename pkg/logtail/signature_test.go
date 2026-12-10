@@ -341,7 +341,13 @@ func TestSignatureEventText(t *testing.T) {
 	}
 	// Full timestamps: the consumer parses RFC 3339, and a clock without a date
 	// is ambiguous across midnight -- which is when a long stall gets looked at.
-	want := "count=1 first=2026-12-09T09:23:03Z last=2026-12-09T09:23:03Z | ERROR:<ts>:omega failed <n>"
+	//
+	// The expected value is derived from the same local clock the parser reads,
+	// so the assertion holds wherever the tests run. Hardcoding the UTC value
+	// made this pass in CST and fail on a UTC runner, which is how CI stayed red
+	// while the same command was green locally.
+	logged := time.Date(2026, 12, 9, 17, 23, 3, 0, time.Local).UTC().Format(time.RFC3339)
+	want := "count=1 first=" + logged + " last=" + logged + " | ERROR:<ts>:omega failed <n>"
 	if e.Value.Text != want {
 		t.Errorf("text = %q, want %q", e.Value.Text, want)
 	}
