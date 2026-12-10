@@ -809,9 +809,14 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// a step. The threshold is a fiftieth of the card, well above the sampling
 	// floor and well below a training kernel, and it is applied to the median so
 	// that one busy card among eight idle ones does not answer for the job.
+	// Any card working means the job is computing. The median was wrong here and
+	// wrong in a way that mattered: a job holding thirty-two cards and running on
+	// two of them has a median of zero, so a working job read as idle and the
+	// idle rule fired on it. How evenly the cards are used is a different
+	// question, answered by the low-card count, not by this one.
 	computing := false
 	if len(utils) > 0 {
-		computing = percentile(utils, 0.50) >= computingFloor
+		computing = percentile(utils, 0.99) >= computingFloor
 	}
 
 	// --- the state --------------------------------------------------------

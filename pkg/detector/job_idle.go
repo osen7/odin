@@ -129,7 +129,10 @@ func (d *JobIdleDetector) Detect(events []*event.Event, topo *topology.Index) []
 		progressed := st.observe(j, round.ts)
 
 		cards := j.cardCount()
-		p50, hasUtil := j.medianUtil()
+		// Any card working means the job is working. The median said otherwise
+		// for a colocated job running on two of its thirty-two cards, and the
+		// rule then reported a computing job as idle for five minutes.
+		p50, hasUtil := j.maxUtil()
 		idle := hasUtil && cards > 0 && p50 < jobGPUFloor
 
 		if progressed || !idle {
