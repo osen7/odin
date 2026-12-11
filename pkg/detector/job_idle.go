@@ -302,10 +302,18 @@ func (d *JobIdleDetector) Detect(events []*event.Event, topo *topology.Index) []
 			// A MIG profile or a driver reset changed the denominator; the
 			// window is no longer comparable and a percentage across it would
 			// be a guess.
+			//
+			// Read the previous capacity before resetting: resetStreak drops
+			// the window, and reading it afterwards panicked the hub with an
+			// index out of range on the first capacity change of a job. A
+			// detector must never be able to take the process down; this is the
+			// one place where clearing state and reporting about that state
+			// happened in the wrong order.
+			previous := st.fb[n-1].capacity
 			st.resetStreak()
 			d.note(sid, JobIdleStateNoFramebuffer, fmt.Sprintf(
 				"framebuffer capacity changed from %.1f GiB to %.1f GiB; cannot compare the window",
-				bytesToGiB(st.fb[n-1].capacity), bytesToGiB(capacity)))
+				bytesToGiB(previous), bytesToGiB(capacity)))
 			continue
 		}
 
