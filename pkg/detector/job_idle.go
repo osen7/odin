@@ -301,14 +301,9 @@ func (d *JobIdleDetector) Detect(events []*event.Event, topo *topology.Index) []
 		if n := len(st.fb); n > 0 && fbCapacityChanged(st.fb[n-1].capacity, capacity) {
 			// A MIG profile or a driver reset changed the denominator; the
 			// window is no longer comparable and a percentage across it would
-			// be a guess.
-			//
-			// Read the previous capacity before resetting: resetStreak drops
-			// the window, and reading it afterwards panicked the hub with an
-			// index out of range on the first capacity change of a job. A
-			// detector must never be able to take the process down; this is the
-			// one place where clearing state and reporting about that state
-			// happened in the wrong order.
+			// be a guess. Capture the old capacity before resetStreak: the
+			// reset clears the window, and reading it afterwards is a panic,
+			// not a diagnostic.
 			previous := st.fb[n-1].capacity
 			st.resetStreak()
 			d.note(sid, JobIdleStateNoFramebuffer, fmt.Sprintf(

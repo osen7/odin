@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	sigSID = "job-1234"
+	sigSID = "bt-idle-1"
 	sigNS  = "training"
 )
 
@@ -392,6 +392,33 @@ func TestFBSteadyLimitIsTheSmallerOfTwoPercentAndTwoGiB(t *testing.T) {
 	}
 	if got, want := fbSteadyLimit(140*gpuBytesPerGiB), float64(2*gpuBytesPerGiB); got != want {
 		t.Errorf("limit for 140 GiB = %.0f bytes, want %.0f (2 GiB cap)", got, want)
+	}
+}
+
+// A framebuffer-capacity change (a MIG profile, a driver reset, a different
+// card set) restarts the window. The reset clears the slice the note reads, so
+// this is also the regression test for a use-after-reset panic.
+func TestJobIdleSurvivesAFramebufferCapacityChange(t *testing.T) {
+	det := &JobIdleDetector{}
+	rounds := runSignal(t, det, 2, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
+		evs, topo := signalRound(ts, sigSID, 1, 0.0, "")
+		free := float64(20 * gpuBytesPerGiB)
+		if i >= 1 {
+			free = 44 * gpuBytesPerGiB // 48 GiB total instead of 24 GiB
+		}
+		return withFramebuffer(ts, evs, 4*gpuBytesPerGiB, free), topo
+	})
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported a scene across a capacity change", i+1)
+		}
+	}
+	note := noteFor(t, det.Notes(), sigSID)
+	if note.State != JobIdleStateNoFramebuffer {
+		t.Errorf("state = %q, want %q", note.State, JobIdleStateNoFramebuffer)
+	}
+	if !strings.Contains(note.Detail, "capacity changed") {
+		t.Errorf("note = %q, want the capacity change named", note.Detail)
 	}
 }
 
