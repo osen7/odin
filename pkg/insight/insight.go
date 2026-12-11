@@ -258,6 +258,41 @@ type Ref struct {
 	// FinishedAt is when the job was declared over, not when the object was
 	// last written. The retention window is measured from it.
 	FinishedAt time.Time
+
+	// LastActive is the time of the last round the job was still present,
+	// which is what status.lastUpdate carried while the view was being
+	// rewritten. The finished sort key is frozen from it: using the finish
+	// time instead would move every finished object to the moment it was
+	// declared over and lose the order inside the group.
+	LastActive time.Time
+}
+
+// lastSeen keeps the last real observation of one field. The zero time means
+// the field has never been observed in this process or in the object adopted
+// at startup.
+//
+// It is the whole implementation of one rule: a round in which a source goes
+// silent must not overwrite what that source said before. The rule is the same
+// for the user account, the framework, the card count, the observed ranks and
+// the step counter; only the empty value differs (-1 for stepLast, "unknown"
+// for framework, 0 for the rest).
+type lastSeen[T comparable] struct {
+	value T
+	at    time.Time
+}
+
+// keep returns cur when it is a real observation and otherwise the last one,
+// with the time it was made. The second return is zero when cur was observed
+// this round, and non-zero when the value was carried.
+func (l *lastSeen[T]) keep(cur, empty T, now time.Time) (T, time.Time) {
+	if cur != empty {
+		l.value, l.at = cur, now
+		return cur, time.Time{}
+	}
+	if l.at.IsZero() {
+		return cur, time.Time{}
+	}
+	return l.value, l.at
 }
 
 // Round is everything one Observe call decided.
@@ -379,6 +414,21 @@ type jobState struct {
 	hasRollout  bool
 	lastRollout float64
 
+	// lastActive is when this job's view was last rewritten. It is the value
+	// status.lastUpdate carries while the job is present, and the finished
+	// sort key is frozen from it.
+	lastActive time.Time
+
+	// The last real observation of each identity field. A round that loses the
+	// source keeps the value and records how old it is, so a job's name,
+	// stack, scale, rank coverage and step are not replaced by the silence of
+	// the round that ends it. See lastSeen.
+	user          lastSeen[string]
+	framework     lastSeen[string]
+	cards         lastSeen[int]
+	ranksObserved lastSeen[int]
+	stepLast      lastSeen[int64]
+
 	namespace string
 	name      string
 }
@@ -393,14 +443,52 @@ func New(opt Options) *Aggregator {
 // Without it a restarted hub does not know that the object exists, so it cannot
 // finish or delete it when the job ends, and every restart leaves one orphan per
 // job that has already finished.
-func (a *Aggregator) Adopt(sid, namespace, name, phase, state string, finishedAt time.Time) {
+func (a *Aggregator) Adopt(sid, namespace, name, phase, state string,
+	lastUpdate, finishedAt time.Time, spec v1alpha1.JobInsightSpec) {
 	if sid == "" || name == "" {
 		return
 	}
 	st := a.stateFor(sid)
 	st.namespace, st.name = namespace, name
+	// The object is the record of what the previous process saw. Seed the
+	// last-observation memory from its frozen spec, dated by the object's own
+	// last write: the first round after a restart may be the round the job's
+	// facts disappear, and it must not overwrite the identity with empties.
+	if !lastUpdate.IsZero() {
+		if spec.User != "" {
+			st.user = lastSeen[string]{value: spec.User, at: lastUpdate}
+		}
+		if spec.Framework != "" && spec.Framework != frameworkUnknown {
+			// The object holds the rendered stack ("verl(orch)"), while the
+			// view works with the internal set ("verl") that intentOf reads.
+			// Convert rather than seed the display string: the next blind
+			// round must keep both the stack and the intent it implies.
+			st.framework = lastSeen[string]{
+				value: frameworkSetFromDisplay(spec.Framework), at: lastUpdate,
+			}
+		}
+		if spec.Cards > 0 {
+			st.cards = lastSeen[int]{value: spec.Cards, at: lastUpdate}
+		}
+		if spec.RanksObserved > 0 {
+			st.ranksObserved = lastSeen[int]{value: spec.RanksObserved, at: lastUpdate}
+		}
+		if spec.StepLast >= 0 {
+			st.stepLast = lastSeen[int64]{value: spec.StepLast, at: lastUpdate}
+		}
+	}
+	// The object's lastUpdate is the only record of when its view was last
+	// rewritten before this process started. It is what the finished sort key
+	// is frozen from, so a restart does not move every inherited object to
+	// the restart time.
+	if !lastUpdate.IsZero() && (st.lastActive.IsZero() || lastUpdate.After(st.lastActive)) {
+		st.lastActive = lastUpdate
+	}
 	if phase != phaseFinished {
 		return
+	}
+	if st.lastActive.IsZero() {
+		st.lastActive = finishedAt
 	}
 	// An object a previous process already finished is adopted as finished:
 	// the job is gone, and this process must age it out rather than forget it.
@@ -529,6 +617,10 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 
 		v := a.view(f, st, topo, bySID[sid], scenes, ioUnattributed, now)
 		round.Views = append(round.Views, v)
+		// When the job was last present, for the finished sort key. The last
+		// real observation of each identity field is recorded inside view(),
+		// at the point where that field is computed.
+		st.lastActive = now
 		// The finish reason is taken from this round, while the scene is still
 		// here. When the job has been absent long enough to be declared over,
 		// no detector is producing a scene for it any more.
@@ -569,7 +661,10 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		// A round whose absence was not trusted never reaches here, so a hub
 		// without discovery does not reset the counter every round.
 		st.idleStuck = 0
-		ref := Ref{SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing}
+		ref := Ref{
+			SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing,
+			LastActive: st.lastActive,
+		}
 		if !st.finished && st.missing >= a.opt.FinishAfterRounds {
 			st.finished = true
 			st.finishedAt = now
@@ -741,28 +836,49 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, "job type unknown: pod owner kind "+wl.Kind+" is not a training CRD")
 	}
 
-	framework := f.framework(wl.Name)
+	framework, frameworkSince := st.framework.keep(f.framework(wl.Name), frameworkUnknown, now)
 	// The intent and its evidence stay out of notes: a healthy job must not
 	// carry a note, and the INTENT column already says what the stack implies.
 	intent, _ := intentOf(framework, f.hasStep)
-	if framework == frameworkUnknown {
+	switch {
+	case !frameworkSince.IsZero():
+		// The stack was readable earlier and is not now. Keep the last one and
+		// say how old it is rather than calling the job frameworkless.
+		notes = append(notes, staleNote("framework", stackDisplay(framework), frameworkSince, now))
+	case framework == frameworkUnknown:
 		notes = append(notes, "framework unknown: no framework evidence in the process environment, its mapped objects, or the config")
 	}
 
 	user, userNote := f.user()
-	if userNote != "" {
+	user, userSince := st.user.keep(user, "", now)
+	if userNote != "" && userSince.IsZero() {
 		notes = append(notes, userNote)
+	}
+	if !userSince.IsZero() {
+		notes = append(notes, staleNote("user", user, userSince, now))
 	}
 
 	// Cards are computed before ranks because they are also the fallback for a
-	// job whose world size was not readable.
+	// job whose world size was not readable. A round that loses the placement
+	// keeps the last count, so the fallback denominator does not collapse to
+	// zero when the job ends.
 	cards, cardNote := f.cards(topo)
-	if cardNote != "" {
+	cards, cardsSince := st.cards.keep(cards, 0, now)
+	if cardNote != "" && cardsSince.IsZero() {
 		notes = append(notes, cardNote)
+	}
+	if !cardsSince.IsZero() {
+		notes = append(notes, staleNote("cards", itoa(cards), cardsSince, now))
 	}
 
 	// --- ranks ------------------------------------------------------------
-	observed := len(f.ranks)
+	observed, ranksSince := st.ranksObserved.keep(len(f.ranks), 0, now)
+	if !ranksSince.IsZero() {
+		// This is the case the rule exists for: the processes are gone, rank
+		// facts are gone, and 0 would erase the coverage the job had. Keep the
+		// count and make its age visible in describe.
+		notes = append(notes, staleNote("ranks observed", itoa(observed), ranksSince, now))
+	}
 	configured := int(f.config[jobconfig.MetricWorldSize])
 	expected, expectedSource := configured, ""
 	if expected > 0 {
@@ -796,7 +912,10 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	if len(f.stepMS) > 0 {
 		wall = median(f.stepMS)
 	}
-	stepLast := f.stepIndex // -1 when no fact carried it
+	stepLast, stepSince := st.stepLast.keep(f.stepIndex, -1, now)
+	if !stepSince.IsZero() {
+		notes = append(notes, staleNote("step last", i64toa(stepLast), stepSince, now))
+	}
 	stepTotal := int64(f.config[jobconfig.MetricTotalSteps])
 	if stepTotal < 0 {
 		stepTotal = 0
@@ -1411,6 +1530,14 @@ func shortDuration(d time.Duration) string {
 	return i64toa(hour) + "h" + i64toa(min) + "m"
 }
 
+// staleNote renders the describe line for a value this round could not
+// re-observe: the field, the value kept from the last round, and how long ago
+// that round was. It is one format because every protected field makes the
+// same claim, and a reader should not have to parse five spellings of it.
+func staleNote(label, value string, since, now time.Time) string {
+	return label + ": " + value + " (last observed " + shortDuration(now.Sub(since)) + " ago)"
+}
+
 // Job-type and framework vocabularies.
 const (
 	jobTypeUnknown    = "unknown"
@@ -1864,6 +1991,24 @@ func stackDisplay(set string) string {
 		out = append(out, name)
 	}
 	return strings.Join(out, " ")
+}
+
+// frameworkSetFromDisplay reverses stackDisplay for adoption: the object
+// stores the rendered stack ("verl(orch) uni-agent(agent)"), while the view
+// and intentOf work with the internal set ("verl+uni-agent"). Names are
+// tokens, so a field is one component and the parenthesised role is dropped.
+func frameworkSetFromDisplay(display string) string {
+	fields := strings.Fields(display)
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if i := strings.IndexByte(f, '('); i >= 0 {
+			f = f[:i]
+		}
+		if f != "" {
+			parts = append(parts, f)
+		}
+	}
+	return strings.Join(parts, "+")
 }
 
 // intentOf states what the job is for, from what the stack contains.

@@ -51,6 +51,13 @@ type Reconciler struct {
 	// a real error gets buried.
 	disabled bool
 
+	// orderBackfill holds adopted Finished objects whose status.order is
+	// missing, usually because they were written before the sort key existed.
+	// A finished object gets no further writes, so the key is patched once
+	// here; keeping it until the patch succeeds makes a failed call an
+	// ordinary retry instead of a permanently unsorted row.
+	orderBackfill map[types.NamespacedName]int64
+
 	// mu guards latest, which the HTTP handler reads from another goroutine.
 	// Everything else here is single-writer: the detection loop is the only
 	// caller of Run.
@@ -72,10 +79,11 @@ type Snapshot struct {
 // NewReconciler returns a reconciler. opt's zero fields take their defaults.
 func NewReconciler(c client.Client, opt Options) *Reconciler {
 	return &Reconciler{
-		client:       c,
-		agg:          New(opt),
-		now:          time.Now,
-		closeSubject: opt.CloseSubject,
+		client:        c,
+		agg:           New(opt),
+		now:           time.Now,
+		closeSubject:  opt.CloseSubject,
+		orderBackfill: make(map[types.NamespacedName]int64),
 	}
 }
 
@@ -134,6 +142,14 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 				log.Printf("insight: adopting existing objects: %v (will retry)", err)
 			}
 		}
+	}
+
+	// Adoption finds finished objects written before status.order existed.
+	// Without a key they would sort above every live job, because kubectl
+	// treats a missing sort value as the smallest one. The write is
+	// status-only and retried until it lands.
+	if !r.disabled && len(r.orderBackfill) > 0 {
+		r.backfillOrders(ctx, &stats)
 	}
 
 	now := r.now()
@@ -239,8 +255,24 @@ func (r *Reconciler) adopt(ctx context.Context) error {
 			// every hub restart.
 			finishedAt = obj.Status.LastUpdate.Time
 		}
+		var lastActive time.Time
+		if !obj.Status.LastUpdate.IsZero() {
+			lastActive = obj.Status.LastUpdate.Time
+		} else {
+			lastActive = finishedAt
+		}
 		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name,
-			obj.Status.Phase, obj.Spec.State, finishedAt)
+			obj.Status.Phase, obj.Spec.State, lastActive, finishedAt, obj.Spec)
+		// An object that is fully finished will never be written again, so its
+		// sort key has to be filled here or it would sort above every job that
+		// has one (kubectl treats a missing key as the smallest value). An
+		// object this process is about to repair gets the key from that write
+		// instead.
+		if obj.Status.Phase == phaseFinished && obj.Status.Order == 0 &&
+			obj.Spec.State == stateFinished && !finishedAt.IsZero() {
+			r.orderBackfill[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}] =
+				orderFor(phaseFinished, lastActive.Unix())
+		}
 		adopted++
 	}
 	r.adopted = true
@@ -248,6 +280,38 @@ func (r *Reconciler) adopt(ctx context.Context) error {
 		log.Printf("insight: adopted %d existing JobInsight object(s)", adopted)
 	}
 	return nil
+}
+
+// backfillOrders patches the sort key onto adopted finished objects that were
+// written before status.order existed. It is status-only on purpose: a
+// finished object's spec is frozen evidence, and a display key is not a reason
+// to rewrite it. A failed patch stays in the map so the next round tries
+// again rather than leaving one row unsorted for the rest of its retention.
+func (r *Reconciler) backfillOrders(ctx context.Context, stats *Stats) {
+	for key, order := range r.orderBackfill {
+		if err := r.patchOrder(ctx, key, order); err != nil {
+			stats.Failed++
+			log.Printf("insight: object %s/%s: backfilling order: %v",
+				key.Namespace, key.Name, err)
+			continue
+		}
+		delete(r.orderBackfill, key)
+	}
+}
+
+// patchOrder writes only status.order. A merge patch cannot clash with the
+// frozen spec and does not have to read the object first.
+func (r *Reconciler) patchOrder(ctx context.Context, key types.NamespacedName, order int64) error {
+	body, err := json.Marshal(map[string]any{
+		"status": map[string]any{"order": order},
+	})
+	if err != nil {
+		return err
+	}
+	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
+		Namespace: key.Namespace, Name: key.Name,
+	}}
+	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
 }
 
 // apply makes the object for one view match it, and reports what it did.
@@ -286,6 +350,28 @@ func (r *Reconciler) apply(ctx context.Context, v View) (string, error) {
 	return "updated", r.patchStatus(ctx, v, phaseActive, cur.Status.Conditions)
 }
 
+// Sort-key bases for status.order. The base only decides the group, and the
+// group that must sort first has to carry the smaller base: kubectl sorts
+// ascending. The first version had 2e9 for active and 1e9 for finished, which
+// is backwards -- every finished row sorted above the live jobs. The 1e9
+// separation is kept, with the active group below it.
+const (
+	orderActiveBase   int64 = 0
+	orderFinishedBase int64 = 1_000_000_000
+)
+
+// orderFor computes the sort key from the phase and the last activity time.
+//
+// A finished view passes the timestamp of its last active round, not the time
+// it was declared over: every job that ends in the same round would otherwise
+// share a key and the order inside the group would be lost.
+func orderFor(phase string, lastActiveUnix int64) int64 {
+	if phase == phaseFinished {
+		return orderFinishedBase - lastActiveUnix
+	}
+	return orderActiveBase - lastActiveUnix
+}
+
 // patchStatus merges the derived fields into one object's status.
 //
 // A merge patch, not a read-modify-write: nothing here needs the old value, and
@@ -294,9 +380,14 @@ func (r *Reconciler) apply(ctx context.Context, v View) (string, error) {
 // which the Status did not change, so the stored conditions are carried in and
 // merged with meta.SetStatusCondition before the patch is built.
 func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, existing []metav1.Condition) error {
+	now := r.now().UTC()
 	status := map[string]any{
 		"phase":      phase,
-		"lastUpdate": r.now().UTC().Format(time.RFC3339),
+		"lastUpdate": now.Format(time.RFC3339),
+		// The active key is rewritten every round, so a job that is still
+		// active keeps floating above the finished ones and the most recently
+		// seen active job leads the table.
+		"order": orderFor(phase, now.Unix()),
 	}
 	if phase == phaseActive {
 		status["ranks"] = v.Ranks
@@ -333,10 +424,13 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, exis
 // finish freezes a finished job's view and records why it ended.
 //
 // The spec is written once, and only in one field: state moves to "finished",
-// everything else stays at the last snapshot. A finished job's numbers are the
-// last thing Odin saw, and rewriting them from an empty round would replace
-// evidence with absence. After this call nothing updates the spec again; the
-// object is deleted by retention.
+// everything else stays at the last snapshot. That snapshot is already the
+// right one, because a round that loses a source no longer overwrites the last
+// real observation of the job's identity (see lastSeen): the final view still
+// names its user, stack, cards, rank coverage and step, and its notes say how
+// old each retained value is. Rewriting those numbers here would need a second
+// copy of the same rule, which is exactly the special case the aggregator
+// removed.
 //
 // The write order is spec first and status second. If the process dies between
 // them the next round re-emits the finish (finishedAnnounced is only set after
@@ -347,6 +441,14 @@ func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
 		Namespace: ref.Namespace, Name: ref.Name,
 	}}
+	now := r.now().UTC()
+	lastActive := ref.LastActive
+	if lastActive.IsZero() {
+		// No activity was recorded for this object (an adopted Finished object
+		// from before the sort key existed). Put it at the bottom of the
+		// finished group rather than pretending it was just active.
+		lastActive = now
+	}
 	specBody, err := json.Marshal(map[string]any{
 		"spec": map[string]any{"state": stateFinished},
 	})
@@ -359,8 +461,11 @@ func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 
 	status := map[string]any{
 		"phase":        phaseFinished,
-		"lastUpdate":   r.now().UTC().Format(time.RFC3339),
+		"lastUpdate":   now.Format(time.RFC3339),
 		"finishReason": ref.Reason,
+		// Frozen from the last active round, not from now: the retention
+		// window has nothing to do with where the object sorts.
+		"order": orderFor(phaseFinished, lastActive.Unix()),
 	}
 	if !ref.FinishedAt.IsZero() {
 		status["finishedAt"] = ref.FinishedAt.UTC().Format(time.RFC3339)

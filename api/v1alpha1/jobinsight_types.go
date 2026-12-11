@@ -98,18 +98,32 @@ type JobInsight struct {
 
 // JobInsightSpec is one job's view for one round.
 //
-// It is written wholesale every round: the aggregator computes the whole spec
-// from that round's facts, so a field that was set once and never cleared is a
-// bug, not a feature. Nothing here is a running total except stepLast and
-// stepTotal, which are the trainer's own counters.
+// It is rewritten from that round's facts every round. The identity fields are
+// the exception: when a round loses the source for user, framework,
+// ranksObserved, stepLast or cards, the last real observation is kept and the
+// notes say how old it is. A job whose processes have exited must still name
+// the account, stack, scale, rank coverage and step it had; those are the
+// facts a reader opens a finished view for, and the round that ends a job is
+// exactly the round that no longer reports them.
+//
+// The measurements -- GPU utilisation, latency, retransmits, step wall time --
+// are not kept: zero there is a real reading, and the last known value would
+// describe a moment nobody asked about. Nothing here is a running total except
+// stepLast and stepTotal, which are the trainer's own counters.
 type JobInsightSpec struct {
 	// SID is the platform job identity, shared by every object and pod of one
 	// submission. It is the identity the whole object is keyed on; the object
 	// name is this value normalised to a DNS-1123 subdomain.
 	SID string `json:"sid"`
 
-	// User is the account the job's processes run as, from the node agent's
-	// "user" fact. Empty when no user fact was attributable to the job.
+	// User is the operating-system account the job's processes run as: the
+	// Uid from /proc/<pid>/status resolved through /etc/passwd by the node
+	// agent. It is not a platform submitter label; "root" is a fact when the
+	// processes really run as uid 0.
+	//
+	// Empty only until a user fact is seen. A later round that loses the
+	// process keeps the last account and says how old it is; see the spec's
+	// note on retained identity.
 	User string `json:"user,omitempty"`
 
 	// JobType is the workload kind the job was submitted as: RayJob,
@@ -133,7 +147,8 @@ type JobInsightSpec struct {
 	// Framework is the stack with each component on the layer it occupies, for
 	// example "verl(orch) sglang(rollout) megatron(train)". The flat set it
 	// replaced read as five competing frameworks rather than one orchestrator
-	// and its parts.
+	// and its parts. A round with no evidence keeps the last stack instead of
+	// writing unknown over it.
 	Framework string `json:"framework,omitempty"`
 	// Intent is what the job is for, inferred from the stack and labelled as
 	// such: "agentic-rl", "rl-posttrain", "pretrain-sft", "inference". Empty
@@ -148,11 +163,13 @@ type JobInsightSpec struct {
 	Nodes []string `json:"nodes,omitempty"`
 
 	// RanksObserved is how many distinct ranks the node agents reported for
-	// this job this round: "how much of the job can we actually see?"
-	// RanksExpected is the size the job says it has: "how big does the job
-	// claim to be?" It is config.world_size when the config was readable, or
-	// the card count when the config was not (the RANKS column then prints a
-	// trailing "*" so the substitution is visible).
+	// this job: "how much of the job can we actually see?" A round whose
+	// processes have exited reports none; the last real count is kept and a
+	// note says when it was seen, because 0 would erase the coverage the job
+	// actually had. RanksExpected is the size the job says it has: "how big
+	// does the job claim to be?" It is config.world_size when the config was
+	// readable, or the card count when the config was not (the RANKS column
+	// then prints a trailing "*" so the substitution is visible).
 	//
 	// The pair is the honest way to state rank coverage: a job with 31 of 32
 	// ranks visible is neither healthy nor invisible, and a single number
@@ -170,9 +187,10 @@ type JobInsightSpec struct {
 	// topology anyone runs, but the note records that it was not stated.
 	Parallelism *Parallelism `json:"parallelism,omitempty"`
 
-	// StepLast is the trainer's own step counter, or -1 when no fact carried
-	// it. Zero is a real step number (a job that has just started), so it
-	// cannot double as "unknown".
+	// StepLast is the trainer's own step counter, or -1 when no fact has ever
+	// carried it. Zero is a real step number (a job that has just started), so
+	// it cannot double as "unknown"; a round with no counter keeps the last
+	// step and its age is noted.
 	StepLast int64 `json:"stepLast"`
 
 	// StepTotal is the configured step budget (config.total_steps), or 0 when
@@ -221,7 +239,8 @@ type JobInsightSpec struct {
 	// Cards is how many accelerators the job holds: "how much hardware did the
 	// scheduler give this job?" It is the sum of the scheduler's per-pod
 	// requests when the topology knows them, otherwise the number of distinct
-	// devices DCGM or the node agent attributed to the job.
+	// devices DCGM or the node agent attributed to the job. A round that loses
+	// the placement keeps the last count rather than reporting 0 cards.
 	//
 	// It is a scale, not a health signal. GPUS in `kubectl get` prints it; the
 	// per-card distribution is GPUUtilP50, GPUUtilP99 and GPULowCards, and the
@@ -345,6 +364,30 @@ type JobInsightStatus struct {
 	// logs, a job that merely stopped being reported may have been deleted
 	// normally.
 	FinishReason string `json:"finishReason,omitempty"`
+
+	// Order is the key `kubectl get jobinsights --sort-by=.status.order` sorts
+	// on: active views first, then the most recently active inside each group.
+	// A printer column cannot express that order, and sorting by name buries
+	// the jobs someone is working on under every job that has ever ended.
+	//
+	// It is computed where the status is written, not derived by a reader:
+	//
+	//	active:   0 - lastActiveUnix
+	//	finished: 1_000_000_000 - lastActiveUnix
+	//
+	// The base only decides the group, and the group that must sort first has
+	// to carry the smaller one: kubectl sorts ascending. The 1e9 gap keeps
+	// every active view above every finished one, and subtracting the
+	// timestamp puts the newest activity first in both groups. The first
+	// sketch had 2e9 for active and 1e9 for finished, which is the other way
+	// round and put every finished job on top in the real cluster.
+	// lastActiveUnix is the status.lastUpdate of the last round the job was
+	// present; a finished object keeps the value frozen at its finish, so its
+	// position does not move as other jobs end.
+	//
+	// It is deliberately not a printer column: it is an ordering key, and a row
+	// of nine-digit numbers is noise in the table.
+	Order int64 `json:"order,omitempty"`
 
 	// Ranks, Step, Util, Low, Fetch, Net, Wall and Stuck are the printer-column
 	// renderings of the spec numbers: "31/32", "1200/5000", "0.94/0.99",

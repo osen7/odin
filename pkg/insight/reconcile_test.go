@@ -3,6 +3,7 @@ package insight
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -585,5 +586,252 @@ func TestAdoptedFinishedClosesEvenOnBlindRound(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("close calls = %d on a blind round after restart, want 1", calls)
+	}
+}
+
+// A round that loses the user, the stack, the card count, the observed ranks
+// or the step counter must not erase them. The job still has the identity the
+// last round saw, and describe says how old each value is. GPU utilisation is
+// the counter-example: it is a measurement of this round, so it is allowed to
+// fall to zero.
+func TestEmptyFieldsKeepTheLastObservation(t *testing.T) {
+	ctx := context.Background()
+	r, c := testReconciler(t, Options{FinishAfterRounds: 2, RetainFinished: time.Hour})
+	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
+
+	// Round 1: every input is present.
+	events, topo := buildRound(roundOpts{})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2: the job is still there (heartbeat and pods), but the agent, the
+	// placement and the trainer's lines are gone, and no utilisation sample
+	// arrived. This is the round that used to write empty/0 over the view.
+	second := testNow.Add(time.Minute)
+	r.now = func() time.Time { return second }
+	events, topo = buildRound(roundOpts{
+		at: second, noAgent: true, noRanks: true, noSteps: true,
+		noStepIdx: true, noUtil: true, noFramebuffer: true, noPlacement: true,
+	})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var obj v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj.Spec.User != "alice" {
+		t.Errorf("user = %q, want the last observed alice", obj.Spec.User)
+	}
+	if obj.Spec.Framework != "verl(orch)" {
+		t.Errorf("framework = %q, want the last observed verl(orch)", obj.Spec.Framework)
+	}
+	if obj.Spec.Cards != 8 {
+		t.Errorf("cards = %d, want the last observed 8", obj.Spec.Cards)
+	}
+	if obj.Spec.RanksObserved != 8 || obj.Spec.RanksExpected != 8 {
+		t.Errorf("ranks = %d/%d, want the last observed 8/8",
+			obj.Spec.RanksObserved, obj.Spec.RanksExpected)
+	}
+	if obj.Spec.StepLast != 1200 {
+		t.Errorf("stepLast = %d, want the last observed 1200", obj.Spec.StepLast)
+	}
+	// GPU utilisation is not protected: no samples this round is 0, not the
+	// 0.95 from the previous round.
+	if obj.Spec.GPUUtilP50 != 0 || obj.Spec.GPUUtilP99 != 0 || obj.Spec.GPULowCards != 0 {
+		t.Errorf("gpu = %v/%v/%d, want this round's 0/0/0",
+			obj.Spec.GPUUtilP50, obj.Spec.GPUUtilP99, obj.Spec.GPULowCards)
+	}
+	if obj.Status.Util != "-/-" || obj.Status.Low != "-" {
+		t.Errorf("status util/low = %q/%q, want -/- and - (no samples)", obj.Status.Util, obj.Status.Low)
+	}
+	// The columns read the retained values.
+	if obj.Status.Ranks != "8/8" || obj.Status.Step != "1200/5000" {
+		t.Errorf("status ranks/step = %q/%q, want 8/8 1200/5000", obj.Status.Ranks, obj.Status.Step)
+	}
+	// state is this round's verdict, not a retained one.
+	if obj.Spec.State != stateUnknown {
+		t.Errorf("state = %q, want unknown (nothing observed this round)", obj.Spec.State)
+	}
+	for _, want := range []string{
+		"user: alice (last observed 1m ago)",
+		"framework: verl(orch) (last observed 1m ago)",
+		"cards: 8 (last observed 1m ago)",
+		"ranks observed: 8 (last observed 1m ago)",
+		"step last: 1200 (last observed 1m ago)",
+	} {
+		if !hasNote(obj.Spec.Notes, want) {
+			t.Errorf("notes do not contain %q: %v", want, obj.Spec.Notes)
+		}
+	}
+
+	// Two authoritative absent rounds later the object is finished. The spec
+	// is not rewritten from an empty round: it already holds the retained
+	// identity, so the finish only changes the state and the sort key.
+	finishAt := testNow.Add(2 * time.Minute)
+	r.now = func() time.Time { return finishAt }
+	for round := 0; round < 2; round++ {
+		if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj.Spec.State != stateFinished || obj.Status.Phase != phaseFinished {
+		t.Fatalf("object not finished: state=%q phase=%q", obj.Spec.State, obj.Status.Phase)
+	}
+	if obj.Spec.User != "alice" || obj.Spec.Framework != "verl(orch)" ||
+		obj.Spec.Cards != 8 || obj.Spec.RanksObserved != 8 ||
+		obj.Spec.RanksExpected != 8 || obj.Spec.StepLast != 1200 {
+		t.Errorf("finish lost the last observation: %+v", obj.Spec)
+	}
+	if obj.Status.Ranks != "8/8" || obj.Status.Step != "1200/5000" {
+		t.Errorf("finished displays = %q/%q, want 8/8 1200/5000", obj.Status.Ranks, obj.Status.Step)
+	}
+	if got, want := obj.Status.Order, orderFor(phaseFinished, second.Unix()); got != want {
+		t.Errorf("finished order = %d, want %d (last active, not %d)",
+			got, want, orderFor(phaseFinished, finishAt.Unix()))
+	}
+	if obj.Status.FinishedAt == nil || !obj.Status.FinishedAt.Time.Equal(finishAt) {
+		t.Errorf("finishedAt = %v, want %s", obj.Status.FinishedAt, finishAt)
+	}
+}
+
+// A restarted hub inherits the last observation from the object itself: its
+// first round may be the round the job's facts disappear, and it must not fill
+// the frozen spec with empties. The object's lastUpdate is the age of every
+// value it carries.
+func TestAdoptionSeedsTheLastObservation(t *testing.T) {
+	ctx := context.Background()
+	c := testClient(t)
+	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainFinished: time.Hour})
+	r.now = func() time.Time { return testNow }
+
+	lastWrite := testNow.Add(-5 * time.Minute)
+	obj := &v1alpha1.JobInsight{}
+	obj.Namespace, obj.Name = testNS, objName(testSID)
+	obj.Spec = v1alpha1.JobInsightSpec{
+		SID: testSID, Namespace: testNS, State: stateRunning,
+		User: "alice", Framework: "verl(orch)", Cards: 8,
+		RanksObserved: 8, RanksExpected: 8, StepLast: 1200,
+	}
+	obj.Status = v1alpha1.JobInsightStatus{
+		Phase:      phaseActive,
+		LastUpdate: metav1.NewTime(lastWrite),
+	}
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+
+	// A blind round: the job is present, but none of its identity sources are.
+	events, topo := buildRound(roundOpts{
+		noAgent: true, noRanks: true, noSteps: true, noStepIdx: true,
+		noUtil: true, noFramebuffer: true, noPlacement: true,
+	})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var got v1alpha1.JobInsight
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: objName(testSID)}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.User != "alice" || got.Spec.Framework != "verl(orch)" ||
+		got.Spec.Cards != 8 || got.Spec.RanksObserved != 8 || got.Spec.StepLast != 1200 {
+		t.Errorf("adoption lost the inherited view: %+v", got.Spec)
+	}
+	if !hasNote(got.Spec.Notes, "ranks observed: 8 (last observed 5m ago)") {
+		t.Errorf("notes do not date the inherited ranks: %v", got.Spec.Notes)
+	}
+}
+
+// An object finished before status.order existed is already frozen, so nothing
+// else will ever write its key. Adoption fills it, status-only, from the
+// object's own lastUpdate -- and the key must sort it with the other finished
+// rows, not above the live ones.
+func TestAdoptBackfillsOrderOnFinishedObject(t *testing.T) {
+	ctx := context.Background()
+	c := testClient(t)
+	r := NewReconciler(c, Options{RetainFinished: time.Hour})
+	r.now = func() time.Time { return testNow }
+
+	name := objName("old-job-order")
+	finishedAt := testNow.Add(-20 * time.Minute)
+	obj := &v1alpha1.JobInsight{}
+	obj.Namespace, obj.Name = testNS, name
+	obj.Spec = v1alpha1.JobInsightSpec{SID: "old-job-order", Namespace: testNS, State: stateFinished}
+	obj.Status = v1alpha1.JobInsightStatus{
+		Phase:        phaseFinished,
+		FinishedAt:   &metav1.Time{Time: finishedAt},
+		LastUpdate:   metav1.NewTime(finishedAt.Add(time.Minute)),
+		FinishReason: "no facts for 3 rounds",
+	}
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	generation := obj.Generation
+
+	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var got v1alpha1.JobInsight
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := orderFor(phaseFinished, finishedAt.Add(time.Minute).Unix()); got.Status.Order != want {
+		t.Errorf("backfilled order = %d, want %d (from lastUpdate)", got.Status.Order, want)
+	}
+	if got.Generation != generation {
+		t.Errorf("backfill rewrote the frozen spec: generation %d -> %d", generation, got.Generation)
+	}
+	if got.Spec.RanksObserved != 0 || got.Status.Phase != phaseFinished {
+		t.Errorf("backfill changed the frozen view: ranks=%d phase=%q",
+			got.Spec.RanksObserved, got.Status.Phase)
+	}
+}
+
+func hasNote(notes []string, want string) bool {
+	for _, note := range notes {
+		if strings.Contains(note, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// The whole point of the key is the ordering, so pin it directly: every active
+// view above every finished one, and the newest activity first inside each
+// group at both ends of the table.
+func TestOrderPutsActiveAboveFinishedAndNewestFirst(t *testing.T) {
+	old := testNow.Add(-time.Hour).Unix()
+	recent := testNow.Unix()
+
+	activeOld := orderFor(phaseActive, old)
+	activeRecent := orderFor(phaseActive, recent)
+	finishedOld := orderFor(phaseFinished, old)
+	finishedRecent := orderFor(phaseFinished, recent)
+
+	if activeRecent >= activeOld {
+		t.Errorf("active order does not put the newer job first: %d >= %d", activeRecent, activeOld)
+	}
+	if finishedRecent >= finishedOld {
+		t.Errorf("finished order does not put the newer job first: %d >= %d", finishedRecent, finishedOld)
+	}
+	// Ascending order: the largest active key must still be smaller than the
+	// smallest finished one, even when the finished job was the more recently
+	// active of the two. This is the assertion that catches the original
+	// 2e9/1e9 pair, which put every finished row on top.
+	if activeOld >= finishedRecent {
+		t.Errorf("active key %d is not below the newest finished key %d", activeOld, finishedRecent)
 	}
 }
