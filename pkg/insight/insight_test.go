@@ -50,6 +50,9 @@ type roundOpts struct {
 	// noUtil removes the gr_engine_active samples, leaving the cards known but
 	// their utilisation unmeasured.
 	noUtil bool
+	// noFramebuffer removes the fb_used_bytes samples too. With no placement
+	// and no agent devices, that leaves the card count with no source at all.
+	noFramebuffer bool
 	// noPlacement removes the scheduler's placement, so the pods are known but
 	// not scheduled.
 	noPlacement bool
@@ -161,8 +164,10 @@ func buildRound(opt roundOpts) ([]*event.Event, *topology.Index) {
 			e = add(now, event.KindComputeUtil, "dcgm", device, "gr_engine_active", number(util))
 			e.PodName, e.Namespace, e.NodeID = pod, testNS, node
 		}
-		e = add(now, event.KindComputeMem, "dcgm", device, "fb_used_bytes", number(60*1024*1024*1024))
-		e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		if !opt.noFramebuffer {
+			e = add(now, event.KindComputeMem, "dcgm", device, "fb_used_bytes", number(60*1024*1024*1024))
+			e.PodName, e.Namespace, e.NodeID = pod, testNS, node
+		}
 
 		if opt.frameworkFact != "" && i == 0 {
 			e = add(now, event.KindConfigFact, "jobconfig", pod, jobconfig.MetricFramework, text(opt.frameworkFact))
