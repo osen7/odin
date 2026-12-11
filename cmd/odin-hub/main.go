@@ -371,6 +371,17 @@ func newDetectors() []detector.Detector {
 		// they keep bounded state and are constructed once here.
 		&detector.JobComputeStalledDetector{},
 		&detector.GPUStragglerDetector{},
+		// The three physical explanations for "the collective got slower and
+		// nothing changed". GPUThrottle compares each card's SM clock against
+		// its job's median; GPUMemoryPressure reports a framebuffer that is
+		// nearly full and still climbing; HWDegradation reads the PCIe replay
+		// and row-remap counters as deltas, which is the layer that moves
+		// before an Xid is raised. All three keep bounded state across rounds:
+		// the clock streak, the memory window and the last counter totals are
+		// what one round cannot recover, so they are constructed once here.
+		&detector.GPUThrottleDetector{},
+		&detector.GPUMemoryPressureDetector{},
+		&detector.HWDegradationDetector{},
 	}
 }
 
