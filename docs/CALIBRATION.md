@@ -4,7 +4,7 @@
 
 ## 数据
 
-- 作业：`bt-kjlin-9a786cc5-97ba`（verl_megatron，RL 后训练，4 worker × 8 H200，运行中）
+- 作业：`job-1238`（verl_megatron，RL 后训练，4 worker × 8 H200，运行中）
 - 窗口：2026-12-08 约 8 小时
 - 采样：ES `prod-training-job-log-v2-1-*`，服务端 `match_phrase: "training/global_step"` 过滤，**103 条** trainer 指标行
 - 每条行解析出 17 个白名单指标 → 1751 个事件

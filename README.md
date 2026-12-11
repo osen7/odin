@@ -15,11 +15,11 @@
 默认九列：谁的作业、整不整齐、动没动。
 
 ```console
-$ kubectl -n xjdlp3-infra-cogllm-h200-reserved get jobinsights
+$ kubectl -n training-pool get jobinsights
 NAME                       USER      STATE      RANKS    GPUS   UTIL        LOW   STEP   AGE
-bt-feijie4-208cc401-1ec6   feijie4   degraded   32/32*   32     0.79/1.00   8     1/?    14h
-bt-feijie4-2fdb3706-521d   root      finished   0/32*    32     0.89/0.94   0     10/?   14h
-bt-hzwen-07a48944-5ae1     hzwen     running    32/32    32     1.00/1.00   0     ?/?    3h18m
+job-1234                   alice     degraded   32/32*   32     0.79/1.00   8     1/?    14h
+job-1235                   root      finished   0/32*    32     0.89/0.94   0     10/?   14h
+job-1236                   bob       running    32/32    32     1.00/1.00   0     ?/?    3h18m
 ```
 
 这一行为什么长这样：
@@ -33,9 +33,9 @@ bt-hzwen-07a48944-5ae1     hzwen     running    32/32    32     1.00/1.00   0   
 宽表（`-o wide`）回答「它到底在跑什么、哪里不对」：
 
 ```console
-$ kubectl -n xjdlp3-infra-cogllm-h200-reserved get jobinsights bt-feijie4-208cc401-1ec6 -o wide
+$ kubectl -n training-pool get jobinsights job-1234 -o wide
 NAME                       USER      STATE      RANKS    GPUS   UTIL        LOW   STEP   AGE   TYPE     STACK                                       INTENT       WALL   WPS   FETCH           NET   STUCK          PHASE
-bt-feijie4-208cc401-1ec6   feijie4   degraded   32/32*   32     0.79/1.00   8     1/?    14h   RayJob   uni-agent(agent) verl(orch) tokenflow(kv)   agentic-rl   -      -1    ~0.009/0.65ms   -     pipe_read×32   Active
+job-1234                   alice     degraded   32/32*   32     0.79/1.00   8     1/?    14h   RayJob   uni-agent(agent) verl(orch) tokenflow(kv)   agentic-rl   -      -1    ~0.009/0.65ms   -     pipe_read×32   Active
 ```
 
 `STACK` 按层排、不按字母排：`uni-agent(agent) verl(orch) tokenflow(kv)` 是「一个编排器 + 它上面的 agent 层 + 它下面的 KV 层」，读的人不需要先懂生态。`STUCK pipe_read×32` 是 32 个 rank 的**主线程**都睡在 `pipe_read`——这是「卡在哪」的答案，不是「利用率低」。
@@ -43,7 +43,7 @@ bt-feijie4-208cc401-1ec6   feijie4   degraded   32/32*   32     0.79/1.00   8   
 `describe` 会把判断过程摊开（Conditions 只有三个）：
 
 ```console
-$ kubectl -n xjdlp3-infra-cogllm-h200-reserved describe jobinsight bt-feijie4-208cc401-1ec6
+$ kubectl -n training-pool describe jobinsight job-1234
 Status:
   Conditions:
     Last Transition Time:  2026-12-10T07:30:15Z
@@ -70,11 +70,11 @@ Status:
 ```console
 $ kubectl get incidents -A | head -6
 NAMESPACE                            NAME                                    SCENE                     SEVERITY   NODES                 SEEN   TIMES   PHASE      AGE
-odin-system                          odin-gpu-memory-unattributed-069ee07a   gpu_memory_unattributed   critical   ["xj-gnode-60-069"]   249            New        149m
-odin-system                          odin-gpu-memory-unattributed-17c343c5   gpu_memory_unattributed   critical   ["xj-gnode-60-021"]   3              Resolved   114m
-odin-system                          odin-gpu-memory-unattributed-19e22876   gpu_memory_unattributed   critical   ["xj-gnode-60-128"]   245            New        146m
-odin-system                          odin-gpu-memory-unattributed-1bdcedcc   gpu_memory_unattributed   critical   ["xj-gnode-60-123"]   29     8       New        142m
-odin-system                          odin-gpu-memory-unattributed-401c7e7b   gpu_memory_unattributed   critical   ["xj-gnode-60-009"]   142    3       New        148m
+odin-system                          odin-gpu-memory-unattributed-069ee07a   gpu_memory_unattributed   critical   ["node-a"]            249            New        149m
+odin-system                          odin-gpu-memory-unattributed-17c343c5   gpu_memory_unattributed   critical   ["node-b"]            3              Resolved   114m
+odin-system                          odin-gpu-memory-unattributed-19e22876   gpu_memory_unattributed   critical   ["node-c"]            245            New        146m
+odin-system                          odin-gpu-memory-unattributed-1bdcedcc   gpu_memory_unattributed   critical   ["node-d"]            29     8       New        142m
+odin-system                          odin-gpu-memory-unattributed-401c7e7b   gpu_memory_unattributed   critical   ["node-e"]            142    3       New        148m
 ```
 
 一个**条件**一个对象，不是一次一个。`TIMES` 是它反复回来的次数，`SEEN` 是这一轮之前被看到多少轮，`PHASE` 是 `New`/`Resolved`（这一轮共 101 个对象，上面是前 5 行）。同一时刻还挂着 `net_fabric`、`job_compute_stalled`、`training_stalled`、`log_error_storm`、`rank_integrity` 等场景。所以一个持续的故障是一行带计数，而不是一夜之间堆出五十七行同样的东西（起因见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) §8）。
@@ -82,12 +82,12 @@ odin-system                          odin-gpu-memory-unattributed-401c7e7b   gpu
 ### ③ 同一份视图，给机器：`/api/v1/jobs`
 
 ```console
-$ curl -s http://<hub>:8080/api/v1/jobs | jq '.jobs[] | select(.sid=="bt-feijie4-208cc401-1ec6")'
+$ curl -s http://<hub>:8080/api/v1/jobs | jq '.jobs[] | select(.sid=="job-1234")'
 {
   "schema": "odin/v1",
   "captured_at": "2026-12-10T09:40:52Z",
-  "sid": "bt-feijie4-208cc401-1ec6",
-  "user": "feijie4",
+  "sid": "job-1234",
+  "user": "alice",
   "type": "RayJob",
   "state": {"value": "degraded", "reason": "scene"},
   "coverage": {"pods": 6, "nodes": 4, "witnesses": ["dcgm", "host"]},
