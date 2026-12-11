@@ -22,7 +22,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// Reconciler writes the round's views to the API server.
+// staleInsight is a Finished JobInsight inherited from the single-resource
+// design: the sid is needed to close its incidents before the object is
+// removed, and the reason is what the close message reports.
+type staleInsight struct {
+	sid    string
+	reason string
+}
+
+// Reconciler writes the round's views to the API server, and turns the jobs
+// that ended into JobRecords.
 //
 // Writing is separate from computing because the two fail differently: the
 // computation is pure and a bug in it produces a wrong number, while the write
@@ -33,6 +42,16 @@ import (
 // Every write is level-triggered: the object is the round's view, so a failed
 // write is retried by the next round with the next round's numbers. Nothing is
 // queued, and a hub that crashes mid-round loses at most one round of views.
+//
+// # The one ordering that matters
+//
+// A job that is over is archived, then removed: Create the JobRecord, and only
+// after that Delete the JobInsight. If the process dies between the two, the
+// insight is still there and the next process adopts it and tries again; if
+// the order were reversed, a crash in the gap would leave the job with neither
+// object and its history would be gone. The record's name is the insight's
+// name, so the retry is a Create that returns AlreadyExists rather than a
+// second archive.
 type Reconciler struct {
 	client client.Client
 	agg    *Aggregator
@@ -42,21 +61,29 @@ type Reconciler struct {
 	// the lifecycle join; see Options.CloseSubject.
 	closeSubject func(ctx context.Context, subject, reason string) (int, error)
 
+	// relatedIncidents names the Incident objects filed against a job's sid,
+	// for the record's spec.incidents. Nil leaves the list empty.
+	relatedIncidents func(ctx context.Context, namespace, sid string) ([]string, error)
+
 	// adopted is set once the existing objects have been read back, so a
 	// restarted hub can finish and delete what it wrote before.
 	adopted bool
 
-	// disabled is set when the CRD is not installed. Without it every job
-	// every round would log the same "no matches for kind" error, which is how
-	// a real error gets buried.
+	// disabled is set when the JobInsight CRD is not installed. Without it
+	// every job every round would log the same "no matches for kind" error,
+	// which is how a real error gets buried.
 	disabled bool
 
-	// orderBackfill holds adopted Finished objects whose status.order is
-	// missing, usually because they were written before the sort key existed.
-	// A finished object gets no further writes, so the key is patched once
-	// here; keeping it until the patch succeeds makes a failed call an
-	// ordinary retry instead of a permanently unsorted row.
-	orderBackfill map[types.NamespacedName]int64
+	// recordsUnavailable is set when the JobRecord CRD is missing. It only
+	// silences the repeated log line: the write is still attempted every
+	// round, and until it succeeds the JobInsight is kept rather than deleted.
+	recordsUnavailable bool
+
+	// stale holds JobInsight objects left by the single-resource design: a
+	// Finished view is not a live job, and its history is not migrated. They
+	// are deleted after the round's live views have been applied, so an object
+	// whose job is actually running is rewritten instead of removed.
+	stale map[types.NamespacedName]staleInsight
 
 	// mu guards latest, which the HTTP handler reads from another goroutine.
 	// Everything else here is single-writer: the detection loop is the only
@@ -79,11 +106,12 @@ type Snapshot struct {
 // NewReconciler returns a reconciler. opt's zero fields take their defaults.
 func NewReconciler(c client.Client, opt Options) *Reconciler {
 	return &Reconciler{
-		client:        c,
-		agg:           New(opt),
-		now:           time.Now,
-		closeSubject:  opt.CloseSubject,
-		orderBackfill: make(map[types.NamespacedName]int64),
+		client:           c,
+		agg:              New(opt),
+		now:              time.Now,
+		closeSubject:     opt.CloseSubject,
+		relatedIncidents: opt.RelatedIncidents,
+		stale:            make(map[types.NamespacedName]staleInsight),
 	}
 }
 
@@ -110,10 +138,14 @@ type Stats struct {
 	Created   int
 	Updated   int
 	Unchanged int
-	Finished  int
+	Recorded  int
 	Closed    int
-	Deleted   int
-	Failed    int
+	// Deleted counts JobInsight objects removed: stale Finished views from
+	// the old design, and nothing else.
+	Deleted int
+	// RecordsDeleted counts JobRecords removed after their retention window.
+	RecordsDeleted int
+	Failed         int
 }
 
 // Run computes this round's views and makes the API server match them.
@@ -136,20 +168,12 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 				crdErr = fmt.Errorf("JobInsight CRD is not installed: %w", err)
 			} else {
 				// Retry the list next round. Besides cleanup, adoption is now
-				// what lets a restart close the incidents of the finished
-				// objects it inherits; giving up after one transient list
-				// failure would leave those incidents open for good.
+				// what lets a restart delete the objects it inherits; giving
+				// up after one transient list failure would leave them for
+				// good.
 				log.Printf("insight: adopting existing objects: %v (will retry)", err)
 			}
 		}
-	}
-
-	// Adoption finds finished objects written before status.order existed.
-	// Without a key they would sort above every live job, because kubectl
-	// treats a missing sort value as the smallest one. The write is
-	// status-only and retried until it lands.
-	if !r.disabled && len(r.orderBackfill) > 0 {
-		r.backfillOrders(ctx, &stats)
 	}
 
 	now := r.now()
@@ -163,7 +187,17 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 		return stats, crdErr
 	}
 
+	present := make(map[string]string, len(round.Views))
 	for _, v := range round.Views {
+		present[v.SID] = v.Activity
+		// A job that reads ended has no live view. Its object must not be
+		// created, and an object left from the round before is not rewritten:
+		// the record is written from the last live view, and the object is
+		// deleted with it. This is what keeps `kubectl get jobinsights` free
+		// of jobs that are already over.
+		if v.Activity == activityEnded {
+			continue
+		}
 		switch action, err := r.apply(ctx, v); {
 		case err != nil:
 			stats.Failed++
@@ -177,34 +211,35 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 		}
 	}
 
-	needsFinish := make(map[string]bool, len(round.Finished))
+	r.deleteStale(ctx, present, &stats)
+
+	// Archive first, then delete the live object. A record that did not land
+	// leaves the insight in place and the finish is retried next round.
+	recordFailed := make(map[string]bool, len(round.Finished))
 	for _, ref := range round.Finished {
-		needsFinish[ref.SID] = true
-	}
-	finishLanded := make(map[string]bool, len(round.Finished))
-	for _, ref := range round.Finished {
-		if err := r.finish(ctx, ref); err != nil {
+		if err := r.record(ctx, ref); err != nil {
 			stats.Failed++
-			// The finish is level-triggered like every other write here: the
+			recordFailed[ref.SID] = true
+			// The record is level-triggered like every other write here: the
 			// aggregator must not believe it landed, or a single API error
-			// leaves the object Active forever.
+			// leaves the job with a live object forever.
 			r.agg.RetryFinish(ref.SID)
-			log.Printf("insight: job %s: marking finished: %v", ref.SID, err)
+			log.Printf("insight: job %s: writing record: %v", ref.SID, err)
 			continue
 		}
-		finishLanded[ref.SID] = true
-		stats.Finished++
+		r.agg.MarkRecorded(ref.SID)
+		stats.Recorded++
+		log.Printf("insight: job %s: recorded (%s; %s)", ref.SID, ref.Reason, ref.Detail)
 	}
 
-	// Closing incidents waits for the finish write when this round has one:
-	// an object that still reads Active while its incidents are resolved would
-	// tell two different stories about the same job. An object adopted
-	// already-finished has no finish write to wait for.
+	// Closing incidents waits for the record when this round writes one: an
+	// archive that says nothing about the faults, while the incidents are
+	// already resolved, would tell two stories about the same job.
 	for _, ref := range round.Close {
 		if r.closeSubject == nil {
 			continue
 		}
-		if needsFinish[ref.SID] && !finishLanded[ref.SID] {
+		if recordFailed[ref.SID] || !r.agg.Recorded(ref.SID) {
 			r.agg.RetryClose(ref.SID)
 			continue
 		}
@@ -218,104 +253,112 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 		stats.Closed += n
 	}
 
-	for _, ref := range round.Purged {
-		obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{Namespace: ref.Namespace, Name: ref.Name}}
-		if err := r.client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			stats.Failed++
-			log.Printf("insight: job %s: deleting finished object: %v", ref.SID, err)
+	// Once the record has landed and the incidents are closed (or there is no
+	// incident store), the job needs no in-memory state: remembering the sid
+	// in the aggregator is what prevents a lingering terminal CR from
+	// recreating a live object.
+	for _, ref := range append(append([]Ref{}, round.Finished...), round.Close...) {
+		if !r.agg.Recorded(ref.SID) || !r.agg.CloseDone(ref.SID) {
 			continue
 		}
-		r.agg.ConfirmPurged(ref.SID)
-		stats.Deleted++
+		r.agg.ConfirmRecorded(ref.SID)
 	}
+
+	r.sweepRecords(ctx, now, &stats)
 
 	return stats, nil
 }
 
-// adopt reads the objects a previous process wrote, so this one can finish and
+// adopt reads the live objects a previous process wrote, so this one can
 // delete them when their jobs end.
+//
+// Finished views are not adopted. They belong to the single-resource design,
+// where a job that ended left its last view behind for a day; that design is
+// what this change removes, and rewriting those objects into records would be
+// the migration the change deliberately does not do. They are deleted instead,
+// and a job that is still running gets its object rewritten by this round
+// before the deletion pass looks at it.
 func (r *Reconciler) adopt(ctx context.Context) error {
 	var list v1alpha1.JobInsightList
 	if err := r.client.List(ctx, &list); err != nil {
 		return err
 	}
-	adopted := 0
+	adopted, stale := 0, 0
 	for i := range list.Items {
 		obj := &list.Items[i]
 		if obj.Spec.SID == "" || obj.Name == "" {
 			continue
 		}
-		var finishedAt time.Time
-		if obj.Status.FinishedAt != nil {
-			finishedAt = obj.Status.FinishedAt.Time
-		} else if obj.Status.Phase == phaseFinished && !obj.Status.LastUpdate.IsZero() {
-			// Objects written before finishedAt existed still carry the write
-			// that marked them Finished in lastUpdate. Using it keeps the
-			// retention deadline honest instead of restarting the clock on
-			// every hub restart.
-			finishedAt = obj.Status.LastUpdate.Time
+		key := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}
+		if obj.Status.Phase == phaseFinished {
+			r.stale[key] = staleInsight{sid: obj.Spec.SID, reason: obj.Status.FinishReason}
+			stale++
+			continue
 		}
-		var lastActive time.Time
+		var created time.Time
+		if !obj.CreationTimestamp.IsZero() {
+			created = obj.CreationTimestamp.Time
+		}
+		var lastUpdate time.Time
 		if !obj.Status.LastUpdate.IsZero() {
-			lastActive = obj.Status.LastUpdate.Time
-		} else {
-			lastActive = finishedAt
+			lastUpdate = obj.Status.LastUpdate.Time
 		}
-		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name,
-			obj.Status.Phase, lastActive, finishedAt, obj.Spec,
-			obj.Status.FinishReason, obj.Status.FinishDetail)
-		// An object that is fully finished will never be written again, so its
-		// sort key has to be filled here or it would sort above every job that
-		// has one (kubectl treats a missing key as the smallest value). An
-		// object this process is about to repair gets the key from that write
-		// instead.
-		if obj.Status.Phase == phaseFinished && obj.Status.Order == 0 &&
-			!finishedAt.IsZero() {
-			r.orderBackfill[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}] =
-				orderFor(phaseFinished, lastActive.Unix())
-		}
+		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name, created, lastUpdate, obj.Spec)
 		adopted++
 	}
 	r.adopted = true
 	if adopted > 0 {
-		log.Printf("insight: adopted %d existing JobInsight object(s)", adopted)
+		log.Printf("insight: adopted %d live JobInsight object(s)", adopted)
+	}
+	if stale > 0 {
+		log.Printf("insight: pruning %d finished JobInsight object(s) left by the single-resource design (not migrated)", stale)
 	}
 	return nil
 }
 
-// backfillOrders patches the sort key onto adopted finished objects that were
-// written before status.order existed. It is status-only on purpose: a
-// finished object's spec is frozen evidence, and a display key is not a reason
-// to rewrite it. A failed patch stays in the map so the next round tries
-// again rather than leaving one row unsorted for the rest of its retention.
-func (r *Reconciler) backfillOrders(ctx context.Context, stats *Stats) {
-	for key, order := range r.orderBackfill {
-		if err := r.patchOrder(ctx, key, order); err != nil {
-			stats.Failed++
-			log.Printf("insight: object %s/%s: backfilling order: %v",
-				key.Namespace, key.Name, err)
+// deleteStale removes the Finished views inherited from the previous design.
+//
+// A stale object whose job reads live is skipped: apply has just rewritten it,
+// so it is a live view again. An ended view protects nothing -- the job is
+// over, and this object is exactly what the split removes -- so it is deleted
+// even while its terminal CR keeps publishing facts.
+func (r *Reconciler) deleteStale(ctx context.Context, present map[string]string, stats *Stats) {
+	for key, old := range r.stale {
+		// A stale object whose job reads live was rewritten by apply above:
+		// it is a live view again, not a leftover. An ended view protects
+		// nothing -- the job is over, and this is the object the split is
+		// removing -- so it is deleted even while its terminal CR keeps
+		// publishing facts.
+		if activity, ok := present[old.sid]; ok && activity != activityEnded {
 			continue
 		}
-		delete(r.orderBackfill, key)
+		// The previous process may have died between writing the finish and
+		// closing the job's incidents. Deleting the object without the close
+		// would drop the last chance to resolve them, so the close comes
+		// first and a failure keeps the object (and the retry) alive.
+		if r.closeSubject != nil {
+			reason := old.reason
+			if reason == "" {
+				reason = reasonUnknown
+			}
+			if _, err := r.closeSubject(ctx, old.sid, "job ended: "+reason); err != nil {
+				stats.Failed++
+				log.Printf("insight: job %s: closing incidents of a finished view: %v", old.sid, err)
+				continue
+			}
+		}
+		obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		if err := r.client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			stats.Failed++
+			log.Printf("insight: job %s: deleting finished object: %v", old.sid, err)
+			continue
+		}
+		delete(r.stale, key)
+		stats.Deleted++
 	}
 }
 
-// patchOrder writes only status.order. A merge patch cannot clash with the
-// frozen spec and does not have to read the object first.
-func (r *Reconciler) patchOrder(ctx context.Context, key types.NamespacedName, order int64) error {
-	body, err := json.Marshal(map[string]any{
-		"status": map[string]any{"order": order},
-	})
-	if err != nil {
-		return err
-	}
-	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
-		Namespace: key.Namespace, Name: key.Name,
-	}}
-	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
-}
-
-// apply makes the object for one view match it, and reports what it did.
+// apply makes the live object for one view match it, and reports what it did.
 func (r *Reconciler) apply(ctx context.Context, v View) (string, error) {
 	name := objName(v.SID)
 	if name == "" {
@@ -336,84 +379,59 @@ func (r *Reconciler) apply(ctx context.Context, v View) (string, error) {
 		}
 		// status is a subresource: the API server drops what Create carried
 		// there, so the phase and the display strings go in a second call.
-		return "created", r.patchStatus(ctx, v, phaseActive, nil)
+		return "created", r.patchStatus(ctx, v, nil)
 	case err != nil:
 		return "", err
 	}
 
 	if reflect.DeepEqual(cur.Spec, v.Spec) {
-		return "unchanged", r.patchStatus(ctx, v, phaseActive, cur.Status.Conditions)
+		return "unchanged", r.patchStatus(ctx, v, cur.Status.Conditions)
 	}
 	cur.Spec = v.Spec
 	if err := r.client.Update(ctx, &cur); err != nil {
 		return "", err
 	}
-	return "updated", r.patchStatus(ctx, v, phaseActive, cur.Status.Conditions)
+	return "updated", r.patchStatus(ctx, v, cur.Status.Conditions)
 }
 
-// Sort-key bases for status.order. The base only decides the group, and the
-// group that must sort first has to carry the smaller base: kubectl sorts
-// ascending. The first version had 2e9 for active and 1e9 for finished, which
-// is backwards -- every finished row sorted above the live jobs. The 1e9
-// separation is kept, with the active group below it.
-const (
-	orderActiveBase   int64 = 0
-	orderFinishedBase int64 = 1_000_000_000
-)
-
-// orderFor computes the sort key from the phase and the last activity time.
-//
-// A finished view passes the timestamp of its last active round, not the time
-// it was declared over: every job that ends in the same round would otherwise
-// share a key and the order inside the group would be lost.
-func orderFor(phase string, lastActiveUnix int64) int64 {
-	if phase == phaseFinished {
-		return orderFinishedBase - lastActiveUnix
-	}
-	return orderActiveBase - lastActiveUnix
-}
-
-// patchStatus merges the derived fields into one object's status.
+// patchStatus merges the derived fields into one live object's status.
 //
 // A merge patch, not a read-modify-write: nothing here needs the old value, and
 // a patch cannot lose a concurrent edit to a field it does not mention. The
 // one exception is conditions: LastTransitionTime must survive a round in
 // which the Status did not change, so the stored conditions are carried in and
 // merged with meta.SetStatusCondition before the patch is built.
-func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, existing []metav1.Condition) error {
+func (r *Reconciler) patchStatus(ctx context.Context, v View, existing []metav1.Condition) error {
 	now := r.now().UTC()
 	status := map[string]any{
-		"phase":      phase,
+		"phase":      phaseActive,
 		"lastUpdate": now.Format(time.RFC3339),
-		// The active key is rewritten every round, so a job that is still
-		// active keeps floating above the finished ones and the most recently
-		// seen active job leads the table.
-		"order": orderFor(phase, now.Unix()),
+		// The active key is rewritten every round, so the most recently seen
+		// job leads the table when a reader sorts by it. There is no finished
+		// group any more: those rows are JobRecords.
+		"order": -now.Unix(),
+		"ranks": v.Ranks,
+		"step":  v.Step,
+		"util":  v.Util,
+		"low":   v.Low,
+		"fetch": v.Fetch,
+		"net":   v.Net,
+		"wall":  v.Wall,
+		"stuck": v.Stuck,
 	}
-	if phase == phaseActive {
-		status["ranks"] = v.Ranks
-		status["step"] = v.Step
-		status["util"] = v.Util
-		status["low"] = v.Low
-		status["fetch"] = v.Fetch
-		status["net"] = v.Net
-		status["wall"] = v.Wall
-		status["stuck"] = v.Stuck
 
-		conditions := existing
-		for i := range v.Conditions {
-			meta.SetStatusCondition(&conditions, v.Conditions[i])
-		}
-		status["conditions"] = conditions
-		status["reasons"] = v.Reasons
-		// A job that came back is a new life: the previous finish's timestamp,
-		// reason and detail must not survive into it. An explicit null removes
-		// the key in a merge patch; leaving them would make `kubectl get` show
-		// a finished time on an Active object.
-		status["finishedAt"] = nil
-		status["finishReason"] = nil
-		status["finishDetail"] = nil
+	conditions := existing
+	for i := range v.Conditions {
+		meta.SetStatusCondition(&conditions, v.Conditions[i])
 	}
+	status["conditions"] = conditions
+	status["reasons"] = v.Reasons
+	// An object written by the old design may carry the finish fields. A live
+	// view must not: an explicit null removes them in a merge patch.
+	status["finishedAt"] = nil
+	status["finishReason"] = nil
+	status["finishDetail"] = nil
+
 	body, err := json.Marshal(map[string]any{"status": status})
 	if err != nil {
 		return err
@@ -424,71 +442,167 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, exis
 	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
 }
 
-// finish freezes a finished job's view and records why it ended.
-//
-// The spec is written once, and only in one field: activity moves to "ended",
-// everything else stays at the last snapshot. That snapshot is already the
-// right one, because a round that loses a source no longer overwrites the last
-// real observation of the job's identity (see lastSeen): the final view still
-// names its user, stack, cards, rank coverage and step, and its notes say how
-// old each retained value is. Rewriting those numbers here would need a second
-// copy of the same rule, which is exactly the special case the aggregator
-// removed.
-//
-// The write order is spec first and status second. If the process dies between
-// them the next round re-emits the finish (finishedAnnounced is only set after
-// the whole call succeeds), so the visible outcome is the same. The reverse
-// order could leave a Finished object still claiming activity=computing forever,
-// because the next round would see it as already announced.
-func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
-	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
-		Namespace: ref.Namespace, Name: ref.Name,
-	}}
-	now := r.now().UTC()
-	lastActive := ref.LastActive
-	if lastActive.IsZero() {
-		// No activity was recorded for this object (an adopted Finished object
-		// from before the sort key existed). Put it at the bottom of the
-		// finished group rather than pretending it was just active.
-		lastActive = now
+// record writes the archive of one finished job and then deletes its live
+// view. The two writes are one unit of intent, but not one transaction: the
+// record is created first so that a crash can only leave extra work, never
+// missing evidence.
+func (r *Reconciler) record(ctx context.Context, ref Ref) error {
+	name := ref.Name
+	if name == "" {
+		name = objName(ref.SID)
 	}
-	health := ref.Health
-	if health == "" {
-		health = healthUnknown
+	if name == "" {
+		return fmt.Errorf("sid has no DNS-1123 form")
 	}
-	specBody, err := json.Marshal(map[string]any{
-		"spec": map[string]any{"activity": activityEnded, "health": health},
-	})
-	if err != nil {
-		return err
-	}
-	if err := r.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, specBody)); err != nil {
+	key := types.NamespacedName{Namespace: ref.Namespace, Name: name}
+
+	spec := ref.Spec
+	started := ref.StartedAt
+	ended := ref.EndedAt
+	reason, detail := ref.Reason, ref.Detail
+
+	// The object is the last live view, read back from the API server. It is
+	// preferred over the in-memory copy because it is what a restarted process
+	// would see, and because the object's creation time is the StartedAt the
+	// design asks for. A missing object is not an error: the record is still
+	// writeable from the Ref, and that path is what keeps a job from being
+	// lost after a crash between the create and the delete.
+	var cur v1alpha1.JobInsight
+	switch err := r.client.Get(ctx, key, &cur); {
+	case err == nil:
+		spec = cur.Spec
+		if !cur.CreationTimestamp.IsZero() {
+			started = cur.CreationTimestamp.Time
+		}
+		if cur.Status.FinishedAt != nil {
+			ended = cur.Status.FinishedAt.Time
+		}
+	case apierrors.IsNotFound(err):
+		// Already gone; the Ref carries the same view.
+	case err != nil:
 		return err
 	}
 
-	status := map[string]any{
-		"phase":        phaseFinished,
-		"lastUpdate":   now.Format(time.RFC3339),
-		"finishReason": ref.Reason,
-		"finishDetail": ref.Detail,
-		// Frozen from the last active round, not from now: the retention
-		// window has nothing to do with where the object sorts.
-		"order": orderFor(phaseFinished, lastActive.Unix()),
+	if started.IsZero() {
+		started = ended
 	}
-	if !ref.FinishedAt.IsZero() {
-		status["finishedAt"] = ref.FinishedAt.UTC().Format(time.RFC3339)
+	if started.IsZero() {
+		started = r.now().UTC()
 	}
-	body, err := json.Marshal(map[string]any{"status": status})
-	if err != nil {
-		return err
+	if ended.IsZero() {
+		ended = r.now().UTC()
 	}
-	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body))
+	if spec.SID == "" {
+		spec.SID = ref.SID
+	}
+	if spec.Namespace == "" {
+		spec.Namespace = ref.Namespace
+	}
+	if reason == "" {
+		reason = reasonUnknown
+	}
+
+	var incidents []string
+	if r.relatedIncidents != nil {
+		names, err := r.relatedIncidents(ctx, ref.Namespace, ref.SID)
+		if err != nil {
+			// The archive is immutable: writing it without the incidents that
+			// exist would lose them for good. Retry the whole record instead.
+			return fmt.Errorf("listing incidents: %w", err)
+		}
+		incidents = names
+	}
+
+	rec := &v1alpha1.JobRecord{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ref.Namespace,
+			Name:      name,
+			Annotations: map[string]string{
+				"odin-step":     stepDisplay(spec.StepLast, spec.StepTotal),
+				"odin-duration": shortDuration(ended.Sub(started)),
+			},
+		},
+		Spec: v1alpha1.JobRecordSpec{
+			SID:           spec.SID,
+			User:          spec.User,
+			JobType:       spec.JobType,
+			Framework:     spec.Framework,
+			Namespace:     spec.Namespace,
+			Nodes:         spec.Nodes,
+			Cards:         spec.Cards,
+			RanksObserved: spec.RanksObserved,
+			StartedAt:     metav1.NewTime(started.UTC()),
+			EndedAt:       metav1.NewTime(ended.UTC()),
+			FinishReason:  reason,
+			FinishDetail:  detail,
+			StepLast:      spec.StepLast,
+			StepTotal:     spec.StepTotal,
+			GPUUtilP50:    spec.GPUUtilP50,
+			GPUUtilP99:    spec.GPUUtilP99,
+			GPULowCards:   spec.GPULowCards,
+			Incidents:     incidents,
+		},
+	}
+	if err := r.client.Create(ctx, rec); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			if crdMissing(err) {
+				if !r.recordsUnavailable {
+					r.recordsUnavailable = true
+					log.Printf("insight: JobRecord CRD is not installed; keeping JobInsight objects until it is")
+				}
+			}
+			return err
+		}
+		// A retry after a crash between the two writes. The archive is there;
+		// finish the job by removing the live view.
+	}
+	r.recordsUnavailable = false
+
+	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{Namespace: ref.Namespace, Name: name}}
+	if err := r.client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting JobInsight: %w", err)
+	}
+	return nil
 }
 
-// crdMissing reports whether an error means "the JobInsight CRD is not
-// installed" rather than "the call failed". Same test the hub applies to the
-// training-job CRDs: one cluster without this CRD must not log an error per job
-// per round.
+// sweepRecords deletes archives whose retention window has passed.
+//
+// It is a list-and-delete rather than per-object state because the deadline is
+// on the object itself (spec.endedAt) and a restarted hub must honour the same
+// deadline without having watched the object end. The window is wall-clock, so
+// it does not move when the detect interval changes.
+func (r *Reconciler) sweepRecords(ctx context.Context, now time.Time, stats *Stats) {
+	var list v1alpha1.JobRecordList
+	if err := r.client.List(ctx, &list); err != nil {
+		if crdMissing(err) {
+			return
+		}
+		stats.Failed++
+		log.Printf("insight: listing JobRecords for retention: %v", err)
+		return
+	}
+	for i := range list.Items {
+		obj := &list.Items[i]
+		ended := obj.Spec.EndedAt.Time
+		if ended.IsZero() {
+			ended = obj.CreationTimestamp.Time
+		}
+		if ended.IsZero() || now.Sub(ended) < r.agg.opt.RetainRecords {
+			continue
+		}
+		if err := r.client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			stats.Failed++
+			log.Printf("insight: record %s/%s: deleting after retention: %v",
+				obj.Namespace, obj.Name, err)
+			continue
+		}
+		stats.RecordsDeleted++
+	}
+}
+
+// crdMissing reports whether an error means "the CRD is not installed" rather
+// than "the call failed". Same test the hub applies to the training-job CRDs:
+// one cluster without this CRD must not log an error per job per round.
 func crdMissing(err error) bool {
 	return apierrors.IsNotFound(err) ||
 		meta.IsNoMatchError(err) ||

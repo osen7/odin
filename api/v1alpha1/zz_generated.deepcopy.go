@@ -347,3 +347,91 @@ func (in *JobInsightStatus) DeepCopy() *JobInsightStatus {
 	in.DeepCopyInto(out)
 	return out
 }
+
+// DeepCopyInto copies the receiver into out.
+func (in *JobRecord) DeepCopyInto(out *JobRecord) {
+	*out = *in
+	out.TypeMeta = in.TypeMeta
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	in.Spec.DeepCopyInto(&out.Spec)
+}
+
+// DeepCopy creates a new JobRecord.
+func (in *JobRecord) DeepCopy() *JobRecord {
+	if in == nil {
+		return nil
+	}
+	out := new(JobRecord)
+	in.DeepCopyInto(out)
+	return out
+}
+
+// DeepCopyObject returns a generically typed copy of an object.
+func (in *JobRecord) DeepCopyObject() runtime.Object {
+	if c := in.DeepCopy(); c != nil {
+		return c
+	}
+	return nil
+}
+
+// DeepCopyInto copies the receiver into out.
+func (in *JobRecordList) DeepCopyInto(out *JobRecordList) {
+	*out = *in
+	out.TypeMeta = in.TypeMeta
+	in.ListMeta.DeepCopyInto(&out.ListMeta)
+	if in.Items != nil {
+		l := make([]JobRecord, len(in.Items))
+		for i := range in.Items {
+			in.Items[i].DeepCopyInto(&l[i])
+		}
+		out.Items = l
+	}
+}
+
+// DeepCopy creates a new JobRecordList.
+func (in *JobRecordList) DeepCopy() *JobRecordList {
+	if in == nil {
+		return nil
+	}
+	out := new(JobRecordList)
+	in.DeepCopyInto(out)
+	return out
+}
+
+// DeepCopyObject returns a generically typed copy of an object.
+func (in *JobRecordList) DeepCopyObject() runtime.Object {
+	if c := in.DeepCopy(); c != nil {
+		return c
+	}
+	return nil
+}
+
+// DeepCopyInto copies the receiver into out.
+//
+// The two time fields are values; the two slices are the reference-shaped
+// fields and must not be shared with the original.
+func (in *JobRecordSpec) DeepCopyInto(out *JobRecordSpec) {
+	*out = *in
+	if in.Nodes != nil {
+		l := make([]string, len(in.Nodes))
+		copy(l, in.Nodes)
+		out.Nodes = l
+	}
+	in.StartedAt.DeepCopyInto(&out.StartedAt)
+	in.EndedAt.DeepCopyInto(&out.EndedAt)
+	if in.Incidents != nil {
+		l := make([]string, len(in.Incidents))
+		copy(l, in.Incidents)
+		out.Incidents = l
+	}
+}
+
+// DeepCopy creates a new JobRecordSpec.
+func (in *JobRecordSpec) DeepCopy() *JobRecordSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(JobRecordSpec)
+	in.DeepCopyInto(out)
+	return out
+}

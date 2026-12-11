@@ -13,6 +13,7 @@ resources:
   - crd-incident.yaml
   - crd-remediation-request.yaml
   - crd-job-insight.yaml
+  - crd-job-record.yaml
   - rbac.yaml
   - configmap.yaml
   - hub-deployment.yaml

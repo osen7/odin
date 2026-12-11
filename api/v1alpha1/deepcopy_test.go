@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -85,5 +86,37 @@ func TestJobInsightStatusDeepCopy(t *testing.T) {
 	}
 	if !in.FinishedAt.Equal(&now) {
 		t.Errorf("copy shares the finishedAt pointer: original = %s", in.FinishedAt)
+	}
+}
+
+// A JobRecord is written once, but controller-runtime still deep-copies it on
+// every cache read, and its two slices (nodes and incidents) are the fields a
+// shallow copy would share. The archive is immutable; a copy that aliases it
+// would make that a lie the first time a reader edited a list.
+func TestJobRecordDeepCopy(t *testing.T) {
+	started := metav1.NewTime(time.Unix(1000, 0))
+	ended := metav1.NewTime(time.Unix(4600, 0))
+	in := &JobRecord{Spec: JobRecordSpec{
+		SID:          "bt-a-1",
+		Nodes:        []string{"node-a", "node-b"},
+		StartedAt:    started,
+		EndedAt:      ended,
+		FinishReason: "succeeded",
+		Incidents:    []string{"odin-job-idle-a"},
+	}}
+
+	out := in.DeepCopy()
+	out.Spec.Nodes[0] = "node-z"
+	out.Spec.Incidents[0] = "other"
+	out.Spec.EndedAt = metav1.NewTime(time.Unix(0, 0))
+
+	if in.Spec.Nodes[0] != "node-a" {
+		t.Errorf("copy shares the nodes slice: original = %q", in.Spec.Nodes[0])
+	}
+	if in.Spec.Incidents[0] != "odin-job-idle-a" {
+		t.Errorf("copy shares the incidents slice: original = %q", in.Spec.Incidents[0])
+	}
+	if !in.Spec.EndedAt.Equal(&ended) {
+		t.Errorf("copy shares EndedAt: original = %s", in.Spec.EndedAt)
 	}
 }

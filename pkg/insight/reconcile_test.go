@@ -61,11 +61,11 @@ func otherJobRound() []*event.Event {
 	}}
 }
 
-// The object's whole lifecycle: created while the job runs, frozen with a
-// finished state when it is gone, deleted after the retention window.
+// The split lifecycle: a JobInsight while the job runs, then one immutable
+// JobRecord and no JobInsight, then the record expires.
 func TestReconcilerLifecycle(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainFinished: 2 * time.Minute})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainRecords: 2 * time.Minute})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	// Two rounds of a complete job.
@@ -112,82 +112,96 @@ func TestReconcilerLifecycle(t *testing.T) {
 	if obj.Status.LastUpdate.IsZero() {
 		t.Error("status.lastUpdate is zero: the view does not say when it was computed")
 	}
+	if want := -testNow.Unix(); obj.Status.Order != want {
+		t.Errorf("status.order = %d, want %d (newest activity first)", obj.Status.Order, want)
+	}
 
-	// The job disappears while another job keeps running.
+	// The job disappears while another job keeps running. The grace period is
+	// three rounds, and the fourth state is not a Finished insight but an
+	// archive.
+	finishAt := testNow.Add(5 * time.Minute)
+	r.now = func() time.Time { return finishAt }
 	for round := 0; round < 3; round++ {
 		stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
 		if err != nil {
 			t.Fatalf("absent round %d: %v", round, err)
 		}
-		if round < 2 && stats.Finished != 0 {
-			t.Errorf("absent round %d: finished = %d, want 0 (the grace period is 3 rounds)", round, stats.Finished)
+		if round < 2 && stats.Recorded != 0 {
+			t.Errorf("absent round %d: recorded = %d, want 0 (the grace period is 3 rounds)", round, stats.Recorded)
 		}
-	}
-	if err := c.Get(ctx, key, &obj); err != nil {
-		t.Fatalf("get object after the job ended: %v", err)
-	}
-	if obj.Status.Phase != phaseFinished {
-		t.Errorf("status.phase = %q, want %q", obj.Status.Phase, phaseFinished)
-	}
-	// The view keeps its last numbers but stops claiming the job is running:
-	// finished is a lifecycle verdict, and an object that still reads running
-	// is claiming a job nobody is observing.
-	if obj.Spec.Activity != activityEnded {
-		t.Errorf("spec.activity = %q, want %q", obj.Spec.Activity, activityEnded)
-	}
-	if obj.Spec.RanksObserved != 8 || obj.Spec.Cards != 8 {
-		t.Errorf("last snapshot was not preserved: ranks=%d cards=%d",
-			obj.Spec.RanksObserved, obj.Spec.Cards)
-	}
-	if obj.Status.FinishedAt == nil || !obj.Status.FinishedAt.Time.Equal(testNow) {
-		t.Errorf("status.finishedAt = %v, want %s", obj.Status.FinishedAt, testNow)
-	}
-	// Nothing terminal was ever observed: the honest answer is unknown, and
-	// the detail says exactly what stopped.
-	if obj.Status.FinishReason != reasonUnknown {
-		t.Errorf("status.finishReason = %q, want unknown", obj.Status.FinishReason)
-	}
-	if want := "facts stopped 3 rounds ago; no terminal signal from the workload or its pods"; obj.Status.FinishDetail != want {
-		t.Errorf("status.finishDetail = %q, want %q", obj.Status.FinishDetail, want)
-	}
-	generation := obj.Generation
-
-	// Two more absent rounds: nothing may be written to the spec again. The
-	// finished object is a snapshot, not a view that keeps being refreshed.
-	for round := 0; round < 2; round++ {
-		if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
-			t.Fatalf("frozen round %d: %v", round, err)
+		if round == 2 && stats.Recorded != 1 {
+			t.Errorf("absent round 2: recorded = %d, want 1", stats.Recorded)
 		}
-	}
-	if err := c.Get(ctx, key, &obj); err != nil {
-		t.Fatalf("get frozen object: %v", err)
-	}
-	if obj.Generation != generation {
-		t.Errorf("generation changed from %d to %d after the job finished", generation, obj.Generation)
-	}
-	if obj.Spec.Activity != activityEnded || obj.Spec.RanksObserved != 8 {
-		t.Errorf("spec changed after the job finished: activity=%q ranks=%d",
-			obj.Spec.Activity, obj.Spec.RanksObserved)
-	}
-
-	// Past the retention window the object is deleted.
-	r.now = func() time.Time { return testNow.Add(3 * time.Minute) }
-	if stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
-		t.Fatalf("purge round: %v", err)
-	} else if stats.Deleted != 1 {
-		t.Errorf("purge round: deleted = %d, want 1", stats.Deleted)
 	}
 	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
-		t.Errorf("get object after the retention window = %v, want NotFound", err)
+		t.Fatalf("JobInsight after the job ended = %v, want NotFound (live views only)", err)
+	}
+
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if rec.Spec.SID != testSID || rec.Spec.Namespace != testNS {
+		t.Errorf("record identity = %s/%s, want %s/%s", rec.Spec.SID, rec.Spec.Namespace, testSID, testNS)
+	}
+	if rec.Spec.StartedAt.IsZero() || rec.Spec.EndedAt.IsZero() {
+		t.Fatalf("record times = %v..%v, want both set", rec.Spec.StartedAt, rec.Spec.EndedAt)
+	}
+	if !rec.Spec.EndedAt.Time.Equal(finishAt) {
+		t.Errorf("endedAt = %s, want %s", rec.Spec.EndedAt, finishAt)
+	}
+	if rec.Spec.StartedAt.Time.After(rec.Spec.EndedAt.Time) {
+		t.Errorf("startedAt %s is after endedAt %s", rec.Spec.StartedAt, rec.Spec.EndedAt)
+	}
+	// The last real observation survives the disappearance: the record is
+	// written from the last live view, not from the empty round that ended it.
+	if rec.Spec.RanksObserved != 8 || rec.Spec.Cards != 8 || rec.Spec.StepLast != 1200 ||
+		rec.Spec.User != "alice" || rec.Spec.Nodes == nil {
+		t.Errorf("record lost the last observation: %+v", rec.Spec)
+	}
+	if rec.Spec.FinishReason != reasonUnknown {
+		t.Errorf("finishReason = %q, want unknown", rec.Spec.FinishReason)
+	}
+	if want := "facts stopped 3 rounds ago; no terminal signal from the workload or its pods"; rec.Spec.FinishDetail != want {
+		t.Errorf("finishDetail = %q, want %q", rec.Spec.FinishDetail, want)
+	}
+	if got, want := rec.Annotations["odin-step"], "1200/5000"; got != want {
+		t.Errorf("odin-step = %q, want %q", got, want)
+	}
+	if got := rec.Annotations["odin-duration"]; got != "5m" {
+		t.Errorf("odin-duration = %q, want 5m", got)
+	}
+
+	// One archive per job: further rounds must not write a second record.
+	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+	var list v1alpha1.JobRecordList
+	if err := c.List(ctx, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("records = %d, want exactly 1", len(list.Items))
+	}
+
+	// Past the retention window the archive is deleted.
+	r.now = func() time.Time { return finishAt.Add(3 * time.Minute) }
+	if stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatalf("retention round: %v", err)
+	} else if stats.RecordsDeleted != 1 {
+		t.Errorf("retention round: records deleted = %d, want 1", stats.RecordsDeleted)
+	}
+	if err := c.Get(ctx, key, &rec); !apierrors.IsNotFound(err) {
+		t.Errorf("record after the retention window = %v, want NotFound", err)
 	}
 }
 
-// A job that died carries the evidence into its finish reason. By the time the
-// object is finished the failed pods are long gone, so the reason has to be
-// remembered from the last round that still had them.
+// A job that died carries the evidence into its record. By the time the job is
+// over the failed pods are long gone, so the reason has to be remembered from
+// the last round that still had them.
 func TestFinishedReasonIsFailed(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 2, RetainFinished: time.Hour})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 2, RetainRecords: time.Hour})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	events, topo := buildRound(roundOpts{})
@@ -237,31 +251,33 @@ func TestFinishedReasonIsFailed(t *testing.T) {
 		}
 	}
 
-	var obj v1alpha1.JobInsight
-	if err := c.Get(ctx, key, &obj); err != nil {
+	if err := c.Get(ctx, key, &active); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobInsight = %v, want NotFound", err)
+	}
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if obj.Status.Phase != phaseFinished || obj.Spec.Activity != activityEnded {
-		t.Fatalf("object not finished: phase=%q activity=%q", obj.Status.Phase, obj.Spec.Activity)
+	if rec.Spec.FinishReason != reasonFailed {
+		t.Errorf("finishReason = %q, want failed (the last observed round carried a non-zero exit)", rec.Spec.FinishReason)
 	}
-	if obj.Status.FinishReason != reasonFailed {
-		t.Errorf("finishReason = %q, want failed (the last observed round carried a non-zero exit)", obj.Status.FinishReason)
+	if !strings.Contains(rec.Spec.FinishDetail, "exit code") {
+		t.Errorf("finishDetail = %q, want the exit code", rec.Spec.FinishDetail)
 	}
-	if !strings.Contains(obj.Status.FinishDetail, "exit code") {
-		t.Errorf("finishDetail = %q, want the exit code", obj.Status.FinishDetail)
+	if rec.Spec.GPULowCards != 0 || rec.Spec.Cards != 8 {
+		t.Errorf("record lost the scale: cards=%d low=%d", rec.Spec.Cards, rec.Spec.GPULowCards)
 	}
 }
 
-// A hub restart adopts the objects the previous process left. Old objects are
-// not migrated: this is the debug period, the old state field is gone, and
-// rewriting every inherited object would be a schema migration disguised as a
-// repair. The object keeps its empty activity until retention deletes it; what
-// the new process must still do is age it out from the finishedAt it can
-// reconstruct (the object's lastUpdate).
-func TestAdoptDoesNotMigrateOldFinishedObjects(t *testing.T) {
+// A hub restart finds Finished views left by the single-resource design. They
+// are not migrated and not kept: the job is over, a JobInsight is for live
+// jobs, and the archive that should have replaced it does not exist. The
+// object is deleted, and a running job's object is rewritten before the
+// deletion pass looks at it.
+func TestAdoptPrunesOldFinishedObjects(t *testing.T) {
 	ctx := context.Background()
 	c := testClient(t)
-	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainFinished: time.Hour})
+	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainRecords: time.Hour})
 	r.now = func() time.Time { return testNow }
 
 	name := objName("old-job-1")
@@ -269,8 +285,9 @@ func TestAdoptDoesNotMigrateOldFinishedObjects(t *testing.T) {
 	stale.Namespace, stale.Name = testNS, name
 	stale.Spec = v1alpha1.JobInsightSpec{SID: "old-job-1", Namespace: testNS, RanksObserved: 32}
 	stale.Status = v1alpha1.JobInsightStatus{
-		Phase:      phaseFinished,
-		LastUpdate: metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		Phase:        phaseFinished,
+		LastUpdate:   metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		FinishReason: "no facts for 3 rounds",
 	}
 	if err := c.Create(ctx, stale); err != nil {
 		t.Fatal(err)
@@ -278,38 +295,24 @@ func TestAdoptDoesNotMigrateOldFinishedObjects(t *testing.T) {
 	if err := c.Status().Update(ctx, stale); err != nil {
 		t.Fatal(err)
 	}
-	generation := stale.Generation
 
-	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+	stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-
+	if stats.Deleted != 1 {
+		t.Errorf("deleted = %d, want 1 (the old finished view is removed, not adopted)", stats.Deleted)
+	}
 	var got v1alpha1.JobInsight
-	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); !apierrors.IsNotFound(err) {
+		t.Errorf("old object still exists: %v", err)
+	}
+	var records v1alpha1.JobRecordList
+	if err := c.List(ctx, &records); err != nil {
 		t.Fatal(err)
 	}
-	if got.Generation != generation {
-		t.Errorf("old object rewritten: generation %d -> %d (old objects are not migrated)",
-			generation, got.Generation)
-	}
-	if got.Spec.Activity != "" || got.Spec.Health != "" {
-		t.Errorf("old object rewritten with activity/health = %q/%q, want untouched",
-			got.Spec.Activity, got.Spec.Health)
-	}
-	if got.Spec.RanksObserved != 32 {
-		t.Errorf("old snapshot changed: ranks = %d, want 32", got.Spec.RanksObserved)
-	}
-
-	// The window still expires: the object is deleted an hour after its last
-	// write, which is the only finishedAt an old object has.
-	r.now = func() time.Time { return testNow.Add(2 * time.Hour) }
-	if stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
-		t.Fatalf("purge round: %v", err)
-	} else if stats.Deleted != 1 {
-		t.Errorf("purge round: deleted = %d, want 1", stats.Deleted)
-	}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); !apierrors.IsNotFound(err) {
-		t.Errorf("old object still exists after the retention window: %v", err)
+	if len(records.Items) != 0 {
+		t.Errorf("records = %d, want 0: old finished views are not migrated", len(records.Items))
 	}
 }
 
@@ -318,7 +321,7 @@ func TestAdoptDoesNotMigrateOldFinishedObjects(t *testing.T) {
 // first time the discovery path hiccups.
 func TestReconcilerDoesNotFinishOnBlindRounds(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 1, RetainFinished: time.Hour})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 1, RetainRecords: time.Hour})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	events, topo := buildRound(roundOpts{})
@@ -338,9 +341,9 @@ func TestReconcilerDoesNotFinishOnBlindRounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stats.Finished != 0 || stats.Deleted != 0 {
+		if stats.Recorded != 0 || stats.Deleted != 0 {
 			t.Fatalf("round %d: finished=%d deleted=%d on a round with no heartbeat",
-				round, stats.Finished, stats.Deleted)
+				round, stats.Recorded, stats.Deleted)
 		}
 	}
 
@@ -438,7 +441,7 @@ func TestFinishClosesTheSubjectOnce(t *testing.T) {
 	var calls []string
 	r, _ := testReconciler(t, Options{
 		FinishAfterRounds: 3,
-		RetainFinished:    time.Hour,
+		RetainRecords:     time.Hour,
 		CloseSubject: func(_ context.Context, subject, reason string) (int, error) {
 			calls = append(calls, subject+"|"+reason)
 			return 2, nil
@@ -483,16 +486,16 @@ func TestFinishClosesTheSubjectOnce(t *testing.T) {
 	}
 }
 
-// A restarted hub adopts objects a previous process already finished. Those
-// objects need no finish patch, but their incidents may still be open, so the
-// close must fire once per process even when the finish does not.
+// A restarted hub finds a Finished view whose owner may have died between the
+// finish and the incident close. The object carries no record to migrate, but
+// the incidents can still be open: close them first, then delete the object.
 func TestAdoptedFinishedJobClosesItsSubject(t *testing.T) {
 	ctx := context.Background()
 	c := testClient(t)
 	var calls []string
 	r := NewReconciler(c, Options{
 		FinishAfterRounds: 3,
-		RetainFinished:    time.Hour,
+		RetainRecords:     time.Hour,
 		CloseSubject: func(_ context.Context, subject, reason string) (int, error) {
 			calls = append(calls, subject+"|"+reason)
 			return 1, nil
@@ -517,25 +520,19 @@ func TestAdoptedFinishedJobClosesItsSubject(t *testing.T) {
 	if err := c.Status().Update(ctx, obj); err != nil {
 		t.Fatal(err)
 	}
-	generation := obj.Generation
 
 	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 1 {
-		t.Fatalf("close calls = %d, want 1 for an adopted Finished object: %v", len(calls), calls)
+		t.Fatalf("close calls = %d, want 1 for an inherited finished view: %v", len(calls), calls)
 	}
-	// The reason says it was reconstructed after a restart; the finish itself
-	// is already on the object and must not be rewritten.
-	if want := sid + "|job ended: unknown"; calls[0] != want {
+	if want := sid + "|job ended: no facts for 3 rounds"; calls[0] != want {
 		t.Errorf("close call = %q, want %q", calls[0], want)
 	}
 	var got v1alpha1.JobInsight
-	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: objName(sid)}, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Generation != generation {
-		t.Errorf("adopted finished object rewritten: generation %d -> %d", generation, got.Generation)
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: objName(sid)}, &got); !apierrors.IsNotFound(err) {
+		t.Errorf("finished view still exists: %v", err)
 	}
 
 	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
@@ -553,7 +550,7 @@ func TestCloseFailureRetriesNextRound(t *testing.T) {
 	attempts := 0
 	r, _ := testReconciler(t, Options{
 		FinishAfterRounds: 1,
-		RetainFinished:    time.Hour,
+		RetainRecords:     time.Hour,
 		CloseSubject: func(_ context.Context, _, _ string) (int, error) {
 			attempts++
 			if attempts == 1 {
@@ -587,15 +584,15 @@ func TestCloseFailureRetriesNextRound(t *testing.T) {
 	}
 }
 
-// A restart may begin with a round whose discovery path is down. A job the
-// previous process already finished is still over -- that fact does not need
-// this round's evidence -- so its incidents must close anyway.
+// A restart may begin with a round whose discovery path is down. An inherited
+// finished view is still over -- that fact does not need this round's evidence
+// -- so its incidents must close and the object must go.
 func TestAdoptedFinishedClosesEvenOnBlindRound(t *testing.T) {
 	ctx := context.Background()
 	c := testClient(t)
 	calls := 0
 	r := NewReconciler(c, Options{
-		RetainFinished: time.Hour,
+		RetainRecords: time.Hour,
 		CloseSubject: func(_ context.Context, _, _ string) (int, error) {
 			calls++
 			return 1, nil
@@ -634,6 +631,10 @@ func TestAdoptedFinishedClosesEvenOnBlindRound(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("close calls = %d on a blind round after restart, want 1", calls)
 	}
+	var got v1alpha1.JobInsight
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: objName(sid)}, &got); !apierrors.IsNotFound(err) {
+		t.Errorf("finished view still exists: %v", err)
+	}
 }
 
 // A round that loses the user, the stack, the card count, the observed ranks
@@ -643,7 +644,7 @@ func TestAdoptedFinishedClosesEvenOnBlindRound(t *testing.T) {
 // fall to zero.
 func TestEmptyFieldsKeepTheLastObservation(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 2, RetainFinished: time.Hour})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 2, RetainRecords: time.Hour})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	// Round 1: every input is present.
@@ -715,9 +716,9 @@ func TestEmptyFieldsKeepTheLastObservation(t *testing.T) {
 		}
 	}
 
-	// Two authoritative absent rounds later the object is finished. The spec
-	// is not rewritten from an empty round: it already holds the retained
-	// identity, so the finish only changes the state and the sort key.
+	// Two authoritative absent rounds later the job is over and the archive is
+	// written from the last live view: the retained identity is exactly what a
+	// reader opens a finished job for.
 	finishAt := testNow.Add(2 * time.Minute)
 	r.now = func() time.Time { return finishAt }
 	for round := 0; round < 2; round++ {
@@ -725,26 +726,23 @@ func TestEmptyFieldsKeepTheLastObservation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := c.Get(ctx, key, &obj); err != nil {
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobInsight after the job ended = %v, want NotFound", err)
+	}
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if obj.Spec.Activity != activityEnded || obj.Status.Phase != phaseFinished {
-		t.Fatalf("object not finished: activity=%q phase=%q", obj.Spec.Activity, obj.Status.Phase)
+	if rec.Spec.User != "alice" || rec.Spec.Framework != "verl(orch)" ||
+		rec.Spec.Cards != 8 || rec.Spec.RanksObserved != 8 ||
+		rec.Spec.StepLast != 1200 {
+		t.Errorf("record lost the last observation: %+v", rec.Spec)
 	}
-	if obj.Spec.User != "alice" || obj.Spec.Framework != "verl(orch)" ||
-		obj.Spec.Cards != 8 || obj.Spec.RanksObserved != 8 ||
-		obj.Spec.RanksExpected != 8 || obj.Spec.StepLast != 1200 {
-		t.Errorf("finish lost the last observation: %+v", obj.Spec)
+	if got, want := rec.Annotations["odin-step"], "1200/5000"; got != want {
+		t.Errorf("odin-step = %q, want %q", got, want)
 	}
-	if obj.Status.Ranks != "8/8" || obj.Status.Step != "1200/5000" {
-		t.Errorf("finished displays = %q/%q, want 8/8 1200/5000", obj.Status.Ranks, obj.Status.Step)
-	}
-	if got, want := obj.Status.Order, orderFor(phaseFinished, second.Unix()); got != want {
-		t.Errorf("finished order = %d, want %d (last active, not %d)",
-			got, want, orderFor(phaseFinished, finishAt.Unix()))
-	}
-	if obj.Status.FinishedAt == nil || !obj.Status.FinishedAt.Time.Equal(finishAt) {
-		t.Errorf("finishedAt = %v, want %s", obj.Status.FinishedAt, finishAt)
+	if !strings.Contains(rec.Spec.FinishDetail, "facts stopped") {
+		t.Errorf("finishDetail = %q, want the absence sentence", rec.Spec.FinishDetail)
 	}
 }
 
@@ -755,7 +753,7 @@ func TestEmptyFieldsKeepTheLastObservation(t *testing.T) {
 func TestAdoptionSeedsTheLastObservation(t *testing.T) {
 	ctx := context.Background()
 	c := testClient(t)
-	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainFinished: time.Hour})
+	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainRecords: time.Hour})
 	r.now = func() time.Time { return testNow }
 
 	lastWrite := testNow.Add(-5 * time.Minute)
@@ -799,56 +797,6 @@ func TestAdoptionSeedsTheLastObservation(t *testing.T) {
 	}
 }
 
-// An object finished before status.order existed is already frozen, so nothing
-// else will ever write its key. Adoption fills it, status-only, from the
-// object's own lastUpdate -- and the key must sort it with the other finished
-// rows, not above the live ones.
-func TestAdoptBackfillsOrderOnFinishedObject(t *testing.T) {
-	ctx := context.Background()
-	c := testClient(t)
-	r := NewReconciler(c, Options{RetainFinished: time.Hour})
-	r.now = func() time.Time { return testNow }
-
-	name := objName("old-job-order")
-	finishedAt := testNow.Add(-20 * time.Minute)
-	obj := &v1alpha1.JobInsight{}
-	obj.Namespace, obj.Name = testNS, name
-	obj.Spec = v1alpha1.JobInsightSpec{SID: "old-job-order", Namespace: testNS,
-		Activity: activityEnded, Health: healthUnknown}
-	obj.Status = v1alpha1.JobInsightStatus{
-		Phase:        phaseFinished,
-		FinishedAt:   &metav1.Time{Time: finishedAt},
-		LastUpdate:   metav1.NewTime(finishedAt.Add(time.Minute)),
-		FinishReason: "no facts for 3 rounds",
-	}
-	if err := c.Create(ctx, obj); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Status().Update(ctx, obj); err != nil {
-		t.Fatal(err)
-	}
-	generation := obj.Generation
-
-	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
-		t.Fatal(err)
-	}
-
-	var got v1alpha1.JobInsight
-	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); err != nil {
-		t.Fatal(err)
-	}
-	if want := orderFor(phaseFinished, finishedAt.Add(time.Minute).Unix()); got.Status.Order != want {
-		t.Errorf("backfilled order = %d, want %d (from lastUpdate)", got.Status.Order, want)
-	}
-	if got.Generation != generation {
-		t.Errorf("backfill rewrote the frozen spec: generation %d -> %d", generation, got.Generation)
-	}
-	if got.Spec.RanksObserved != 0 || got.Status.Phase != phaseFinished {
-		t.Errorf("backfill changed the frozen view: ranks=%d phase=%q",
-			got.Spec.RanksObserved, got.Status.Phase)
-	}
-}
-
 func hasNote(notes []string, want string) bool {
 	for _, note := range notes {
 		if strings.Contains(note, want) {
@@ -858,39 +806,23 @@ func hasNote(notes []string, want string) bool {
 	return false
 }
 
-// The whole point of the key is the ordering, so pin it directly: every active
-// view above every finished one, and the newest activity first inside each
-// group at both ends of the table.
-func TestOrderPutsActiveAboveFinishedAndNewestFirst(t *testing.T) {
-	old := testNow.Add(-time.Hour).Unix()
-	recent := testNow.Unix()
-
-	activeOld := orderFor(phaseActive, old)
-	activeRecent := orderFor(phaseActive, recent)
-	finishedOld := orderFor(phaseFinished, old)
-	finishedRecent := orderFor(phaseFinished, recent)
-
-	if activeRecent >= activeOld {
-		t.Errorf("active order does not put the newer job first: %d >= %d", activeRecent, activeOld)
-	}
-	if finishedRecent >= finishedOld {
-		t.Errorf("finished order does not put the newer job first: %d >= %d", finishedRecent, finishedOld)
-	}
-	// Ascending order: the largest active key must still be smaller than the
-	// smallest finished one, even when the finished job was the more recently
-	// active of the two. This is the assertion that catches the original
-	// 2e9/1e9 pair, which put every finished row on top.
-	if activeOld >= finishedRecent {
-		t.Errorf("active key %d is not below the newest finished key %d", activeOld, finishedRecent)
+// The only sort key left is the live one: newest activity first. A record's
+// order is its endedAt, used by the retention sweep and by anyone sorting the
+// archive, not a status field.
+func TestLiveOrderKeyPutsNewestFirst(t *testing.T) {
+	old := -testNow.Unix()
+	recent := -testNow.Add(time.Minute).Unix()
+	if recent >= old {
+		t.Errorf("newer activity has order %d, older %d; want the newer one first", recent, old)
 	}
 }
 
-// A job whose workload is over must finish even when its CR keeps publishing
-// facts: a terminal CR can linger for days, and waiting for absence would leave
-// the object Active forever with no finish reason and no retention clock.
+// A job whose workload is over must be archived even when its CR keeps
+// publishing facts: a terminal CR can linger for days, and waiting for absence
+// would leave the view Active forever with no record.
 func TestEndedJobFinishesWithoutDisappearing(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainFinished: time.Hour})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainRecords: time.Hour})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	events, topo := buildRound(roundOpts{})
@@ -912,96 +844,106 @@ func TestEndedJobFinishesWithoutDisappearing(t *testing.T) {
 		}
 	}
 
+	// The first rounds still carry the job's last live view; the third ends it.
 	for round := 1; round <= 3; round++ {
 		if _, err := r.Run(ctx, events, topo, nil); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
 	}
 	var obj v1alpha1.JobInsight
-	if err := c.Get(ctx, key, &obj); err != nil {
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobInsight = %v, want NotFound after three ended rounds", err)
+	}
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if obj.Status.Phase != phaseFinished {
-		t.Fatalf("phase = %q, want Finished: the job has been ended for three observed rounds", obj.Status.Phase)
+	if rec.Spec.FinishReason != reasonSucceeded {
+		t.Errorf("finishReason = %q, want succeeded (every pod exited 0)", rec.Spec.FinishReason)
 	}
-	if obj.Spec.Activity != activityEnded || obj.Spec.Health != healthOK {
-		t.Errorf("activity/health = %q/%q, want ended/ok", obj.Spec.Activity, obj.Spec.Health)
+	if !strings.Contains(rec.Spec.FinishDetail, "exited 0") {
+		t.Errorf("finishDetail = %q, want the zero exits", rec.Spec.FinishDetail)
 	}
-	if obj.Status.FinishReason != reasonSucceeded {
-		t.Errorf("finishReason = %q, want succeeded (every pod exited 0)", obj.Status.FinishReason)
-	}
-	if !strings.Contains(obj.Status.FinishDetail, "exited 0") {
-		t.Errorf("finishDetail = %q, want the zero exits", obj.Status.FinishDetail)
-	}
-	generation := obj.Generation
 
-	// The CR is still there. The frozen object must not be rewritten, and must
-	// not be resurrected as Active.
+	// The CR is still there. The archive must not be rewritten, and no live
+	// object may be recreated for the job.
+	generation := rec.Generation
 	if _, err := r.Run(ctx, events, topo, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Get(ctx, key, &obj); err != nil {
+	if err := c.Get(ctx, key, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if obj.Generation != generation {
-		t.Errorf("frozen object rewritten: generation %d -> %d", generation, obj.Generation)
+	if rec.Generation != generation {
+		t.Errorf("record rewritten: generation %d -> %d", generation, rec.Generation)
 	}
-	if obj.Status.Phase != phaseFinished {
-		t.Errorf("phase = %q after another round of terminal facts, want Finished", obj.Status.Phase)
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Errorf("JobInsight recreated for a recorded job: %v", err)
 	}
 }
 
-// A job that recovers before the offset round must not finish: the ended streak
-// resets, and the object keeps being rewritten.
+// A job that recovers before the offset round must not be archived: the ended
+// streak resets, and the live object keeps being rewritten.
 func TestEndedStreakResetsWhenTheJobComesBack(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainFinished: time.Hour})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 3, RetainRecords: time.Hour})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
-	ended, topo := buildRound(roundOpts{})
+	endedEvents, topo := buildRound(roundOpts{})
 	ts := uint64(testNow.UnixMilli())
 	for i := 0; i < 8; i++ {
-		ended = append(ended, &event.Event{
+		endedEvents = append(endedEvents, &event.Event{
 			TS: ts, Kind: event.KindProcessState, Source: "k8s-status",
 			EntityID: testSID, Metric: "pod.phase", Value: text("Succeeded"),
 			PodName: "train-" + itoa(i), Namespace: testNS, NodeID: "node-a",
 		})
 	}
+	// A job first seen already ended has no live view to write; two rounds of
+	// an ended streak are not enough to archive it either.
 	for round := 0; round < 2; round++ {
-		if _, err := r.Run(ctx, ended, topo, nil); err != nil {
+		if _, err := r.Run(ctx, endedEvents, topo, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// The job comes back: cards busy, pods Running.
+	var obj v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Fatalf("JobInsight for a job first seen ended = %v, want NotFound", err)
+	}
+
+	// The job comes back: cards busy, pods Running, and a live view appears.
 	running, topo2 := buildRound(roundOpts{at: testNow.Add(time.Minute)})
 	r.now = func() time.Time { return testNow.Add(time.Minute) }
 	if _, err := r.Run(ctx, running, topo2, nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatalf("live view after the job came back: %v", err)
+	}
 	// Two more ended rounds are not enough: the streak restarted.
 	for round := 0; round < 2; round++ {
-		if _, err := r.Run(ctx, ended, topo, nil); err != nil {
+		if _, err := r.Run(ctx, endedEvents, topo, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var obj v1alpha1.JobInsight
 	if err := c.Get(ctx, key, &obj); err != nil {
-		t.Fatal(err)
+		t.Fatalf("live view disappeared before the grace period: %v", err)
 	}
 	if obj.Status.Phase != phaseActive {
 		t.Errorf("phase = %q, want Active: the ended streak was broken by a running round", obj.Status.Phase)
 	}
-	if obj.Spec.Activity != activityEnded {
-		t.Errorf("activity = %q, want ended", obj.Spec.Activity)
+	// The view is the last live one; an ended round does not rewrite it into
+	// an "ended" insight.
+	if obj.Spec.Activity != activityComputing {
+		t.Errorf("activity = %q, want the last live computing view", obj.Spec.Activity)
 	}
 }
 
-// Once an ended object is purged, its still-arriving facts must not recreate
-// it: that would be a finish/purge/recreate loop for every terminal CR that
-// outlives its object.
-func TestPurgedJobIsNotRecreated(t *testing.T) {
+// Once a job is recorded its still-arriving facts must not recreate a live
+// object: that would be a record/delete/recreate loop for every terminal CR
+// that outlives its job.
+func TestRecordedJobIsNotRecreated(t *testing.T) {
 	ctx := context.Background()
-	r, c := testReconciler(t, Options{FinishAfterRounds: 1, RetainFinished: time.Minute})
+	r, c := testReconciler(t, Options{FinishAfterRounds: 1, RetainRecords: time.Minute})
 	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
 
 	events, topo := buildRound(roundOpts{})
@@ -1013,38 +955,44 @@ func TestPurgedJobIsNotRecreated(t *testing.T) {
 			PodName: "train-" + itoa(i), Namespace: testNS, NodeID: "node-a",
 		})
 	}
-	if _, err := r.Run(ctx, events, topo, nil); err != nil {
-		t.Fatal(err)
-	}
-	r.now = func() time.Time { return testNow.Add(2 * time.Minute) }
+	r.now = func() time.Time { return testNow }
 	if stats, err := r.Run(ctx, events, topo, nil); err != nil {
 		t.Fatal(err)
-	} else if stats.Deleted != 1 {
-		t.Fatalf("deleted = %d, want 1", stats.Deleted)
+	} else if stats.Recorded != 1 {
+		t.Fatalf("recorded = %d, want 1", stats.Recorded)
 	}
-	// Still the same facts; the object must stay gone.
+	// Still the same facts; neither object may come back.
 	if _, err := r.Run(ctx, events, topo, nil); err != nil {
 		t.Fatal(err)
 	}
 	var obj v1alpha1.JobInsight
 	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
-		t.Errorf("purged object was recreated: err = %v", err)
+		t.Errorf("recorded job's insight was recreated: err = %v", err)
+	}
+	var records v1alpha1.JobRecordList
+	if err := c.List(ctx, &records); err != nil {
+		t.Fatal(err)
+	}
+	if len(records.Items) != 1 {
+		t.Errorf("records = %d, want 1", len(records.Items))
 	}
 }
 
-// An object created before activity/health existed is still Active. When it
-// finishes, the patch must write both required fields: a merge patch that only
-// set activity would be rejected by the API server and the object would never
-// finish.
-func TestFinishWritesRequiredFieldsOnOldObject(t *testing.T) {
+// An object created before activity/health existed is still Active. When its
+// job is gone it must produce a record, not a finish patch: the archive takes
+// its StartedAt from the object's creation time and its unknown reason from the
+// absence of terminal evidence.
+func TestOldActiveObjectBecomesRecord(t *testing.T) {
 	ctx := context.Background()
 	c := testClient(t)
-	r := NewReconciler(c, Options{FinishAfterRounds: 1, RetainFinished: time.Hour})
+	r := NewReconciler(c, Options{FinishAfterRounds: 1, RetainRecords: time.Hour})
 	r.now = func() time.Time { return testNow }
 
 	name := objName("old-active-job")
+	created := testNow.Add(-10 * time.Minute)
 	obj := &v1alpha1.JobInsight{}
 	obj.Namespace, obj.Name = testNS, name
+	obj.CreationTimestamp = metav1.NewTime(created)
 	obj.Spec = v1alpha1.JobInsightSpec{SID: "old-active-job", Namespace: testNS, RanksObserved: 8}
 	obj.Status = v1alpha1.JobInsightStatus{
 		Phase:      phaseActive,
@@ -1061,16 +1009,204 @@ func TestFinishWritesRequiredFieldsOnOldObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got v1alpha1.JobInsight
-	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &got); !apierrors.IsNotFound(err) {
+		t.Errorf("old object still exists: %v", err)
+	}
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != phaseFinished {
-		t.Fatalf("phase = %q, want Finished", got.Status.Phase)
+	if rec.Spec.SID != "old-active-job" {
+		t.Errorf("sid = %q, want old-active-job", rec.Spec.SID)
 	}
-	if got.Spec.Activity != activityEnded {
-		t.Errorf("activity = %q, want ended", got.Spec.Activity)
+	if !rec.Spec.StartedAt.Time.Equal(created) {
+		t.Errorf("startedAt = %s, want the JobInsight creation time %s", rec.Spec.StartedAt, created)
 	}
-	if got.Spec.Health != healthUnknown {
-		t.Errorf("health = %q, want unknown: the old object never recorded one", got.Spec.Health)
+	if !rec.Spec.EndedAt.Time.Equal(testNow) {
+		t.Errorf("endedAt = %s, want %s", rec.Spec.EndedAt, testNow)
+	}
+	if rec.Spec.FinishReason != reasonUnknown {
+		t.Errorf("finishReason = %q, want unknown", rec.Spec.FinishReason)
+	}
+}
+
+// flakyClient injects the two failures the archive path must survive. The
+// record and the insight live in different steps, and the design claim is that
+// no failure between them can leave a job with neither object.
+type flakyClient struct {
+	client.Client
+	failRecordCreates  int
+	failInsightDeletes int
+}
+
+func (c *flakyClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*v1alpha1.JobRecord); ok && c.failRecordCreates > 0 {
+		c.failRecordCreates--
+		return errors.New("injected: record create failed")
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *flakyClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*v1alpha1.JobInsight); ok && c.failInsightDeletes > 0 {
+		c.failInsightDeletes--
+		return errors.New("injected: insight delete failed")
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// The record is written before the live object is deleted, so a failed record
+// write leaves the insight in place. The next round archives the same job and
+// only then removes the object: no round may leave a job with neither.
+func TestRecordFailureKeepsTheInsight(t *testing.T) {
+	ctx := context.Background()
+	base := testClient(t)
+	c := &flakyClient{Client: base, failRecordCreates: 1}
+	r := NewReconciler(c, Options{FinishAfterRounds: 1, RetainRecords: time.Hour})
+	r.now = func() time.Time { return testNow }
+	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
+
+	events, topo := buildRound(roundOpts{})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+	var obj v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatalf("live insight: %v", err)
+	}
+
+	// The record write fails: the job is over, but its evidence is not lost.
+	stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Failed != 1 || stats.Recorded != 0 {
+		t.Fatalf("failed record round: failed=%d recorded=%d", stats.Failed, stats.Recorded)
+	}
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatalf("insight removed without a record: %v", err)
+	}
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); !apierrors.IsNotFound(err) {
+		t.Fatalf("record after a failed create = %v, want NotFound", err)
+	}
+
+	// The retry lands the record and only then removes the insight.
+	stats, err = r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Recorded != 1 || stats.Failed != 0 {
+		t.Fatalf("retry: recorded=%d failed=%d", stats.Recorded, stats.Failed)
+	}
+	if err := c.Get(ctx, key, &rec); err != nil {
+		t.Fatalf("record after the retry: %v", err)
+	}
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Fatalf("insight after the retry = %v, want NotFound", err)
+	}
+}
+
+// A crash between the record and the delete leaves both objects. The next
+// round must finish the delete rather than write a second archive: the record
+// name is the job's name, so Create returns AlreadyExists and the retry is
+// harmless.
+func TestInsightDeleteFailureRetriesWithoutASecondRecord(t *testing.T) {
+	ctx := context.Background()
+	base := testClient(t)
+	c := &flakyClient{Client: base, failInsightDeletes: 1}
+	r := NewReconciler(c, Options{FinishAfterRounds: 1, RetainRecords: time.Hour})
+	r.now = func() time.Time { return testNow }
+	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
+
+	events, topo := buildRound(roundOpts{})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Failed != 1 || stats.Recorded != 0 {
+		t.Fatalf("delete-failure round: failed=%d recorded=%d", stats.Failed, stats.Recorded)
+	}
+	// Both objects exist: the record landed, the live object did not go.
+	var rec v1alpha1.JobRecord
+	if err := c.Get(ctx, key, &rec); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	var obj v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &obj); err != nil {
+		t.Fatalf("insight before the retry: %v", err)
+	}
+
+	if stats, err = r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	} else if stats.Recorded != 1 {
+		t.Fatalf("retry recorded = %d, want 1 (the delete completed)", stats.Recorded)
+	}
+	if err := c.Get(ctx, key, &obj); !apierrors.IsNotFound(err) {
+		t.Fatalf("insight after the retry = %v, want NotFound", err)
+	}
+	var list v1alpha1.JobRecordList
+	if err := c.List(ctx, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Errorf("records = %d, want 1 (the retry is not a second archive)", len(list.Items))
+	}
+	if !list.Items[0].Spec.StartedAt.Equal(&rec.Spec.StartedAt) {
+		t.Errorf("retry rewrote the archive: startedAt %s -> %s",
+			rec.Spec.StartedAt, list.Items[0].Spec.StartedAt)
+	}
+}
+
+// A terminal workload CR can keep publishing facts for days. A Finished view
+// inherited from the old design whose job still reads ended must not be
+// protected by that presence: it is exactly the object the split removes, and
+// waiting for the facts to stop would keep it in `kubectl get jobinsights`
+// forever.
+func TestStaleFinishedViewIsDeletedWhileTerminalFactsLinger(t *testing.T) {
+	ctx := context.Background()
+	c := testClient(t)
+	r := NewReconciler(c, Options{FinishAfterRounds: 3, RetainRecords: time.Hour})
+	r.now = func() time.Time { return testNow }
+	key := types.NamespacedName{Namespace: testNS, Name: objName(testSID)}
+
+	old := &v1alpha1.JobInsight{}
+	old.Namespace, old.Name = key.Namespace, key.Name
+	old.Spec = v1alpha1.JobInsightSpec{SID: testSID, Namespace: testNS,
+		Activity: activityEnded, Health: healthOK}
+	old.Status = v1alpha1.JobInsightStatus{
+		Phase:        phaseFinished,
+		FinishedAt:   &metav1.Time{Time: testNow.Add(-time.Minute)},
+		FinishReason: reasonSucceeded,
+	}
+	if err := c.Create(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+
+	events, topo := buildRound(roundOpts{})
+	ts := uint64(testNow.UnixMilli())
+	for i := 0; i < 8; i++ {
+		events = append(events, &event.Event{
+			TS: ts, Kind: event.KindProcessState, Source: "k8s-status",
+			EntityID: testSID, Metric: "pod.phase", Value: text("Succeeded"),
+			PodName: "train-" + itoa(i), Namespace: testNS, NodeID: "node-a",
+		})
+	}
+	stats, err := r.Run(ctx, events, topo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Deleted != 1 {
+		t.Errorf("deleted = %d, want 1 (the old Finished view goes even with live facts)", stats.Deleted)
+	}
+	var got v1alpha1.JobInsight
+	if err := c.Get(ctx, key, &got); !apierrors.IsNotFound(err) {
+		t.Errorf("old Finished view still exists: %v", err)
 	}
 }

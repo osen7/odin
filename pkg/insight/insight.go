@@ -55,10 +55,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Object lifecycle phases. They are written to .status.phase and describe the
-// object, not the job: a job that ended gets phase=Finished and
-// activity=ended, so an ended job is never read as still running. Its numbers
-// stay in the frozen spec; status.finishReason records how it ended.
+// Object lifecycle phases. Active is the only value the write path produces:
+// a JobInsight exists while its job does, and an ended job becomes a JobRecord.
+// Finished is read-only legacy, used by adoption to recognise (and remove) the
+// views the single-resource design left behind.
 const (
 	phaseActive   = "Active"
 	phaseFinished = "Finished"
@@ -77,7 +77,7 @@ func defaultOptions() Options {
 		StallAfter:        10 * time.Minute,
 		LowCardRatio:      0.6,
 		FinishAfterRounds: 3,
-		RetainFinished:    24 * time.Hour,
+		RetainRecords:     24 * time.Hour,
 		MaxJobs:           4096,
 	}
 }
@@ -116,20 +116,27 @@ type Options struct {
 	// the default interval: one missed scrape is not an ended job.
 	FinishAfterRounds int
 
-	// RetainFinished is how long a Finished object is kept after the job
-	// ended. A finished job's last view is useful for a while -- a job that
-	// died degraded is worth reading the next morning -- and useless forever;
-	// without a bound the cluster accumulates one object per job ever run.
+	// RetainRecords is how long a JobRecord is kept after the job ended: the
+	// archive a morning-after question reads. A finished job's last view is
+	// useful for a while and useless forever; without a bound the cluster
+	// accumulates one object per job ever run.
 	//
 	// It is a duration and not a round count because its unit is the thing an
 	// operator reasons about: "kept for a day" is a retention policy, while
 	// "kept for 120 rounds" silently becomes one hour or four when the detect
 	// interval changes.
-	RetainFinished time.Duration
+	RetainRecords time.Duration
 
 	// MaxJobs bounds how many jobs one round may produce. It exists so a
 	// pathological API server cannot make one detect cycle unbounded.
 	MaxJobs int
+
+	// RelatedIncidents names the Incident objects filed against a job's sid.
+	// The record stores the names so a reader of the archive can find the
+	// evidence without guessing which incidents belonged to the job. Nil
+	// leaves the list empty; a failed call fails the record and is retried,
+	// because an immutable archive cannot be repaired afterwards.
+	RelatedIncidents func(ctx context.Context, namespace, sid string) ([]string, error)
 
 	// CloseSubject is called when this round can prove a job is over, so the
 	// incidents filed against that job can be closed in the same round.
@@ -158,8 +165,8 @@ func (o Options) withDefaults() Options {
 	if o.FinishAfterRounds <= 0 {
 		o.FinishAfterRounds = d.FinishAfterRounds
 	}
-	if o.RetainFinished <= 0 {
-		o.RetainFinished = d.RetainFinished
+	if o.RetainRecords <= 0 {
+		o.RetainRecords = d.RetainRecords
 	}
 	if o.MaxJobs <= 0 {
 		o.MaxJobs = d.MaxJobs
@@ -243,37 +250,39 @@ type View struct {
 	Conditions []metav1.Condition
 }
 
-// Ref identifies one object by name, for the lifecycle decisions that do not
-// involve a view this round.
+// Ref identifies one job that is over, for the one write the lifecycle still
+// performs: the JobRecord.
 type Ref struct {
 	SID       string
 	Namespace string
 	Name      string
 	Missing   int
 
-	// Health is the last observed health verdict, carried so the finish patch
-	// can write a complete spec: activity and health are required, and an old
-	// object adopted without them must still be finishable.
+	// Health is the last observed health verdict. It is carried for the
+	// record's sibling fields (a job's health is part of "how did it end" in
+	// conversation) and keeps a Ref self-contained; the record itself does
+	// not store it.
 	Health string
 
-	// Reason is why the object is finished: one token from the finish-reason
-	// vocabulary (succeeded / failed / oom-killed / preempted / deleted /
-	// unknown). It is written to status.finishReason so a reader can tell a
-	// job that died from one that merely stopped being watched. Detail is the
-	// evidence sentence behind it.
+	// Reason is why the job ended: one token from the finish-reason vocabulary
+	// (succeeded / failed / oom-killed / preempted / deleted / unknown).
+	// Detail is the evidence sentence behind it.
 	Reason string
 	Detail string
 
-	// FinishedAt is when the job was declared over, not when the object was
-	// last written. The retention window is measured from it.
-	FinishedAt time.Time
+	// StartedAt is when the job was first seen: the JobInsight's creation
+	// time, or the first round this process saw it when no object existed.
+	StartedAt time.Time
 
-	// LastActive is the time of the last round the job was still present,
-	// which is what status.lastUpdate carried while the view was being
-	// rewritten. The finished sort key is frozen from it: using the finish
-	// time instead would move every finished object to the moment it was
-	// declared over and lose the order inside the group.
-	LastActive time.Time
+	// EndedAt is when the job was declared over.
+	EndedAt time.Time
+
+	// Spec is the job's last live view, carried so the record can still be
+	// written when the JobInsight object is gone (the process restarted
+	// between recording and deleting, or the job was first seen already
+	// ended). When the object is present its spec wins: it is the same view,
+	// read back from the API server.
+	Spec v1alpha1.JobInsightSpec
 }
 
 // lastSeen keeps the last real observation of one field. The zero time means
@@ -309,22 +318,13 @@ type Round struct {
 	// Views are the jobs seen this round, sorted by sid.
 	Views []View
 
-	// Finished are jobs that have now been missing long enough to declare
-	// over; their objects keep their last view (with activity frozen to ended)
-	// and get phase=Finished plus the finish time and reason.
+	// Finished are jobs that are now over: the workload reached a terminal
+	// phase, or its facts had been gone for the finish grace period. The
+	// reconciler writes one JobRecord for each and deletes its JobInsight.
 	Finished []Ref
 
-	// Close are jobs whose incidents must be closed now. It almost coincides
-	// with Finished, but not exactly: an object adopted from a previous
-	// process is already Finished and already carries its finish patch, so it
-	// is not in Finished while its incidents may still be open. Keeping the
-	// two lists separate is what makes a restart close what its predecessor
-	// left behind without rewriting every old object.
+	// Close are jobs whose incidents must be closed now.
 	Close []Ref
-
-	// Purged are jobs whose Finished objects have been kept long enough; the
-	// objects are to be deleted.
-	Purged []Ref
 
 	// Authoritative reports whether absence was trusted this round. When it is
 	// false, nothing was aged: a round that carried no heartbeat cannot tell
@@ -351,11 +351,12 @@ type Aggregator struct {
 	// rounds counts Observe calls, for diagnostics.
 	rounds uint64
 
-	// purged remembers the sids whose JobInsight was deleted after retention.
-	// A terminal workload CR can outlive its object by days, and without this
-	// the next round would recreate the object from the same facts: finish,
-	// purge, recreate, forever.
-	purged map[string]uint64
+	// recorded remembers the sids whose JobRecord has been written and whose
+	// JobInsight has been deleted. A terminal workload CR can keep publishing
+	// facts for days; without this the next round would recreate a live
+	// object from them: record, delete, recreate, forever. It is the reason
+	// the write path never resurrects an ended job as a "live" JobInsight.
+	recorded map[string]uint64
 }
 
 // jobState is the little that must survive a round.
@@ -370,27 +371,32 @@ type jobState struct {
 
 	// missing counts consecutive rounds the job was absent from.
 	missing int
-	// finished is true once the object was marked Finished, so the patch is
-	// written once instead of every round.
-	finished bool
-	// finishedAt is when the job was declared over; the retention window is
-	// measured from this value rather than from the last write.
+	// startedAt is when this job was first seen: the JobInsight creation time
+	// when an object was adopted, or the round the state was created. It is
+	// the record's StartedAt.
+	startedAt time.Time
+	// finished is true once the job has been declared over and its archive
+	// still has to be written; finishedAt is when that happened.
+	finished   bool
 	finishedAt time.Time
-	// finishReason is written with the finish, and kept so a repair after a
-	// restart writes the same words. finishDetail is the evidence sentence
-	// behind it.
+	// finishReason is written with the record, and kept so a retry writes the
+	// same words. finishDetail is the evidence sentence behind it.
 	finishReason string
 	finishDetail string
-	// finishedAnnounced is true once the finish patch has been emitted. An
-	// object adopted from a previous process that already carries Finished
-	// starts announced, so a restart does not rewrite every old object.
+	// finishedAnnounced is true once round.Finished has carried this job.
+	// The reconciler calls RetryFinish when the record or the delete failed,
+	// so a failed write is retried rather than leaving the insight forever.
 	finishedAnnounced bool
 	// closeAnnounced is true once the finish's incident cleanup has been
-	// emitted. It is separate from finishedAnnounced because the two writes
-	// land in different stores: an adopted object needs no finish patch but
-	// may still have open incidents, and a failed incident close must be
-	// retried without rewriting the object.
+	// emitted and has not failed. It is separate from finishedAnnounced
+	// because the two writes land in different stores: the record can land
+	// while the incident close fails, and the close must be retried without
+	// writing a second archive.
 	closeAnnounced bool
+	// recorded is true once the JobRecord was written and the JobInsight
+	// deleted. The state survives until the incidents are closed, so a failed
+	// close is retried instead of being forgotten with the job.
+	recorded bool
 	// lastHealth is the last observed health verdict. The finish patch writes
 	// it back because health is required, and an object adopted from a version
 	// before the field existed has none.
@@ -408,12 +414,6 @@ type jobState struct {
 	// lingers, which is what gives the object a finish reason and starts the
 	// retention clock.
 	endedRounds int
-	// purgePending is true once the retention window has expired and the
-	// object's deletion has been asked for. The state is kept until the
-	// reconciler confirms the delete, so a failed API call is retried by the
-	// next round instead of leaving an object nothing will ever remove.
-	purgePending bool
-
 	// idleStuck counts consecutive rounds in which every card was idle while
 	// at least one of the job's ranks reported a wait channel. It survives
 	// rounds because one round is not evidence; see stuckIdleRounds. Which
@@ -443,11 +443,6 @@ type jobState struct {
 	hasRollout  bool
 	lastRollout float64
 
-	// lastActive is when this job's view was last rewritten. It is the value
-	// status.lastUpdate carries while the job is present, and the finished
-	// sort key is frozen from it.
-	lastActive time.Time
-
 	// The last real observation of each identity field. A round that loses the
 	// source keeps the value and records how old it is, so a job's name,
 	// stack, scale, rank coverage and step are not replaced by the silence of
@@ -458,6 +453,15 @@ type jobState struct {
 	ranksObserved lastSeen[int]
 	stepLast      lastSeen[int64]
 
+	// lastSpec is the last view that read as a live job. It is what the
+	// record archives: a round in which the job is already ended keeps the
+	// previous speculation rather than writing the silence of the ending
+	// round over it. A job first seen already ended has no live round, so its
+	// ended view is used and the record says so through StartedAt == the
+	// first sighting.
+	lastSpec v1alpha1.JobInsightSpec
+	hasSpec  bool
+
 	namespace string
 	name      string
 }
@@ -465,25 +469,29 @@ type jobState struct {
 // New returns an aggregator. opt's zero fields take their defaults.
 func New(opt Options) *Aggregator {
 	return &Aggregator{
-		opt:    opt.withDefaults(),
-		jobs:   make(map[string]*jobState),
-		purged: make(map[string]uint64),
+		opt:      opt.withDefaults(),
+		jobs:     make(map[string]*jobState),
+		recorded: make(map[string]uint64),
 	}
 }
 
-// Adopt seeds the per-sid state from an object a previous process left behind.
+// Adopt seeds the per-sid state from a live object a previous process left
+// behind.
 //
 // Without it a restarted hub does not know that the object exists, so it cannot
-// finish or delete it when the job ends, and every restart leaves one orphan per
-// job that has already finished.
-func (a *Aggregator) Adopt(sid, namespace, name, phase string,
-	lastUpdate, finishedAt time.Time, spec v1alpha1.JobInsightSpec,
-	finishReason, finishDetail string) {
+// delete it when the job ends, and every restart leaves one orphan per job that
+// had already finished. Finished objects are not adopted: they are not live
+// views, and the reconciler deletes them instead of migrating them.
+func (a *Aggregator) Adopt(sid, namespace, name string,
+	created, lastUpdate time.Time, spec v1alpha1.JobInsightSpec) {
 	if sid == "" || name == "" {
 		return
 	}
 	st := a.stateFor(sid)
 	st.namespace, st.name = namespace, name
+	if !created.IsZero() {
+		st.startedAt = created
+	}
 	// The object is the record of what the previous process saw. Seed the
 	// last-observation memory from its frozen spec, dated by the object's own
 	// last write: the first round after a restart may be the round the job's
@@ -511,51 +519,17 @@ func (a *Aggregator) Adopt(sid, namespace, name, phase string,
 			st.stepLast = lastSeen[int64]{value: spec.StepLast, at: lastUpdate}
 		}
 	}
-	// The object's lastUpdate is the only record of when its view was last
-	// rewritten before this process started. It is what the finished sort key
-	// is frozen from, so a restart does not move every inherited object to
-	// the restart time.
-	if !lastUpdate.IsZero() && (st.lastActive.IsZero() || lastUpdate.After(st.lastActive)) {
-		st.lastActive = lastUpdate
-	}
-	if phase != phaseFinished {
-		return
-	}
-	if st.lastActive.IsZero() {
-		st.lastActive = finishedAt
-	}
-	// An object a previous process already finished is adopted as finished:
-	// the job is gone, and this process must age it out rather than forget it.
-	// The finish patch is already on the object, so it is announced; an old
-	// object written before this vocabulary is not repaired either --
-	// the retention window removes it, and rewriting old objects is not this
-	// process's job.
-	st.finished = true
-	st.finishedAt = finishedAt
+	st.lastSpec, st.hasSpec = spec, true
 	st.lastHealth = spec.Health
 	if st.lastHealth == "" {
 		st.lastHealth = healthUnknown
 	}
-	st.finishReason = validFinishReason(finishReason)
-	st.finishDetail = finishDetail
-	if st.finishReason == "" {
-		// The previous process wrote a reason this version does not know (for
-		// example the old "no facts for N rounds"). Saying unknown is honest;
-		// inventing a terminal signal would not be.
-		st.finishReason = reasonUnknown
-	}
-	st.finishedAnnounced = phase == phaseFinished && !finishedAt.IsZero()
-	// Even an object that is already fully finished gets one incident close on
-	// this process's first round. The previous process may have died between
-	// writing the finish and closing them, and the object itself cannot record
-	// whether that happened -- so the close is repeated, and the incident
-	// store makes the repeat a no-op for objects already Resolved.
-	st.closeAnnounced = false
 }
 
-// RetryFinish forgets that a finish was announced. The reconciler calls it
-// when the finish write failed: the next round must emit the patch again
-// rather than leave an object the hub believes it has already finished.
+// RetryFinish forgets that a job's record was announced. The reconciler calls
+// it when the record write or the insight delete failed: the next round must
+// emit the Ref again rather than leave an object the hub believes it has
+// already archived.
 func (a *Aggregator) RetryFinish(sid string) {
 	if st := a.jobs[sid]; st != nil {
 		st.finishedAnnounced = false
@@ -571,16 +545,40 @@ func (a *Aggregator) RetryClose(sid string) {
 	}
 }
 
-// ConfirmPurged drops the state of an object whose deletion succeeded. Until
-// this is called the purge stays pending, so a failed delete is retried by the
-// next round instead of orphaning the object.
-func (a *Aggregator) ConfirmPurged(sid string) {
-	a.purged[sid] = a.rounds
+// MarkRecorded records that a job's archive has been written and its live
+// object deleted. The per-sid state stays until ConfirmRecorded, so a failed
+// incident close is retried by the next round.
+func (a *Aggregator) MarkRecorded(sid string) {
+	if st := a.jobs[sid]; st != nil {
+		st.recorded = true
+	}
+}
+
+// Recorded reports whether a job's archive has been written.
+func (a *Aggregator) Recorded(sid string) bool {
+	st := a.jobs[sid]
+	return st != nil && st.recorded
+}
+
+// CloseDone reports whether the job's incident cleanup has been emitted and
+// has not failed since.
+func (a *Aggregator) CloseDone(sid string) bool {
+	st := a.jobs[sid]
+	return st != nil && st.closeAnnounced
+}
+
+// ConfirmRecorded drops the state of a job whose JobRecord was written and
+// whose JobInsight was deleted, and remembers the sid so lingering facts of
+// the same terminal workload cannot recreate a live object. Until this is
+// called the finish stays pending, so a failed write is retried by the next
+// round instead of leaving the job with neither object.
+func (a *Aggregator) ConfirmRecorded(sid string) {
+	a.recorded[sid] = a.rounds
 	// Bounded like jobs: a cluster running for years must not accumulate one
-	// string per job ever purged.
-	for len(a.purged) >= a.opt.MaxJobs {
+	// string per job ever recorded.
+	for len(a.recorded) >= a.opt.MaxJobs {
 		oldestSID, oldestRound := "", ^uint64(0)
-		for s, r := range a.purged {
+		for s, r := range a.recorded {
 			if r < oldestRound {
 				oldestSID, oldestRound = s, r
 			}
@@ -588,16 +586,16 @@ func (a *Aggregator) ConfirmPurged(sid string) {
 		if oldestSID == "" {
 			break
 		}
-		delete(a.purged, oldestSID)
+		delete(a.recorded, oldestSID)
 	}
 	delete(a.jobs, sid)
 }
 
-// purgedAlready reports a sid whose object was purged. The job is still
-// producing facts -- a terminal CR can linger -- and recreating the object
-// would undo the retention.
-func (a *Aggregator) purgedAlready(sid string) bool {
-	_, ok := a.purged[sid]
+// recordedAlready reports a sid whose JobRecord has been written. The job may
+// still be producing facts -- a terminal CR can linger -- and recreating a
+// live object for it would undo the split between the two resources.
+func (a *Aggregator) recordedAlready(sid string) bool {
+	_, ok := a.recorded[sid]
 	return ok
 }
 
@@ -662,7 +660,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	for sid, f := range facts {
 		// A sid with no DNS-1123 form cannot be an object name, and inventing
 		// one would file two jobs under the same key.
-		if !f.active() || objName(sid) == "" || a.purgedAlready(sid) {
+		if !f.active() || objName(sid) == "" || a.recordedAlready(sid) {
 			continue
 		}
 		sids = append(sids, sid)
@@ -676,11 +674,17 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	for _, sid := range sids {
 		f := facts[sid]
 		st := a.stateFor(sid)
+		if st.startedAt.IsZero() {
+			// First sighting. An adopted object overwrites this with its own
+			// creation time, which is the same instant recorded by the process
+			// that created it.
+			st.startedAt = now
+		}
 		if st.finished {
-			// The object is already frozen. A terminal CR can keep publishing
+			// The record is still pending. A terminal CR can keep publishing
 			// facts for days; while the job still reads ended, leave the
-			// object alone rather than rewriting it Active every round.
-			// Anything else is a new life and reactivates it.
+			// archive decision alone rather than making it look active again.
+			// Anything else is a new life and starts over.
 			if a.activityFor(f, topo) == activityEnded {
 				st.lastEnd = f.endEvidence()
 				st.missing = 0
@@ -693,10 +697,13 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 
 		v := a.view(f, st, topo, bySID[sid], scenes, ioUnattributed, now)
 		round.Views = append(round.Views, v)
-		// When the job was last present, for the finished sort key. The last
-		// real observation of each identity field is recorded inside view(),
-		// at the point where that field is computed.
-		st.lastActive = now
+		// The last view that read as a live job is what the record archives: a
+		// round in which the job is already ended must not overwrite it with
+		// the silence of the ending round. A job first seen already ended has
+		// no live round, so its ended view is the only view there is.
+		if v.Activity != activityEnded || !st.hasSpec {
+			st.lastSpec, st.hasSpec = v.Spec, true
+		}
 		// The ending evidence is taken from this round, while the pods and the
 		// CR are still here. When the job has been absent long enough to be
 		// declared over, no fact about it is left to read.
@@ -733,21 +740,17 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	// Age every job: the ones that were absent and the ones that were seen.
 	// A job whose activity has been ended for FinishAfterRounds rounds is over
 	// even if its terminal CR keeps publishing facts -- that is what gives the
-	// object a finish reason and starts the retention clock.
-	//
-	// Iterating the state map and deleting from it is safe in Go; the deletion
-	// is the purge decision, and it is recorded before the delete.
+	// record a finish reason and starts the archive clock.
 	for sid, st := range a.jobs {
 		_, present := seen[sid]
-		// An object adopted already-Finished is a fact recorded before this
-		// round, so closing its incidents does not depend on trusting this
-		// round's absence. Do it before the authority check, or a restart that
-		// begins with a blind round would leave them open until discovery
-		// recovers.
+		// A finished job's incidents are closed as soon as the job is known to
+		// be over, independent of this round's absence: the job may still be
+		// present with a terminal CR. Doing it before the authority check means
+		// a restart that begins with a blind round does not leave them open.
 		if st.finished && !st.closeAnnounced {
 			round.Close = append(round.Close, Ref{
 				SID: sid, Namespace: st.namespace, Name: st.name,
-				Reason: st.finishReason, Detail: st.finishDetail, FinishedAt: st.finishedAt,
+				Reason: st.finishReason, Detail: st.finishDetail,
 			})
 			st.closeAnnounced = true
 		}
@@ -772,7 +775,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		}
 		ref := Ref{
 			SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing,
-			LastActive: st.lastActive, Health: health,
+			Health: health, StartedAt: st.startedAt, EndedAt: st.finishedAt, Spec: st.lastSpec,
 		}
 		if !st.finished {
 			done := present && st.endedRounds >= a.opt.FinishAfterRounds
@@ -794,43 +797,31 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 				st.finishReason, st.finishDetail = ev.reason, ev.detail
 				st.finishedAnnounced = false
 				st.closeAnnounced = false
-				ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
+				ref.Reason, ref.Detail, ref.EndedAt = st.finishReason, st.finishDetail, st.finishedAt
 			}
 		}
-		// An adopted object may carry no finishedAt (written before this
-		// version). Backfill the time and emit one repair rather than leaving
-		// an object that can never age out.
+		// A state adopted without a finish time (an object written by an older
+		// version) still needs one, or the archive could never be written.
 		if st.finished && st.finishedAt.IsZero() {
 			st.finishedAt = now
 			st.finishedAnnounced = false
 		}
 		if st.finished && !st.finishedAnnounced {
-			ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
+			ref.Reason, ref.Detail, ref.EndedAt = st.finishReason, st.finishDetail, st.finishedAt
 			round.Finished = append(round.Finished, ref)
 			st.finishedAnnounced = true
 		}
 		// Closing the incidents is one event per finished job, not per round:
 		// a failed close is retried by RetryClose, and a successful one is not
-		// repeated. This fires for a job that just finished and for a finished
-		// object adopted from a previous process, which is the restart case.
+		// repeated.
 		if st.finished && !st.closeAnnounced {
-			ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
+			ref.Reason, ref.Detail = st.finishReason, st.finishDetail
 			round.Close = append(round.Close, ref)
 			st.closeAnnounced = true
-		}
-		// Purge by wall-clock retention, not by a round count: the object is
-		// kept for the duration an operator was promised whatever the detect
-		// interval becomes. The state stays until ConfirmPurged, so a failed
-		// delete is retried by the next round.
-		if st.finished && !st.finishedAt.IsZero() &&
-			now.Sub(st.finishedAt) >= a.opt.RetainFinished {
-			round.Purged = append(round.Purged, ref)
-			st.purgePending = true
 		}
 	}
 	sortRefs(round.Finished)
 	sortRefs(round.Close)
-	sortRefs(round.Purged)
 	return round
 }
 
@@ -891,12 +882,12 @@ func (st *jobState) resetFinish() {
 	st.finished = false
 	st.finishedAnnounced = false
 	st.closeAnnounced = false
+	st.recorded = false
 	st.finishedAt = time.Time{}
 	st.finishReason = ""
 	st.finishDetail = ""
 	st.endedRounds = 0
 	st.lastEnd = endEvidence{}
-	st.purgePending = false
 }
 
 // activityFor computes just the activity verdict, without the view. It is used

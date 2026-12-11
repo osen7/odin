@@ -14,6 +14,14 @@
 // cannot see this job" are different, visible answers instead of the same
 // silence.
 //
+// # Live only
+//
+// The object exists only while the job does. When the job ends, its last real
+// observation is written to a JobRecord and this object is deleted: an ended
+// job in `kubectl get jobinsights` would sit above the live ones forever,
+// because kubectl can neither filter nor sort by default. History is one
+// explicit `kubectl get jobrecords` away; see jobrecord_types.go.
+//
 // # Why the spec and not just status
 //
 // The view is rewritten in place, and unlike an Incident there is no "the
@@ -379,22 +387,19 @@ type JobInsightStatus struct {
 	// even when no number changed.
 	LastUpdate metav1.Time `json:"lastUpdate,omitempty"`
 
-	// Phase is Active while discovery still sees the job, Finished once it has
-	// been absent long enough that the job is over.
-	//
-	// It is separate from spec.activity on purpose: a finished job's last view
-	// is kept (a job that ended while degraded is worth reading afterwards),
-	// and phase=Finished is the lifecycle verdict while activity=ended is what
-	// the job was doing when it was last observed.
+	// Phase is Active while the object exists. Finished is a legacy value: an
+	// ended job is archived as a JobRecord and this object is deleted, so the
+	// new write path never produces it. A reader that finds Finished is
+	// looking at an object written before the split; adoption removes it.
 	Phase string `json:"phase,omitempty"`
 
-	// FinishedAt is when the job was declared over. The retention window is
-	// measured from it, and a restarted hub reads it back to keep the same
-	// deadline instead of extending the object's life on every restart.
+	// FinishedAt is legacy: the time the old design declared the job over.
+	// The new write path does not set it; a JobRecord's spec.endedAt carries
+	// that fact and its retention is measured from there.
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 
-	// FinishReason says why the job was declared over, from the terminal
-	// signal the workload left behind:
+	// FinishReason is legacy: the new write path records why a job ended in
+	// JobRecord.spec.finishReason instead. The vocabulary is the same:
 	//
 	//   succeeded   every pod exited 0, or the workload CR is Succeeded
 	//   failed      a pod exited non-zero (the detail carries the code), or
@@ -410,7 +415,7 @@ type JobInsightStatus struct {
 	// sentence and, for failed, the exit code.
 	FinishReason string `json:"finishReason,omitempty"`
 
-	// FinishDetail is the human-readable evidence behind FinishReason: which
+	// FinishDetail is the legacy evidence sentence behind FinishReason: which
 	// pod exited with which code, which CR phase was seen, or the exact
 	// sentence "facts stopped N rounds ago; no terminal signal from the
 	// workload or its pods" when there was nothing to read.
@@ -428,24 +433,10 @@ type JobInsightStatus struct {
 	Reasons []string `json:"reasons,omitempty"`
 
 	// Order is the key `kubectl get jobinsights --sort-by=.status.order` sorts
-	// on: active views first, then the most recently active inside each group.
-	// A printer column cannot express that order, and sorting by name buries
-	// the jobs someone is working on under every job that has ever ended.
-	//
-	// It is computed where the status is written, not derived by a reader:
-	//
-	//	active:   0 - lastActiveUnix
-	//	finished: 1_000_000_000 - lastActiveUnix
-	//
-	// The base only decides the group, and the group that must sort first has
-	// to carry the smaller one: kubectl sorts ascending. The 1e9 gap keeps
-	// every active view above every finished one, and subtracting the
-	// timestamp puts the newest activity first in both groups. The first
-	// sketch had 2e9 for active and 1e9 for finished, which is the other way
-	// round and put every finished job on top in the real cluster.
-	// lastActiveUnix is the status.lastUpdate of the last round the job was
-	// present; a finished object keeps the value frozen at its finish, so its
-	// position does not move as other jobs end.
+	// on: newest activity first. It is -lastUpdateUnix, so a table sorted by
+	// it leads with the job someone is working on; without it, sorting by name
+	// buries that job under everything else. There is no finished group any
+	// more -- ended jobs are JobRecords.
 	//
 	// It is deliberately not a printer column: it is an ordering key, and a row
 	// of nine-digit numbers is noise in the table.

@@ -12,6 +12,7 @@ import (
 	"github.com/osen7/odin/pkg/insight"
 	"github.com/osen7/odin/pkg/topology"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -194,9 +195,10 @@ func TestFinishedJobClosesItsIncidentsAndNotNodeIncidents(t *testing.T) {
 	}
 }
 
-// After a restart the object is already Finished, so no finish patch is due.
-// The incidents can still be open, and the first round must close them without
-// rewriting the object.
+// After a restart the object is already Finished. It is not a live view and it
+// is not migrated: the first round closes whatever incidents the previous
+// process left open and then deletes the object, leaving no JobInsight behind
+// for a job that is over.
 func TestRestartedHubClosesAdoptedFinishedJob(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -269,14 +271,18 @@ func TestRestartedHubClosesAdoptedFinishedJob(t *testing.T) {
 	if got.Status.Phase != "Resolved" {
 		t.Fatalf("adopted job's incident phase = %q, want Resolved", got.Status.Phase)
 	}
-	if want := "job ended: unknown"; got.Status.ResolveReason != want {
+	if want := "job ended: no facts for 3 rounds"; got.Status.ResolveReason != want {
 		t.Errorf("resolveReason = %q, want %q", got.Status.ResolveReason, want)
 	}
-	if err := k8s.Get(ctx, types.NamespacedName{Namespace: jobNS, Name: finished.Name}, finished); err != nil {
+	if err := k8s.Get(ctx, types.NamespacedName{Namespace: jobNS, Name: finished.Name}, finished); !apierrors.IsNotFound(err) {
+		t.Errorf("adopted finished object still exists: %v (generation was %d)", err, generation)
+	}
+	var records v1alpha1.JobRecordList
+	if err := k8s.List(ctx, &records); err != nil {
 		t.Fatal(err)
 	}
-	if finished.Generation != generation {
-		t.Errorf("adopted finished object rewritten: generation %d -> %d", generation, finished.Generation)
+	if len(records.Items) != 0 {
+		t.Errorf("records = %d, want 0: a finished view from the old design is not migrated", len(records.Items))
 	}
 }
 

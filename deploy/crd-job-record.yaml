@@ -1,0 +1,154 @@
+# JobRecord：一个已经结束的作业，写一次就冻结。
+#
+# JobInsight 是活视图，作业一结束就被删掉；第二天再问"这个作业干了什么、
+# 怎么结束的"就什么都读不到了。JobRecord 是这个问题的答案：最后一次真实
+# 观察，冻结在作业结束的那一刻，保留一段有界的时间后删除。
+#
+# 两个资源而不是一个资源加 STATE 列：`kubectl get jobinsights` 以前把活的
+# 和结束的混在一起，而 kubectl 默认既不能过滤也不能排序，于是所有跑过的
+# 作业永远压在活作业上面。改显示解决不了这个问题，因为问题的根源是生命周期
+# 不同：活视图每轮重写，档案写一次就不能再变。一个资源不可能同时是两者。
+# 所以 JobInsight 只留还在跑的作业，JobRecord 只留已经结束的作业：
+# `kubectl get jobinsights` 天然干净，历史用一条
+# `kubectl get jobrecords` 显式去查。
+#
+# 这份 schema 必须与 api/v1alpha1/jobrecord_types.go 的 json tag 一致。
+# 结构化 schema 会静默裁掉它不认识的字段——不报错，写进去读出来就没了。
+# 改结构体时这里要跟着改。
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: jobrecords.odin.io
+spec:
+  group: odin.io
+  scope: Namespaced
+  names:
+    plural: jobrecords
+    singular: jobrecord
+    kind: JobRecord
+    listKind: JobRecordList
+    shortNames:
+      - jobrecord
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      # 没有 status：整份档案在 Create 里一次写入，没有阶段要到达、没有
+      # condition 要迁移，也没有下一轮会推翻这一轮。status 子资源在这里
+      # 只会是空的。
+      #
+      # `kubectl get jobrecords` 的默认列回答"哪个作业、谁的、什么类型、
+      # 怎么结束的、多大、跑到第几步、跑了多久、什么时候结束"：
+      # SID USER TYPE REASON CARDS STEP DURATION ENDED。
+      #
+      # STEP 和 DURATION 是渲染好的字符串，放在 odin-step / odin-duration
+      # 注解里：CRD 的 printcolumn 只能求值一个 JSONPath，拼不了
+      # "1200/5000"，也算不了两个时间戳之差。它们在写对象时一次生成，
+      # 与被渲染的 spec 字段永远一致。用注解而不是 spec 字段，是因为 spec
+      # 是作业的证据，时长只是其中两个字段的显示形式。
+      additionalPrinterColumns:
+        - name: SID
+          type: string
+          jsonPath: .spec.sid
+        - name: USER
+          type: string
+          jsonPath: .spec.user
+        - name: TYPE
+          type: string
+          jsonPath: .spec.jobType
+        - name: REASON
+          type: string
+          jsonPath: .spec.finishReason
+        - name: CARDS
+          type: integer
+          jsonPath: .spec.cards
+        - name: STEP
+          type: string
+          jsonPath: .metadata.annotations.odin-step
+        - name: DURATION
+          type: string
+          jsonPath: .metadata.annotations.odin-duration
+        # ENDED 是 date 类型，kubectl 打印的是"结束多久了"（2d、5m），
+        # 与 AGE 的读法一致；DURATION 打印的是作业自己跑了多久。
+        - name: ENDED
+          type: date
+          jsonPath: .spec.endedAt
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [sid, startedAt, endedAt, finishReason]
+              properties:
+                sid:
+                  type: string
+                  description: 平台作业 id；对象名是它规范化到 DNS-1123 的结果，与 JobInsight 相同
+                user:
+                  type: string
+                  description: 作业进程的 OS 运行账号。root 是事实，不是"没解析出来"
+                jobType:
+                  type: string
+                  description: RayJob / PyTorchJob / unknown
+                framework:
+                  type: string
+                  description: 训练栈，例如 "verl(orch) megatron(train)"；看不出来时为空
+                namespace:
+                  type: string
+                  description: 作业 pod 当时所在的 namespace，对象也建在这里
+                nodes:
+                  type: array
+                  description: 作业 pod 落在的节点，已排序
+                  items:
+                    type: string
+                cards:
+                  type: integer
+                  description: 最后一次观察时作业占用的加速卡数
+                ranksObserved:
+                  type: integer
+                  description: >-
+                    最后一次观察时 agent 真的看到了多少个不同 rank。0 是"一个
+                    rank 都没看见"，是合法读数，不是"作业没有 rank"。
+                startedAt:
+                  type: string
+                  format: date-time
+                  description: >-
+                    第一次见到这个作业的时间：JobInsight 的创建时间，也就是
+                    Hub 第一次有证据它在跑的那一轮。不是平台记录的提交时间。
+                endedAt:
+                  type: string
+                  format: date-time
+                  description: >-
+                    Hub 判定作业结束的时间：workload 到达终态的那一轮，或者
+                    事实消失满宽限期的那一轮。
+                finishReason:
+                  type: string
+                  description: >-
+                    succeeded / failed / oom-killed / preempted / deleted /
+                    unknown。unknown 是一等答案：只看到事实消失、没有终态
+                    证据时，不能猜成 succeeded。
+                finishDetail:
+                  type: string
+                  description: FinishReason 的证据句：哪个 pod 以什么码退出、看到哪个 CR 阶段，或者事实停止
+                stepLast:
+                  type: integer
+                  format: int64
+                  description: 最后一次观察到的训练 step 计数；从未有过 step 事实时为 -1
+                stepTotal:
+                  type: integer
+                  format: int64
+                  description: config.total_steps；配置没写就是 0
+                gpuUtilP50:
+                  type: number
+                  description: 各卡利用率的中位数，[0,1]
+                gpuUtilP99:
+                  type: number
+                  description: 各卡利用率的 p99，[0,1]
+                gpuLowCards:
+                  type: integer
+                  description: 利用率低于作业中位数 60% 的卡数
+                incidents:
+                  type: array
+                  description: 作业运行期间针对这个 sid 建立过的 Incident 对象名
+                  items:
+                    type: string

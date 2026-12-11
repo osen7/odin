@@ -325,13 +325,16 @@ spec:
                   description: 这份视图最后一次重算的时间
                 phase:
                   type: string
-                  description: Active(作业还在)/ Finished(作业已消失,保留最后一轮视图)
-                # 结束时间和原因:保留期从 finishedAt 起算(默认 24h,由
-                # -job-insight-retention 配置),重启后读回来,不会因重启延长。
+                  description: >-
+                    现在只写 Active:作业结束后 JobInsight 被删除、改成一条
+                    JobRecord,所以不会再出现 Finished。Finished 是旧版本留下的
+                    状态,adoption 会把它当作"已结束的旧视图"直接删掉。
+                # 以下三个字段是旧版本的结束信息,新写路径不再写。保留 schema
+                # 是为了读回旧对象时不因未知字段被拒;历史现在在 JobRecord 里。
                 finishedAt:
                   type: string
                   format: date-time
-                  description: 作业被判定结束的时间;保留期从这里起算
+                  description: 旧版本:作业被判定结束的时间。新对象不再写;历史在 JobRecord
                 finishReason:
                   type: string
                   description: >-
