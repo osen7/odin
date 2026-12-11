@@ -58,6 +58,26 @@ const (
 	// node has ever run. A job that disappears is evicted least-recently-used
 	// when the next job arrives.
 	maxSignatureJobs = 32
+
+	// maxAsyncFactsPerSource bounds how many of the asynchronous-RL progress
+	// facts one source may contribute to one round.
+	//
+	// Eight is above the measured cadence by two orders of magnitude -- the
+	// rollouter prints its Statistics block about once a minute and the trainer
+	// one batch every two or three -- and well below "every matching line",
+	// which is what a log caught up from its start would produce: a day of
+	// Statistics blocks is thousands of lines, and a round that published them
+	// all would bury every other fact in the node's payload. The cap is applied
+	// where the events are made, not at the tailer, so the lines are still read
+	// and the counters still show them.
+	maxAsyncFactsPerSource = 8
+
+	// maxAsyncDedupPerRound bounds the per-round set of lines that have already
+	// produced a fact. The set only holds lines that were seen, which on a
+	// caught-up source is a handful; the cap is here for the round that reads a
+	// day of backlog at once, where it keeps the memory bounded and lets the
+	// per-source cap do the rest.
+	maxAsyncDedupPerRound = 4096
 )
 
 // tailTarget is one identified process whose logs this round may read: the
@@ -102,6 +122,15 @@ type tailStats struct {
 	// therefore the counter that says whether the blind spot is closed on this
 	// node. It is a subset of StepLines, not an addition to it.
 	RolloutLines int64 `json:"tail_rollout_lines"`
+	// GenLines and BatchLines count the two asynchronous-RL markers this round's
+	// files carried: a Statistics line naming count/total_generated_samples, and
+	// a trainer batch completion. They are separate from RolloutLines because
+	// they are separate formats from a separate pipeline, and they are the only
+	// counters that tell "the job prints no such line" from "the parser missed
+	// it": a node whose tail_gen_lines stays at zero while a job runs this
+	// pipeline is a coverage bug, not a quiet job.
+	GenLines   int64 `json:"tail_gen_lines"`
+	BatchLines int64 `json:"tail_batch_lines"`
 	// Rotated counts rotations detected, Dropped counts sources a bound kept
 	// out (a job's eight, the global cap, the process cap).
 	Rotated int64 `json:"tail_rotated"`
@@ -123,8 +152,10 @@ type tailStats struct {
 // produces them.
 func (s tailStats) String() string {
 	return fmt.Sprintf("tail_sources=%d tail_bytes=%d tail_lines=%d tail_step_lines=%d tail_rollout_lines=%d "+
+		"tail_gen_lines=%d tail_batch_lines=%d "+
 		"tail_rotated=%d tail_dropped=%d tail_errors=%d sig_total=%d sig_distinct=%d",
-		s.Sources, s.Bytes, s.Lines, s.StepLines, s.RolloutLines, s.Rotated, s.Dropped, s.Errors,
+		s.Sources, s.Bytes, s.Lines, s.StepLines, s.RolloutLines, s.GenLines, s.BatchLines,
+		s.Rotated, s.Dropped, s.Errors,
 		s.SigTotal, s.SigDistinct)
 }
 
@@ -157,6 +188,48 @@ type logTail struct {
 	// line's process: 32 rollout servers print the same trainer step.
 	stepIndex map[string]stepMark
 
+	// generated keeps each job's generated-sample counter across rounds, so the
+	// published rollout_sample never goes backwards when the job restarts and
+	// the counter starts over. Keyed like stepIndex: one counter per job, not per
+	// printing process.
+	generated map[string]*logtail.GeneratedCounter
+
+	// sawBatchLoop records the jobs whose trainer prints "Loop collection
+	// completed". One batch prints two lines -- the collection and, seconds
+	// later, the assembly -- and counting both would double every advance. A job
+	// that prints the collection line is counted from it; one that prints only
+	// the assembly line is counted from that. Keyed by job for the same reason
+	// stepIndex is.
+	sawBatchLoop map[string]bool
+
+	// asyncFacts is how many asynchronous-RL facts this round has published per
+	// source path. It is reset at the start of every collect, because the bound
+	// is per round and per source; keeping it across rounds would silence a job
+	// for the rest of the day after one busy catch-up.
+	asyncFacts map[string]int
+
+	// asyncSeen is the set of asynchronous-RL lines already turned into a fact
+	// this round, keyed by the line text. One logical line is visible in more
+	// than one file: the driver log is a tee on a shared mount that processes of
+	// two different pods hold open, so the same Statistics entry and the same
+	// batch marker arrive from each copy, under each pod's entity. The line text
+	// is the key because the copies are byte-identical -- measured: the same
+	// Statistics entry and the same batch marker hash the same in both files --
+	// while two genuine batches print different wait and assembly times.
+	//
+	// Keying by the line rather than by the pod is deliberate: the two copies
+	// come from different pods, so a pod-scoped key would not dedupe them at
+	// all. The price is that two different jobs printing a byte-identical line
+	// inside one round collapse to one fact; the line carries the printing
+	// process's pid and ip, so that takes the same pid on the same node in two
+	// jobs and the same timing to the printed precision, and the two facts would
+	// have been indistinguishable to a consumer anyway.
+	//
+	// It is reset every round with asyncFacts, and it is bounded: past
+	// maxAsyncDedupPerRound entries the set stops growing and the per-source
+	// bound is what keeps the round finite.
+	asyncSeen map[string]struct{}
+
 	// sigs is one signature aggregator per job, keyed by the same job identity
 	// the source cap and the step index use. sigSeq orders the map for LRU
 	// eviction; sigTotal is the cumulative count of anomalous lines, including
@@ -172,6 +245,8 @@ type logTail struct {
 
 	stepLines    int64
 	rolloutLines int64
+	genLines     int64
+	batchLines   int64
 	dropped      int64
 	walkFailed   int64
 }
@@ -195,13 +270,17 @@ type jobSignatures struct {
 // logtail.Tailer.FromStart. The default is to start at the file's current end.
 func newLogTail(node, procRoot string, fromStart bool) *logTail {
 	return &logTail{
-		node:      node,
-		root:      procRoot,
-		tailer:    &logtail.Tailer{FromStart: fromStart},
-		builder:   steplog.NewBuilder(),
-		ckpt:      &logtail.CheckpointTracker{},
-		stepIndex: make(map[string]stepMark),
-		sigs:      make(map[string]*jobSignatures, 8),
+		node:         node,
+		root:         procRoot,
+		tailer:       &logtail.Tailer{FromStart: fromStart},
+		builder:      steplog.NewBuilder(),
+		ckpt:         &logtail.CheckpointTracker{},
+		stepIndex:    make(map[string]stepMark),
+		generated:    make(map[string]*logtail.GeneratedCounter, 8),
+		sawBatchLoop: make(map[string]bool, 8),
+		asyncFacts:   make(map[string]int, 8),
+		asyncSeen:    make(map[string]struct{}, 16),
+		sigs:         make(map[string]*jobSignatures, 8),
 	}
 }
 
@@ -219,6 +298,15 @@ func newLogTail(node, procRoot string, fromStart bool) *logTail {
 func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tailStats) {
 	if l == nil || len(targets) == 0 {
 		return nil, l.snapshot(0)
+	}
+	// The asynchronous-RL fact budget is per round and per source, so it starts
+	// empty here. The map is cleared in place to keep the allocation; a round
+	// reads at most maxTailSourcesPerJob sources per job.
+	for k := range l.asyncFacts {
+		delete(l.asyncFacts, k)
+	}
+	for k := range l.asyncSeen {
+		delete(l.asyncSeen, k)
 	}
 
 	pids := make([]uint32, 0, len(targets))
@@ -284,7 +372,7 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 			}
 			moved++
 			budget -= int(l.tailer.Stats().Bytes - before)
-			l.consume(ts, byPID[s.HostPID], lines, &out)
+			l.consume(ts, byPID[s.HostPID], s.Path, lines, &out)
 		}
 		if moved == 0 {
 			break
@@ -311,7 +399,11 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 }
 
 // consume turns one file's lines into facts.
-func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event.Event) {
+//
+// src is the source's path, used only by the per-source asynchronous-RL fact
+// bound: the bound is per round and per source, and one round may consume the
+// same source in several passes, so the accounting cannot live in this call.
+func (l *logTail) consume(ts uint64, t tailTarget, src string, lines []string, out *[]*event.Event) {
 	l.observeSignatures(ts, t, lines)
 	ctx := l.lineContext(ts, t)
 	scope := t.job
@@ -337,6 +429,27 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 			continue
 		}
 		l.stepLines++
+		// The two asynchronous-RL markers are occurrence facts, not step
+		// boundaries: neither line carries a step number, so feeding either to
+		// the step builder would put a sequence at step 0 into the duration
+		// arithmetic. They are handled before the step path for the same reason
+		// the rollout report is.
+		if sl.Batch != nil {
+			l.batchLines++
+			if !l.asyncFirstSeen(line) {
+				continue
+			}
+			l.batchEvent(scope, src, ctx, sl.Batch, out)
+			continue
+		}
+		if sl.Generated != nil {
+			l.genLines++
+			if !l.asyncFirstSeen(line) {
+				continue
+			}
+			l.generatedEvent(scope, src, ctx, sl.Generated, out)
+			continue
+		}
 		// A RolloutServerStatus line answers "which step and how long" and
 		// nothing else. It is deliberately not fed to StepEvents: its step is
 		// reprinted once a minute and may not move at all, so two consecutive
@@ -380,6 +493,97 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 		// fields per round for nothing.
 		*out = append(*out, logtail.MetricEvents(ctx, line)...)
 	}
+}
+
+// batchEvent publishes one trainer_batch fact, within this round's per-source
+// bound and only for the marker that counts the batch.
+func (l *logTail) batchEvent(scope, src string, ctx logtail.LineContext, b *logtail.TrainerBatch, out *[]*event.Event) {
+	if !l.batchCounted(scope, b) {
+		return
+	}
+	if !l.asyncFactAllowed(src) {
+		return
+	}
+	*out = append(*out, logtail.BatchEvents(ctx, b)...)
+}
+
+// batchCounted decides whether this marker is the one that counts its batch.
+//
+// The asynchronous trainer prints two lines per batch, seconds apart:
+//
+//	[FullyAsyncTrainer] Loop collection completed: 32/32 samples, ...
+//	[BatchUtils] Batch assembly completed in 0.48s
+//
+// They are one batch, not two: the second line is the assembly of what the
+// first collected. Counting both would report two advances per training step,
+// which is the one number a consumer must be able to trust. The collection line
+// is the one that counts when the job prints it, because it is the earlier and
+// it carries the sample counts; the assembly line counts only for a job whose
+// format prints no collection line at all.
+//
+// The state is per job and not per process: one trainer process prints both
+// lines, and a job that printed neither can only be discovered by its other
+// facts, so keying by process would not add information.
+func (l *logTail) batchCounted(scope string, b *logtail.TrainerBatch) bool {
+	if b.Kind == logtail.BatchCollected {
+		l.sawBatchLoop[scope] = true
+		return true
+	}
+	return !l.sawBatchLoop[scope]
+}
+
+// generatedEvent publishes the job's generated-sample count as rollout_sample.
+//
+// The counter is cumulative and restarts with the job, so it goes through
+// logtail.GeneratedCounter: a decrease re-baselines instead of publishing a
+// value a consumer would read as negative growth. The counter is observed even
+// when this round's budget is already spent, because the guard's baseline must
+// follow the log and not this round's event budget.
+func (l *logTail) generatedEvent(scope, src string, ctx logtail.LineContext, g *logtail.GeneratedSamples, out *[]*event.Event) {
+	c := l.generated[scope]
+	if c == nil {
+		c = &logtail.GeneratedCounter{}
+		l.generated[scope] = c
+	}
+	v := c.Observe(g.Count)
+	if !l.asyncFactAllowed(src) {
+		return
+	}
+	*out = append(*out, logtail.GeneratedEvents(ctx, v)...)
+}
+
+// asyncFirstSeen reports whether this round has not yet seen this exact line,
+// and records it.
+//
+// One logical line is visible in more than one file on this cluster: the driver
+// log is a tee on a shared mount that processes of two pods hold open, and both
+// copies are tailed, each under its own pod's entity. Without this check a batch
+// would be counted twice and a Statistics entry published twice, which breaks
+// the one promise the batch fact makes -- one batch, one fact. The copies are
+// byte-identical, and two genuine batches are not (their wait and assembly
+// times differ), so the line text is the discriminator.
+//
+// Past maxAsyncDedupPerRound entries the set stops growing and this returns
+// true; the per-source fact bound still limits the round, and a duplicate that
+// slips through is a repeated timestamp a consumer can collapse.
+func (l *logTail) asyncFirstSeen(line string) bool {
+	if _, ok := l.asyncSeen[line]; ok {
+		return false
+	}
+	if len(l.asyncSeen) < maxAsyncDedupPerRound {
+		l.asyncSeen[line] = struct{}{}
+	}
+	return true
+}
+
+// asyncFactAllowed reports whether one more asynchronous-RL fact may be
+// published for this source this round, and counts it when it may.
+func (l *logTail) asyncFactAllowed(src string) bool {
+	if l.asyncFacts[src] >= maxAsyncFactsPerSource {
+		return false
+	}
+	l.asyncFacts[src]++
+	return true
 }
 
 // checkpointEvents reads each job's checkpoint directory once per round.
@@ -573,6 +777,8 @@ func (l *logTail) snapshot(sources int) tailStats {
 		Lines:        s.Lines,
 		StepLines:    l.stepLines,
 		RolloutLines: l.rolloutLines,
+		GenLines:     l.genLines,
+		BatchLines:   l.batchLines,
 		Rotated:      s.Rotated,
 		Dropped:      l.dropped,
 		Errors:       s.Errors + l.walkFailed,

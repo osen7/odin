@@ -54,6 +54,25 @@ type StepLine struct {
 	// builder; Rollout is how a consumer tells the two kinds of line apart.
 	Rollout *RolloutStatus
 
+	// Generated is set only when the line carries the asynchronous rollouter's
+	// cumulative generated-sample count, and it means the line is a counter
+	// snapshot rather than a step: Step stays zero and must not reach a
+	// step-duration builder.
+	//
+	// It is separate from Rollout because the two lines come from different
+	// processes and report different numbers: Rollout is the status report's
+	// minute counter, Generated is the work the rollout workers completed. A
+	// consumer that treated them as one field would mix two clocks.
+	Generated *GeneratedSamples
+
+	// Batch is set only when the line marks one completed trainer batch, and it
+	// means the line is a completion marker rather than a step: Step stays zero
+	// and must not reach a step-duration builder.
+	//
+	// The kind is kept because the two markers are stages of one batch; see
+	// BatchKind.
+	Batch *TrainerBatch
+
 	// Train carries the numeric signals this line states, in the order they
 	// appeared, already reduced to Odin's canonical names. It is separate from
 	// Rest and from pkg/metrics on purpose: pkg/metrics skips NaN and Inf
@@ -132,17 +151,31 @@ type Parser interface {
 //
 // The order matters and is not arbitrary:
 //
-//   - rollout first, because [RolloutServerStatus] is an explicit marker and the
+//   - the asynchronous RL markers first, because they are explicit phrases and
+//     neither carries a step marker: a Statistics continuation line and a batch
+//     line are facts about a job that prints no step for minutes, and the
+//     looser parsers below have nothing to gain from seeing them.
+//   - rollout next, because [RolloutServerStatus] is an explicit marker and the
 //     line must be read as a status report even when the launcher's prefix also
 //     carries a `step:N`. More importantly, the verl parser below declines any
 //     line from a non-trainer role and stops the scan; a status report written
 //     by a task runner would be swallowed by that decline.
-//   - verl second, because its line carries `step:N` and the generic pattern
+//   - verl after that, because its line carries `step:N` and the generic pattern
 //     would also match it, losing the global step and the trainer check.
-//   - megatron third, for the same reason: `iteration 128/ 500` matches the
+//   - megatron next, for the same reason: `iteration 128/ 500` matches the
 //     generic pattern too, and the generic form cannot report the total.
 //   - generic last, and only when nothing else claims the line.
 func ParseLine(line string) (StepLine, string, bool) {
+	// The sequence keys are per line kind, not per process: these two facts are
+	// job-scoped (one rollouter and one trainer per job print them), and a
+	// caller that keyed them by a process id would split one job's counter
+	// across ranks. The agent files the fact under the source's entity.
+	if sl, ok := (RollouterStatistics{}).Parse(line); ok {
+		return sl, "rolloutstats", true
+	}
+	if sl, ok := (TrainerBatchLine{}).Parse(line); ok {
+		return sl, "trainer_batch", true
+	}
 	if sl, ok := (RolloutServerStatus{}).Parse(line); ok {
 		// One sequence per job, not per server: a job runs 32 rollout servers
 		// and every one of them prints the same trainer step. Keying by the
