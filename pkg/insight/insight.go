@@ -93,6 +93,18 @@ func defaultOptions() Options {
 // the same reason -- one missed scrape is not a conclusion.
 const stuckIdleRounds = 3
 
+// rolloutActivityRounds is how many consecutive rounds a rollout_sample that
+// stopped moving still counts as activity.
+//
+// Six rounds is three minutes at the default interval, which is the same
+// window the gpu-straggler rule uses to suppress its finding during a
+// generation phase. It has to outlive the status-line cadence (minute-scale on
+// the measured RL jobs) and the gap between two generation bursts, or activity
+// would flicker at every sample boundary. It must not be so long that a
+// rollout which genuinely stopped keeps the job "computing" for ten minutes;
+// three minutes is the compromise.
+const rolloutActivityRounds = 6
+
 // Options are the thresholds and bounds one aggregator runs with.
 //
 // Zero fields are replaced by defaults, so a test can set the one threshold it
@@ -442,6 +454,11 @@ type jobState struct {
 	// keeps its value is not progress; a changed one is.
 	hasRollout  bool
 	lastRollout float64
+	// rolloutAge counts consecutive rounds since the rollout sample last
+	// changed. Zero is the round it moved. It is ignored until hasRollout is
+	// true, so a job that never reported the counter keeps the cards-only
+	// activity rule. See rolloutActive.
+	rolloutAge int
 
 	// The last real observation of each identity field. A round that loses the
 	// source keeps the value and records how old it is, so a job's name,
@@ -685,7 +702,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 			// facts for days; while the job still reads ended, leave the
 			// archive decision alone rather than making it look active again.
 			// Anything else is a new life and starts over.
-			if a.activityFor(f, topo) == activityEnded {
+			if a.activityFor(f, st, topo) == activityEnded {
 				st.lastEnd = f.endEvidence()
 				st.missing = 0
 				seen[sid] = struct{}{}
@@ -864,16 +881,49 @@ func (st *jobState) observe(f *jobFacts) {
 	// A rollout sample is the progress signal of a job that prints no trainer
 	// step. Its value has to change; the same number re-reported is a status
 	// line, not a generation.
-	if f.hasRollout {
-		if !st.hasRollout {
-			st.hasRollout = true
-			st.lastRollout = f.lastRollout
-			st.noteProgress(f.lastRolloutTS, progressRollout)
-		} else if f.lastRollout != st.lastRollout {
-			st.lastRollout = f.lastRollout
-			st.noteProgress(f.lastRolloutTS, progressRollout)
+	//
+	// The age is kept for the activity rule, which has to outlive a round: an
+	// asynchronous RL job alternates a long generation phase (the rollout
+	// counter moves, the trainer's cards mostly idle) with a short training
+	// phase (the counter stands still, the cards are busy). One round of a
+	// still counter is not an idle job; a window of them is. See
+	// rolloutActivityRounds.
+	switch {
+	case !f.hasRollout:
+		// A round without the fact does not prove the generation stopped -- the
+		// logtail producer may have missed one scrape -- so it counts against
+		// the window instead of resetting it. The same rule applies in the
+		// steady case below.
+		if st.hasRollout && st.rolloutAge <= rolloutActivityRounds {
+			st.rolloutAge++
+		}
+	case !st.hasRollout:
+		st.hasRollout = true
+		st.lastRollout = f.lastRollout
+		st.rolloutAge = 0
+		st.noteProgress(f.lastRolloutTS, progressRollout)
+	case f.lastRollout != st.lastRollout:
+		st.lastRollout = f.lastRollout
+		st.rolloutAge = 0
+		st.noteProgress(f.lastRolloutTS, progressRollout)
+	default:
+		if st.rolloutAge <= rolloutActivityRounds {
+			st.rolloutAge++
 		}
 	}
+}
+
+// rolloutActive reports whether the rollout counter moved inside the activity
+// window, which is the second, independent proof that the job is computing.
+//
+// It exists because the card utilisation cannot answer for an asynchronous RL
+// job: the trainer is idle by construction while the rollout workers generate,
+// so the median utilisation is near zero for most of the wall clock even
+// though the pipeline is healthy. A moving rollout_sample is the job's own
+// statement that generation is happening. Absence of the fact is not evidence
+// either way, so a job that never reported one keeps the cards-only rule.
+func (st *jobState) rolloutActive() bool {
+	return st.hasRollout && st.rolloutAge <= rolloutActivityRounds
 }
 
 // resetFinish clears the lifecycle bookkeeping of a finished object that the
@@ -893,9 +943,9 @@ func (st *jobState) resetFinish() {
 // activityFor computes just the activity verdict, without the view. It is used
 // for a frozen object whose facts keep arriving: the object is left alone while
 // the job still reads ended, and reactivated if it does not.
-func (a *Aggregator) activityFor(f *jobFacts, topo *topology.Index) string {
+func (a *Aggregator) activityFor(f *jobFacts, st *jobState, topo *topology.Index) string {
 	currentCards, _ := f.cards(topo)
-	return activityOf(f, currentCards, f.computing())
+	return activityOf(f, currentCards, f.computing(), st.rolloutActive())
 }
 
 // Progress kinds. They are the word the Progressing message uses.
@@ -1322,17 +1372,29 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 
 	// --- the evidence -----------------------------------------------------
 	//
-	// "Computing" is the one claim the cards can settle on their own: a job
-	// whose devices report real activity is doing work whether or not it prints
-	// a step. The threshold is a fiftieth of the card, well above the sampling
-	// floor and well below a training kernel, and it is applied to the median so
-	// that one busy card among eight idle ones does not answer for the job.
-	// Any card working means the job is computing. The median was wrong here and
-	// wrong in a way that mattered: a job holding thirty-two cards and running on
-	// two of them has a median of zero, so a working job read as idle and the
-	// idle rule fired on it. How evenly the cards are used is a different
-	// question, answered by the low-card count, not by this one.
+	// "Computing" has two independent proofs, because there are two job
+	// shapes.
+	//
+	// The first is the cards: a job whose devices report real activity is
+	// doing work whether or not it prints a step. The threshold is a fiftieth
+	// of the card, well above the sampling floor and well below a training
+	// kernel. Any card working means the job is computing. The median was
+	// wrong here and wrong in a way that mattered: a job holding thirty-two
+	// cards and running on two of them has a median of zero, so a working job
+	// read as idle and the idle rule fired on it. How evenly the cards are used
+	// is a different question, answered by the low-card count, not by this one.
+	//
+	// The second is the rollout counter. An asynchronous RL job's trainer is
+	// idle while its rollout workers generate, so the card median is near zero
+	// for most of the wall clock even though the pipeline is healthy; no
+	// threshold on utilisation can tell that shape from a dead one. A
+	// rollout_sample that moved inside the activity window is the job's own
+	// evidence that generation is happening, and it wins regardless of util.
+	// It is a positive signal only: a job without the fact keeps the
+	// cards-only answer, and one that stops moving falls back to the cards
+	// after rolloutActivityRounds.
 	computing := f.computing()
+	rolloutActive := st.rolloutActive()
 
 	// --- the two verdicts -------------------------------------------------
 	//
@@ -1341,13 +1403,14 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// became a bucket for a rank gap, a detector scene, a partial failure and a
 	// stall, and a job could not read as both computing and broken.
 	//
-	// Activity reads only what every hub can see from the API server and DCGM:
-	// the cards' utilisation, the pods' phase and readiness, and the workload
-	// CR's terminal phase. Health may also read what only an agent sees (wchan,
-	// logs, rank coverage): those are findings, and a job is not less healthy
-	// because Odin has no agent on its nodes -- that is what coverage and notes
-	// are for.
-	activity := activityOf(f, currentCards, computing)
+	// Activity reads the cluster-wide signals (the cards' utilisation, the
+	// pods' phase and readiness, the workload CR's terminal phase) plus one
+	// agent-local fact that can only add: a moving rollout_sample. It cannot
+	// remove a verdict, so a job on a node with no agent still answers from the
+	// cards. Health may also read what only an agent sees (wchan, logs, rank
+	// coverage): those are findings, and a job is not less healthy because Odin
+	// has no agent on its nodes -- that is what coverage and notes are for.
+	activity := activityOf(f, currentCards, computing, rolloutActive)
 
 	sceneIDs := make([]string, 0, len(hits))
 	for _, s := range hits {
@@ -1411,7 +1474,10 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 		notes = append(notes, "idle: the job's cards are visible and the p99 "+
 			"utilisation is below "+formatPct(computingFloor))
 	case activityComputing:
-		if !f.hasStep {
+		switch {
+		case rolloutActive && !computing:
+			notes = append(notes, "computing: the rollout sample is advancing while the cards are between phases")
+		case !f.hasStep:
 			notes = append(notes, "computing: the cards are working but no step counter is "+
 				"available, so throughput cannot be measured")
 		}

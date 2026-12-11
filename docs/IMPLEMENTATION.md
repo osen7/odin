@@ -338,6 +338,14 @@ ethtool 保留为**可有可无的第二个证人**：每优先级 pause 计数�
     数据：它是直方图桶的**上界**，真值可能低到它的三分之一。
     现在：打印 `~0.65ms`；`RANKS` 的分母是推导出来的就标 `*`，并在 note 里说「world size 未知，分母是它持有的卡数」。**一个看起来像配置值的推导值，比一个问号更糟。**
 
+12. **以为：futex 等待一定可疑。**
+    数据（`bt-fxpan-e8934527-e800`，异步 RL）：16/16 rank 在 `futex_wait_queue`，util p50 只有 0.006%；同一时间 rollout 的 `total_generated_samples` 在涨、`dropped_stale_samples=0`。trainer 等 rollout 队列时本来就阻塞在条件变量上——这是健康流水线的形态，不是死锁。
+    现在：util 只用于 `health`（比如 `gpu_straggler`），不再单独决定 `activity`；`rollout_sample` 在窗口内变化就是 `computing`，不看 util 是多少。没有 rollout 事实的作业行为不变。
+
+13. **以为：重复的日志行就是错误风暴。**
+    数据（同一个作业）：`[FullyAsyncRollouter][MonitorLoop][Statistics]` 这类状态块被归一化成同一个签名，重复上千次，`log_error_storm` 就报了；真错误一条没有。重复只能证明它在重复，不能证明它是错误。
+    现在：`log_error_storm` 的签名必须含 `error` / `exception` / `traceback` / `failed` / `failure` / `panic` / `fatal` / `abort` 之一（大小写不敏感）才计入，周期性状态输出不再算。过滤放在检测器而不是 producer：producer 的职责是「哪些行值得聚合」（它还要把 warning 留给签名视图），一次重复是否构成 incident 是检测器的判断。
+
 ---
 
 ## 9. 还没有答案的问题
