@@ -104,3 +104,36 @@ func TestStripANSI(t *testing.T) {
 		t.Errorf("StripANSI mangled a plain string: %q", got)
 	}
 }
+
+// The trainer on this platform prints as "Runner" and never prints
+// training/global_step; what it does print is actor/loss and actor/grad_norm.
+// Measured on a 65 MB production log: eighteen lines of this shape were all
+// rejected by the role rule, so loss and grad_norm reached the detectors as
+// zero facts and the two rules that read them could never fire.
+func TestIsTrainerAcceptsTheRunnerWithLoss(t *testing.T) {
+	line := "\x1b[36m(Runner pid=1470, ip=198.51.100.10)\x1b[0m step:1 - " +
+		"training/rollout_failure/evicted_samples:4.0 - actor/loss:0.00018074455776694395 - " +
+		"actor/grad_norm:0.04948007728878065 - training/update_step:1"
+
+	got, ok := ParseVerlStep(line)
+	if !ok {
+		t.Fatalf("ParseVerlStep declined the trainer line")
+	}
+	if !got.IsTrainer() {
+		t.Errorf("IsTrainer = false for a line carrying actor/loss; role=%q hasTrain=%v",
+			got.Role, got.HasTrain)
+	}
+	if !got.HasTrain {
+		t.Errorf("HasTrain = false, want true")
+	}
+
+	// The rollout counter is still declined: same role, no training metric.
+	rollout := "\x1b[36m(Runner pid=1470, ip=198.51.100.10)\x1b[0m step:4 - training/rollout_failure:1.0"
+	r, ok := ParseVerlStep(rollout)
+	if !ok {
+		t.Fatalf("ParseVerlStep declined a step line it should parse")
+	}
+	if r.IsTrainer() {
+		t.Errorf("IsTrainer = true for a rollout counter with no training metric")
+	}
+}

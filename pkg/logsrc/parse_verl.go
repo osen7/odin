@@ -33,7 +33,13 @@ type VerlStep struct {
 	// global counter is absent entirely.
 	GlobalStep int
 	HasGlobal  bool
-	Epoch      float64
+	// HasTrain reports a training metric on the line: loss, grad norm, or the
+	// update counter. It is what separates the trainer's step line from a
+	// rollout counter, and it is evidence rather than a role name -- measured
+	// on this platform, the trainer prints as "Runner", the same word a task
+	// runner ends in.
+	HasTrain bool
+	Epoch    float64
 
 	// Role, PID and IP identify which process printed it. A job runs several
 	// processes and two of them reporting step 238 are two events, not one.
@@ -75,6 +81,14 @@ func (v VerlStep) IsTrainer() bool {
 	if v.HasGlobal {
 		return true
 	}
+	// A line carrying a training metric is a training line, whatever the role
+	// is called. Measured: a 65 MB production log held eighteen lines of
+	// "(Runner pid=1470) step:1 - ... - actor/loss:... - actor/grad_norm:..."
+	// with no training/global_step, and the role rule rejected every one, so
+	// loss and grad_norm reached the detectors as zero facts.
+	if v.HasTrain {
+		return true
+	}
 	return strings.Contains(strings.ToLower(v.Role), "trainer")
 }
 
@@ -97,6 +111,11 @@ func ParseVerlStep(line string) (VerlStep, bool) {
 	}
 
 	out := VerlStep{Step: step}
+	// Any of these means the line is the trainer's, not a rollout counter's.
+	if strings.Contains(line, "actor/loss") || strings.Contains(line, "actor/grad_norm") ||
+		strings.Contains(line, "training/update_step") || strings.Contains(line, "grad_norm") {
+		out.HasTrain = true
+	}
 	if g := reVerlGlobal.FindStringSubmatch(line); g != nil {
 		if f, err := strconv.ParseFloat(g[1], 64); err == nil {
 			out.GlobalStep, out.HasGlobal = int(f), true

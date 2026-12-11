@@ -67,8 +67,10 @@ func TestParseLineVerlRealTrainerLine(t *testing.T) {
 // of the training baseline, and the reason the generic fallback must not retry a
 // line verl declines.
 //
-// The line is the verbatim head above without the global-step field, exactly as
-// it appears in the file: role "Runner", step:4, no training/global_step.
+// The line is the verbatim head above without the global-step field and without
+// a training metric: role "Runner", step:4. A line that also carries
+// actor/loss is the trainer's and is accepted -- measured, the trainer on this
+// platform prints as "Runner" and never prints training/global_step.
 func TestParseLineVerlDeclinesNonTrainer(t *testing.T) {
 	if _, ok := (Verl{}).Parse(realLineHead); ok {
 		t.Fatal("Verl.Parse accepted a rollout line with no training/global_step")
