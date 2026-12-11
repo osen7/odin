@@ -16,6 +16,7 @@
 - [IMPLEMENTATION.md](IMPLEMENTATION.md) - 底层实现细节：每个决定背后的反例
 - [CALIBRATION.md](CALIBRATION.md) - 阈值与判据的实测依据
 - [ARCH_AUDIT.md](ARCH_AUDIT.md) - 架构与冗余审计：死包、重复实现、过时资产
+- [PLATFORM_STACK.md](PLATFORM_STACK.md) - 平台技术栈：verl/sglang/tokenflow/uni-agent 怎么组装
 - [FRAMEWORK_FORMATS.md](FRAMEWORK_FORMATS.md) - 各训练框架的真实日志格式与证据
 - [CONFIG.md](CONFIG.md) - 集群约定配置：换集群要改哪几行
 - [WORKSPACE_ARCHITECTURE.md](WORKSPACE_ARCHITECTURE.md) - workspace 边界与职责
