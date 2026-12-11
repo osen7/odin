@@ -811,6 +811,41 @@ func TestPIDAttributionIsPerNode(t *testing.T) {
 	}
 }
 
+// The pid on the wire is the host's, in both facts that meet in this join: the
+// node agent publishes a rank's pid from the host's /proc, and the eBPF probe
+// samples the pid the kernel sees. A pid printed inside a container -- measured
+// on the cluster: the verl prefix's pid=1470 for host pid 1832070 -- does not
+// resolve on the node, so it must stay unattributed instead of landing on an
+// unrelated host process with the same number.
+func TestPIDAttributionUsesTheHostPID(t *testing.T) {
+	const (
+		hostPID      = 1832070
+		containerPID = 1470
+	)
+	now := uint64(testNow.UnixMilli())
+	events := []*event.Event{
+		{
+			TS: now, Kind: event.KindProcessState, Source: "k8s-status",
+			EntityID: testSID, Metric: "pod.phase", Value: text("Running"),
+			PodName: "a-0", Namespace: testNS, NodeID: "node-a",
+		},
+		{
+			TS: now, Kind: event.KindConfigFact, Source: "procfs",
+			EntityID: "a-0", Metric: metricRank, Value: number(0),
+			PID: hostPID, PodName: "a-0", NodeID: "node-a",
+		},
+		ioEvent(hostPID, "node-a", "io_read_lat_us_p99", 1_000),
+		ioEvent(containerPID, "node-a", "io_read_lat_us_p99", 900_000),
+	}
+	if _, unattributed := gather(events, topology.NewIndex()); unattributed != 1 {
+		t.Fatalf("unattributed pids = %d, want 1: the container pid is not a host process", unattributed)
+	}
+	v := single(t, New(Options{}).Observe(events, topology.NewIndex(), nil, testNow))
+	if v.Spec.FetchLatP99US != 1_000 {
+		t.Errorf("fetchLatP99US = %d, want 1000: only the host pid's read belongs to the job", v.Spec.FetchLatP99US)
+	}
+}
+
 // A rollout-style job never prints a verl trainer line, so its only step number
 // comes from the node reading the status line out of the log. That fact is
 // keyed by the pod, not the job, and without this join the STEP column stays

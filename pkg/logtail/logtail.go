@@ -156,10 +156,25 @@ type Source struct {
 	// not returned.
 	Size int64
 
-	// PID is the process that named the file: the one whose descriptor, working
-	// directory or cgroup produced it. One file named by several processes is
-	// returned once, under the first process that named it.
-	PID uint32
+	// HostPID is the process that named the file, in the host's pid namespace:
+	// the one whose descriptor, working directory or cgroup produced it. One
+	// file named by several processes is returned once, under the first process
+	// that named it.
+	//
+	// It is a host pid because that is what every other fact about the process
+	// uses: the pid the kernel sees, resolvable under /proc, unique on the node.
+	// The pid printed inside the container's log is not that number and must not
+	// be substituted for it.
+	//
+	// Holding the file is the same as writing it only for the descriptor rule.
+	// The run-directory rule names a file through the process's working
+	// directory and the pod-log rule through its cgroup, which are properties of
+	// the process rather than evidence that it wrote a given line: a run
+	// directory on NFS can be written by a driver on another node, and one
+	// container's stdout can be written by more than one of its processes. This
+	// is still the best pid the node can prove, and it is always a process of
+	// the job the lines belong to.
+	HostPID uint32
 }
 
 // DiscoverStats is what one Discover call had to skip.
@@ -519,7 +534,7 @@ func (d *discoverer) stat(pid uint32, path string, rule int) (candidate, bool) {
 	}
 	mtime := info.ModTime()
 	return candidate{
-		Source: Source{Path: path, Inode: inode, Size: info.Size(), PID: pid},
+		Source: Source{Path: path, Inode: inode, Size: info.Size(), HostPID: pid},
 		id:     fileID{dev: dev, inode: inode},
 		rule:   rule,
 		mtime:  mtime,
