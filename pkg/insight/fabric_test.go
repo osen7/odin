@@ -272,9 +272,9 @@ func TestScenesIncludeTheJobsNodes(t *testing.T) {
 	if len(v.Scenes) != 1 || v.Scenes[0] != onJob {
 		t.Fatalf("scenes = %+v, want only the one about node-a", v.Scenes)
 	}
-	// A fabric fault on one node is not a verdict about the job: the state is
+	// A fabric fault on one node is not a verdict about the job: health is
 	// decided by the scenes attributed to the job, not by its neighbourhood.
-	if v.State != stateRunning {
-		t.Errorf("state = %q, want running: a node scene must not degrade every job on it", v.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok: a node scene must not degrade every job on it", v.Activity, v.Health)
 	}
 }

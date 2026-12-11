@@ -284,6 +284,17 @@ func noteContains(notes []string, want string) bool {
 	return false
 }
 
+// hasReason reports whether a health-reason token is present. Reasons are a
+// set, so order and extra tokens must not make an assertion brittle.
+func hasReason(v View, token string) bool {
+	for _, r := range v.Reasons {
+		if r == token {
+			return true
+		}
+	}
+	return false
+}
+
 // A round in which every input is present must produce the whole view, and
 // state=healthy must mean every input was there -- not merely that nothing was
 // detected.
@@ -337,8 +348,8 @@ func TestCompleteRoundIsHealthy(t *testing.T) {
 	if spec.TCPRetrans != 0 {
 		t.Errorf("tcpRetrans = %d, want 0 (this fixture carries no retransmit fact)", spec.TCPRetrans)
 	}
-	if spec.State != stateRunning {
-		t.Errorf("state = %q, want running (notes: %v)", spec.State, spec.Notes)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok (notes: %v)", v.Activity, v.Health, spec.Notes)
 	}
 	if len(spec.Notes) != 0 {
 		t.Errorf("notes = %v, want none: a healthy view has nothing missing", spec.Notes)
@@ -379,8 +390,8 @@ func TestMissingConfigIsUnknownNotHealthy(t *testing.T) {
 	// Running, not healthy: the cards are working, and the reason there is no
 	// verdict beyond that is stated. The old rule answered "unknown" for want of
 	// a config even while it watched the job compute.
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running", v.Spec.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok", v.Activity, v.Health)
 	}
 	if !noteContains(v.Spec.Notes, "config missing") {
 		t.Fatalf("the missing config was not stated: %v", v.Spec.Notes)
@@ -397,8 +408,8 @@ func TestRankGapIsDegraded(t *testing.T) {
 	if v.Spec.RanksObserved != 31 || v.Spec.RanksExpected != 32 {
 		t.Fatalf("ranks = %d/%d, want 31/32", v.Spec.RanksObserved, v.Spec.RanksExpected)
 	}
-	if v.Spec.State != stateDegraded {
-		t.Errorf("state = %q, want degraded", v.Spec.State)
+	if v.Health != healthDegraded || !hasReason(v, whyRankGap) {
+		t.Errorf("health/reasons = %q/%v, want degraded/rank_gap", v.Health, v.Reasons)
 	}
 	if !noteContains(v.Spec.Notes, "1 rank is not observed") {
 		t.Errorf("notes = %v, want one containing %q", v.Spec.Notes, "1 rank is not observed")
@@ -440,8 +451,11 @@ func TestStalled(t *testing.T) {
 		v := single(t, observe(t, New(Options{}), roundOpts{
 			scenes: []*detector.Scene{{ID: detector.SceneTrainingStalled, Subject: testSID}},
 		}))
-		if v.Spec.State != stateStalled {
-			t.Errorf("state = %q, want stalled (notes: %v)", v.Spec.State, v.Spec.Notes)
+		if v.Health != healthDegraded || !hasReason(v, whyStalled) {
+			t.Errorf("health/reasons = %q/%v, want degraded/stalled (notes: %v)", v.Health, v.Reasons, v.Spec.Notes)
+		}
+		if v.Activity != activityComputing {
+			t.Errorf("activity = %q, want computing: the cards are still working", v.Activity)
 		}
 		if !noteContains(v.Spec.Notes, "training_stalled") {
 			t.Errorf("notes = %v, want the matched scene", v.Spec.Notes)
@@ -450,8 +464,8 @@ func TestStalled(t *testing.T) {
 
 	t.Run("from the age of the last step", func(t *testing.T) {
 		v := single(t, observe(t, New(Options{}), roundOpts{stepAge: 11 * time.Minute}))
-		if v.Spec.State != stateStalled {
-			t.Errorf("state = %q, want stalled when the last step is 11m old", v.Spec.State)
+		if v.Health != healthDegraded || !hasReason(v, whyStalled) {
+			t.Errorf("health/reasons = %q/%v, want degraded/stalled when the last step is 11m old", v.Health, v.Reasons)
 		}
 		if !noteContains(v.Spec.Notes, "stall threshold") {
 			t.Errorf("notes = %v, want the silence measurement", v.Spec.Notes)
@@ -460,8 +474,8 @@ func TestStalled(t *testing.T) {
 
 	t.Run("a step inside the threshold is not a stall", func(t *testing.T) {
 		v := single(t, observe(t, New(Options{}), roundOpts{stepAge: 9 * time.Minute}))
-		if v.Spec.State != stateRunning {
-			t.Errorf("state = %q, want running at 9m of silence", v.Spec.State)
+		if v.Activity != activityComputing || v.Health != healthOK {
+			t.Errorf("activity/health = %q/%q, want computing/ok at 9m of silence", v.Activity, v.Health)
 		}
 	})
 
@@ -471,15 +485,15 @@ func TestStalled(t *testing.T) {
 	t.Run("a later round with no step event", func(t *testing.T) {
 		agg := New(Options{})
 		v := single(t, observe(t, agg, roundOpts{}))
-		if v.Spec.State != stateRunning {
-			t.Fatalf("first round: state = %q, want running", v.Spec.State)
+		if v.Activity != activityComputing || v.Health != healthOK {
+			t.Fatalf("first round: activity/health = %q/%q, want computing/ok", v.Activity, v.Health)
 		}
 
 		later := testNow.Add(11 * time.Minute)
 		events, topo := buildRound(roundOpts{noSteps: true, at: later})
 		v = single(t, agg.Observe(events, topo, nil, later))
-		if v.Spec.State != stateStalled {
-			t.Errorf("state = %q, want stalled: the last step was 11m20s before this round's heartbeat", v.Spec.State)
+		if v.Health != healthDegraded || !hasReason(v, whyStalled) {
+			t.Errorf("health/reasons = %q/%v, want degraded/stalled: the last step was 11m20s before this round's heartbeat", v.Health, v.Reasons)
 		}
 		if !noteContains(v.Spec.Notes, "no step data this round") {
 			t.Errorf("notes = %v, want the stalled round's note", v.Spec.Notes)
@@ -494,8 +508,8 @@ func TestNoStepDataIsUnknown(t *testing.T) {
 
 	// The cards are working, so the job is running even with no step counter.
 	// Calling that unknown was what left fifty-six jobs without a verdict.
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running (the cards are working)", v.Spec.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok (the cards are working)", v.Activity, v.Health)
 	}
 	if !noteContains(v.Spec.Notes, "no step data") {
 		t.Errorf("notes = %v, want %q", v.Spec.Notes, "no step data")
@@ -534,8 +548,8 @@ func TestReservedFactsStayAbsent(t *testing.T) {
 	if v.Step != "?/5000" {
 		t.Errorf("step display = %q, want ?/5000", v.Step)
 	}
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running: a missing counter does not make the job unhealthy", v.Spec.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok: a missing counter does not make the job unhealthy", v.Activity, v.Health)
 	}
 }
 
@@ -641,8 +655,8 @@ func TestCardWithNoFramebuffer(t *testing.T) {
 	if v.Spec.Cards != 8 {
 		t.Errorf("cards = %d, want 8", v.Spec.Cards)
 	}
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running: a note is not a verdict", v.Spec.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok: a note is not a verdict", v.Activity, v.Health)
 	}
 }
 
@@ -911,10 +925,10 @@ func TestIdleSceneMakesTheViewDegraded(t *testing.T) {
 			Subject:  testSID,
 		}},
 	}))
-	if v.Spec.State != stateDegraded {
-		t.Errorf("state = %q, want degraded", v.Spec.State)
+	if v.Health != healthDegraded || !hasReason(v, detector.SceneJobIdle) {
+		t.Errorf("health/reasons = %q/%v, want degraded with job_idle", v.Health, v.Reasons)
 	}
-	if !noteContains(v.Spec.Notes, "degraded by scene: "+detector.SceneJobIdle) {
+	if !noteContains(v.Spec.Notes, "scenes matched: "+detector.SceneJobIdle) {
 		t.Errorf("notes = %v, want the scene named", v.Spec.Notes)
 	}
 }
@@ -971,8 +985,8 @@ func TestDerivedDenominatorDoesNotDegrade(t *testing.T) {
 		if v.Ranks != "32/32*" {
 			t.Errorf("ranks display = %q, want 32/32*", v.Ranks)
 		}
-		if v.Spec.State == stateDegraded {
-			t.Errorf("state = degraded on a derived denominator that matches the cards: %v", v.Spec.Notes)
+		if v.Health == healthDegraded {
+			t.Errorf("health = degraded on a derived denominator that matches the cards: %v", v.Spec.Notes)
 		}
 	})
 
@@ -983,8 +997,8 @@ func TestDerivedDenominatorDoesNotDegrade(t *testing.T) {
 		if v.Ranks != "7/8*" {
 			t.Errorf("ranks display = %q, want 7/8*", v.Ranks)
 		}
-		if v.Spec.State == stateDegraded {
-			t.Errorf("state = degraded on a derived denominator gap: %v", v.Spec.Notes)
+		if v.Health == healthDegraded {
+			t.Errorf("health = degraded on a derived denominator gap: %v", v.Spec.Notes)
 		}
 		if noteContains(v.Spec.Notes, "not observed: 7 of 8") {
 			t.Errorf("notes = %v, want no configured-rank-gap note for a derived denominator", v.Spec.Notes)
@@ -1011,8 +1025,8 @@ func TestDerivedDenominatorDoesNotDegrade(t *testing.T) {
 		if v.Ranks != "64/32*" {
 			t.Errorf("ranks display = %q, want 64/32*", v.Ranks)
 		}
-		if v.Spec.State == stateDegraded {
-			t.Errorf("state = degraded on a colocated job: %v", v.Spec.Notes)
+		if v.Health == healthDegraded {
+			t.Errorf("health = degraded on a colocated job: %v", v.Spec.Notes)
 		}
 		if noteContains(v.Spec.Notes, "beyond config.world_size") {
 			t.Errorf("notes = %v, want no stale-config note when the denominator was derived", v.Spec.Notes)

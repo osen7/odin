@@ -13,7 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -467,5 +469,126 @@ func TestK8sStatusEmptyCluster(t *testing.T) {
 	}
 	if stats := src.Stats(); stats != (K8sStatusStats{}) {
 		t.Errorf("stats = %+v, want zero", stats)
+	}
+}
+
+// workloadObj builds an unstructured CRD the way the API server stores it.
+func workloadObj(gvk schema.GroupVersionKind, name, sid string, status map[string]any) *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{Object: map[string]any{}}
+	obj.SetGroupVersionKind(gvk)
+	obj.SetName(name)
+	obj.SetNamespace("train")
+	obj.SetLabels(map[string]string{"ky-sid": sid})
+	if status != nil {
+		obj.Object["status"] = status
+	}
+	return obj
+}
+
+// The workload CR's terminal phase and deletion timestamp are the only facts
+// that survive the pods. A hub with pod facts alone would have to guess
+// "succeeded" from silence after a PyTorchJob's pods are deleted; this source
+// is what makes the finish reason evidence.
+func TestK8sStatusWorkloadTerminalAndDeleting(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ptGVK := schema.GroupVersionKind{Group: "kubeflow.org", Version: "v1alpha1", Kind: "PyTorchJob"}
+	rayGVK := schema.GroupVersionKind{Group: "ray.io", Version: "v1", Kind: "RayJob"}
+	for _, gvk := range []schema.GroupVersionKind{ptGVK, rayGVK} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
+
+	done := workloadObj(ptGVK, "pt-done", "sid-pt", map[string]any{
+		"conditions": []any{map[string]any{"type": "Succeeded", "status": "True"}},
+	})
+	failed := workloadObj(rayGVK, "ray-failed", "sid-ray", map[string]any{"jobStatus": "FAILED"})
+	stopping := workloadObj(rayGVK, "ray-stopping", "sid-del", map[string]any{"jobStatus": "RUNNING"})
+	stopping.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+	stopping.SetFinalizers([]string{"test"})
+
+	k8s := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(done, failed, stopping).Build()
+	events, err := NewK8sStatusSource(k8s).Scrape(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(map[string]string)    // sid -> terminal
+	deleting := make(map[string]bool) // sid -> deletionTimestamp
+	for _, e := range events {
+		switch e.Metric {
+		case MetricJobTerminal:
+			got[e.EntityID] = e.Value.Text
+		case MetricJobDeleting:
+			deleting[e.EntityID] = e.Value.Numeric == 1
+		}
+	}
+	if got["sid-pt"] != "succeeded" {
+		t.Errorf("sid-pt terminal = %q, want succeeded (Succeeded condition)", got["sid-pt"])
+	}
+	if got["sid-ray"] != "failed" {
+		t.Errorf("sid-ray terminal = %q, want failed (jobStatus=FAILED)", got["sid-ray"])
+	}
+	if deleting["sid-del"] != true {
+		t.Errorf("sid-del deleting = %v, want true (deletionTimestamp)", deleting["sid-del"])
+	}
+	if _, ok := got["sid-del"]; ok {
+		t.Errorf("sid-del reported a terminal phase while only being deleted: %q", got["sid-del"])
+	}
+}
+
+// The pod-level facts the activity/health split reads: readiness, the pod's own
+// reason, the deletion timestamp and DisruptionTarget.
+func TestK8sStatusPodReadinessAndDisruption(t *testing.T) {
+	ready := statusPod("ready-0", "train", "sid-a", corev1.PodRunning)
+	ready.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+	}
+	evicted := statusPod("evicted-0", "train", "sid-a", corev1.PodFailed)
+	evicted.Status.Reason = "Evicted"
+	evicted.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodConditionType("DisruptionTarget"), Status: corev1.ConditionTrue},
+	}
+	evicted.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	evicted.Finalizers = []string{"test"}
+
+	k8s := newStatusTestClient(t, ready, evicted)
+	events, err := NewK8sStatusSource(k8s).Scrape(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type podFacts struct {
+		ready, deleting, disrupted bool
+		reason                     string
+	}
+	got := make(map[string]*podFacts)
+	for _, e := range events {
+		if e.PodName == "" {
+			continue
+		}
+		p := got[e.PodName]
+		if p == nil {
+			p = &podFacts{}
+			got[e.PodName] = p
+		}
+		switch e.Metric {
+		case metricPodReady:
+			p.ready = e.Value.Numeric == 1
+		case metricPodDeleting:
+			p.deleting = e.Value.Numeric == 1
+		case metricPodDisrupted:
+			p.disrupted = e.Value.Numeric == 1
+		case metricPodReason:
+			p.reason = e.Value.Text
+		}
+	}
+	if p := got["ready-0"]; p == nil || !p.ready {
+		t.Errorf("ready-0 = %+v, want ready=true from the PodReady condition", p)
+	}
+	if p := got["evicted-0"]; p == nil || p.reason != "Evicted" || !p.deleting || !p.disrupted {
+		t.Errorf("evicted-0 = %+v, want reason=Evicted deleting=true disrupted=true", p)
 	}
 }

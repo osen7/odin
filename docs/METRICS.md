@@ -13,7 +13,8 @@
 
 | 我想知道 | 先看 | 再看 |
 |---|---|---|
-| 作业还活着吗？卡住了吗？ | `state.value` | `state.reason` + `notes` |
+| 作业在做什么？ | `activity` | `notes` |
+| 作业有问题吗？为什么？ | `health` | `reasons` + `notes` |
 | 是没在算，还是算了不前进？ | `devices.util_p99` | `progress.step` / `progress.wall_ms` |
 | 是不是我们看不见？ | `coverage.witnesses` | `coverage.pods` / `ranks.observed` |
 | 哪张卡拖后腿？ | `LOW` 列 | `notes` 里的 `low cards:` 行 / `devices.outliers` |
@@ -23,43 +24,94 @@
 | 有事故吗？ | `incidents` | `kubectl get incidents` |
 | 这个 `null` 是什么意思？ | `notes` | `coverage.witnesses` |
 
-## 作业还活着吗？卡住了吗？
+## 作业在做什么？有问题吗？
 
-看 `state.value`，再用 `state.reason` 确认它是靠什么判出来的：
+状态拆成两个正交维度，因为一个枚举回答不了两个问题：
 
-| `state.value` | 意思 |
+| 维度 | 取值 | 回答 |
+|---|---|---|
+| `activity` | `computing` / `waiting` / `idle` / `ended` / `unknown` | **它在做什么** |
+| `health` | `ok` / `degraded` / `failed` / `unknown` | **有没有问题** |
+
+旧模型把两件事压进一个 `state`，`degraded` 因此成了垃圾桶：一个 rank 缺口、一个检测器场景、
+一次部分 pod 失败、一次 stall 都叫 `degraded`，而"在算但不前进"根本没有词能表达。
+拆开之后同一个作业可以同时是 `activity=computing` 和 `health=degraded`（stalled），
+这正是最常见的那种故障。
+
+### `activity`：只用全集群可见的信号
+
+**这是硬约束**：`activity` 只准依赖 DCGM（卡在不在算）和 K8s API（pod 在不在、ready 没有、
+CR 终态是什么）。wchan、日志、框架栈只能在 `notes` / `reasons` 里做解释，不能改变 `activity`。
+
+原因：这些信号只存在于装了 agent 的节点上。同一个作业落在有 agent 的节点上读 `waiting`、
+落在没 agent 的节点上读 `idle`，这个状态就不是作业的属性，是 Odin 覆盖率的属性。
+
+| `activity` | 判据 | 说明 |
+|---|---|---|
+| `computing` | 卡上 p99 利用率 ≥ 2% | 有卡在算，不管有没有 step 计数 |
+| `waiting` | 没占卡，且 pod 未全部 ready | 调度器、拉镜像、容器初始化还在前面；`notes` 区分是哪一种 |
+| `idle` | 占着卡，但没在算 | 分配了没干活 |
+| `ended` | CR 终态，或所有已知 pod 都是终态 | 作业结束；`activity` 冻结在这个值 |
+| `unknown` | 没有任何集群级信号能回答 | 没测到，不是"健康" |
+
+旧的 `pending` 落在 `activity=waiting`：它唯一的判据是"没占卡 + pod 没就绪"。**不再要求**
+`job_unschedulable` 场景，也不再要求 `cards==0 && pods==0` 之外的东西；调度器拒绝和拉镜像
+只是 `notes` 里的两句话。
+
+旧的 `waiting`（wchan 说 rank 停在某个内核等待点）不再是 `activity`：有卡就是 `idle`，
+没卡就是 `unknown`，wchan 进 `notes`/`reasons`。没有 agent 的节点上，`idle` 和
+`computing` 仍然答得出来。
+
+### `health`：有没有问题
+
+| `health` | 判据 |
 |---|---|
-| `running` | 卡在算（p99 利用率 ≥ 2%），或者有 step 在走 |
-| `waiting` | 没算力，但 rank 停在一个具名 wchan（阻塞点有名字） |
-| `idle` | 卡可见、没在算，也没有 wchan 能解释 |
-| `pending` | pod 还没被调度，什么都观察不到 |
-| `degraded` | 命中场景、rank 数不符，或连续多轮"全卡空闲 + rank 阻塞" |
-| `stalled` | 超过 stall 窗口没有新 step |
-| `failed` | 命中 `job_failed` |
-| `unknown` | 没有任何证据到达这个作业 |
-| `finished` | 作业已经结束（对象还在保留期） |
+| `ok` | 本轮没有任何证据说它有问题 |
+| `degraded` | 有问题但作业没结束：场景、rank 缺口、部分 pod 失败、stall、持续 crash loop |
+| `failed` | 作业已结束且没有成功：**所有 pod 都终止且至少一个非零退出**，或 **CR 终态 Failed**，或 **pod 持续 CrashLoopBackOff 到作业起不来（3 轮）** |
+| `unknown` | 没有任何可以判断健康度的证据（没卡、没 rank、没 step、没 CR 状态） |
 
-`state.reason` 是判定规则的 token：
+**一个 pod 失败不等于作业失败。** 32 个 pod 里 1 个重启失败、其余在跑，是 `health=degraded`，
+`notes` 写 `1 of 32 pods failed`，`reasons` 里有 `pods_failed`。只有作业真的结束了（或者
+CR 判了 Failed、或者 crash loop 已经把启动路径堵死）才写 `health=failed`。
 
-| token | 判定依据 |
+`status.reasons` 是 `health` 不是 ok 的原因 token，已排序去重：
+
+| token | 含义 |
 |---|---|
-| `cards_busy` | 卡在算 |
-| `scene_failed` / `scene` | 命中失败场景 / 其它场景（ID 在 `notes`） |
-| `stall_window` | 超过窗口没有 step |
-| `ranks_blocked` | rank 停在具名等待点 |
-| `cards_idle` | 卡可见但没在算 |
-| `idle_stuck` | 连续多轮全卡空闲 + rank 阻塞 |
-| `rank_gap` | 看见的 rank 数和分母不一致 |
-| `pods_not_placed` | 调度器还没放 pod |
-| `no_rank_observed` | 有分母、一个 rank 都没看见 |
-| `no_evidence` | 没有任何证据 |
+| `job_unschedulable` / `job_startup_failed` / `job_idle` / `gpu_straggler` … | 检测器场景 ID，原样放进来 |
+| `stalled` | 超过 stall 窗口没有推进（`training_stalled` 场景归并到这里） |
+| `rank_gap` | 看见的 rank 数和 `config.world_size` 对不上 |
+| `idle_stuck` | 连续多轮"全卡空闲 + rank 阻塞" |
+| `pods_failed` | 有 pod 失败（数量在 `notes`；`job_failed` 场景归并到这里） |
+| `crash_loop` | 有 pod 在 CrashLoopBackOff |
+| `workload_failed` | 工作负载 CR 终态 Failed |
 
-`state.value` 永远有值；`state.reason` **`null` 表示没有规则命中**（state 仍是 `unknown`，
-这本身是要排查的）。
+`health=ok` 或 `unknown` 时 `reasons` 为空；句子的解释在 `notes`。
+
+### 作业结束了，为什么？
+
+作业连续 3 轮 `activity=ended`（CR 终态或所有 pod 终态），**或者**连续 3 轮没有新事实后，
+对象 `phase=Finished`、`activity` 冻结在 `ended`，`status.finishReason` 带一个确定的终态原因
+（对象再保留 `-job-insight-retention`，默认 24h）。终态 CR 长时间不删不会让对象一直 Active：
+判定的依据是活动值，不是事实有没有继续到达。
+
+| `finishReason` | 证据 |
+|---|---|
+| `succeeded` | 所有 pod exit 0，或 CR 终态 Succeeded |
+| `failed` | 有 pod 非零退出（`finishDetail` 带退出码），或 CR 终态 Failed |
+| `oom-killed` | 容器 reason=OOMKilled，或 exit 137 |
+| `preempted` | pod 被 Evicted / DisruptionTarget / Preempted |
+| `deleted` | 工作负载对象或 pod 带 deletionTimestamp |
+| `unknown` | **只有事实消失，没有任何终态证据** |
+
+`unknown` 是诚实答案，不是失败：pod 和 CR 都被 GC 掉时没有证据可读，猜 `succeeded` 就是撒谎。
+`status.finishDetail` 是证据句；`unknown` 时是
+`facts stopped 3 rounds ago; no terminal signal from the workload or its pods`。
 
 "卡住"具体到数字：`notes` 里会有 `last step 12m0s ago, stall threshold 10m0s`
 或 `cards are idle for 3 rounds while 8 rank(s) block in ep_poll`——读那一条，不要从
-`state` 猜。
+`health` 猜。
 
 ## 是没在算，还是算了不前进？
 
@@ -67,7 +119,7 @@
 |---|---|
 | 卡在算 | `devices.util_p99` 高（比例 [0,1]，端点里是原始小数） |
 | 算了但 step 不动 | `progress.step` 不涨，`progress.wall_ms` 有值 |
-| 没在算 | `devices.util_p99` 低，`state=idle`/`waiting` |
+| 没在算 | `devices.util_p99` 低，`activity=idle`/`waiting` |
 | 看不见 | `devices.util_p99` 是 `null`（`devices.sampled=0`） |
 
 `progress.step` 是训练器自己的 `step_index`，单位"步"。**`null` = 没有任何事实带这个计数器**；
@@ -91,8 +143,8 @@
 
 规则只有一条：**列表里没有的证人，就是对这个作业没有提供任何数据**。所以
 
-- `witnesses=[]` 且 `coverage.pods=0` → Odin 完全不知道这个作业，`state=unknown`，
-  所有 `null` 都是"没测"；
+- `witnesses=[]` 且 `coverage.pods=0` → Odin 完全不知道这个作业，`activity=unknown`、
+  `health=unknown`，所有 `null` 都是"没测"；
 - `witnesses=["dcgm"]` → 有 GPU 数据、没有 process/log 视角，`ranks.observed=0` 是
   **看不见**，不是"没有 rank"。
 
@@ -202,7 +254,7 @@ GET /healthz              # 第一轮检测跑完之前 503
 ```
 
 - `-jobs-api-port`，默认 `8080`，`0` 关闭；`-job-insight=false` 时不启动（没有视图可服务）。
-- 只列**活跃作业**；finished 的作业在 CRD 里保留 `-job-insight-retention` 那么久。
+- 只列**活跃作业**；`activity=ended` 的作业在 CRD 里保留 `-job-insight-retention` 那么久。
 - 字段顺序就是阅读顺序：`state`（结论）紧接 `coverage`（这个结论有多可信）。
 
 顶层：

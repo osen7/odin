@@ -105,9 +105,10 @@ func TestObserve_MainThreadBeatsTheBusiestPoolThread(t *testing.T) {
 	if !noteContains(v.Spec.Notes, want) {
 		t.Errorf("notes = %v, want %q", v.Spec.Notes, want)
 	}
-	// A blocked rank with busy cards is not a verdict.
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running", v.Spec.State)
+	// A blocked rank with busy cards is not a verdict, and wchan must not move
+	// activity: that is the coverage-independent rule.
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok", v.Activity, v.Health)
 	}
 }
 
@@ -201,8 +202,8 @@ func TestObserve_StuckWchanIsTheMostCommonAcrossRanks(t *testing.T) {
 	}
 	// Cards busy and none of the scene rules fired: a measured block is not a
 	// verdict on its own.
-	if v.Spec.State != stateRunning {
-		t.Errorf("state = %q, want running", v.Spec.State)
+	if v.Activity != activityComputing || v.Health != healthOK {
+		t.Errorf("activity/health = %q/%q, want computing/ok", v.Activity, v.Health)
 	}
 }
 
@@ -241,13 +242,16 @@ func TestObserve_ThreeIdleRoundsIsDegraded(t *testing.T) {
 	ranks := blockedRanks()
 
 	for round := 1; round <= 2; round++ {
-		if v := observeWchan(t, agg, opt, ranks); v.Spec.State == stateDegraded {
+		if v := observeWchan(t, agg, opt, ranks); v.Health == healthDegraded {
 			t.Fatalf("round %d: degraded after %d round(s), want the 3-round lag", round, round)
 		}
 	}
 	v := observeWchan(t, agg, opt, ranks)
-	if v.Spec.State != stateDegraded {
-		t.Errorf("round 3: state = %q, want degraded (notes: %v)", v.Spec.State, v.Spec.Notes)
+	if v.Health != healthDegraded || !hasReason(v, whyIdleStuck) {
+		t.Errorf("round 3: health/reasons = %q/%v, want degraded/idle_stuck (notes: %v)", v.Health, v.Reasons, v.Spec.Notes)
+	}
+	if v.Activity != activityIdle {
+		t.Errorf("activity = %q, want idle: a card is held and not computing", v.Activity)
 	}
 	if !noteContains(v.Spec.Notes, "cards are idle for 3 rounds while 8 rank(s) block in ep_poll (busiest thread)") {
 		t.Errorf("notes = %v, want the idle-and-blocked evidence", v.Spec.Notes)
@@ -267,12 +271,12 @@ func TestObserve_IdleStreakResetsOnABusyRound(t *testing.T) {
 	observeWchan(t, agg, busy, ranks)
 
 	for round := 1; round <= 2; round++ {
-		if v := observeWchan(t, agg, idle, ranks); v.Spec.State == stateDegraded {
-			t.Fatalf("idle round %d after the break: state = degraded, want the counter to have reset", round)
+		if v := observeWchan(t, agg, idle, ranks); v.Health == healthDegraded {
+			t.Fatalf("idle round %d after the break: health = degraded, want the counter to have reset", round)
 		}
 	}
-	if v := observeWchan(t, agg, idle, ranks); v.Spec.State != stateDegraded {
-		t.Errorf("third idle round after the break: state = %q, want degraded", v.Spec.State)
+	if v := observeWchan(t, agg, idle, ranks); v.Health != healthDegraded || !hasReason(v, whyIdleStuck) {
+		t.Errorf("third idle round after the break: health/reasons = %q/%v, want degraded/idle_stuck", v.Health, v.Reasons)
 	}
 }
 
@@ -281,8 +285,8 @@ func TestObserve_IdleStreakResetsOnABusyRound(t *testing.T) {
 func TestObserve_BlockedRanksWithBusyCardsDoNotDegrade(t *testing.T) {
 	agg := New(Options{})
 	for round := 1; round <= 4; round++ {
-		if v := observeWchan(t, agg, busyCards(), blockedRanks()); v.Spec.State != stateRunning {
-			t.Fatalf("round %d: state = %q, want running", round, v.Spec.State)
+		if v := observeWchan(t, agg, busyCards(), blockedRanks()); v.Activity != activityComputing || v.Health != healthOK {
+			t.Fatalf("round %d: activity/health = %q/%q, want computing/ok", round, v.Activity, v.Health)
 		}
 	}
 }
@@ -292,15 +296,15 @@ func TestObserve_BlockedRanksWithBusyCardsDoNotDegrade(t *testing.T) {
 func TestObserve_IdleCardsWithoutWchanDoNotDegrade(t *testing.T) {
 	agg := New(Options{})
 	for round := 1; round <= 4; round++ {
-		if v := observeWchan(t, agg, idleCards(), wchanFacts{}); v.Spec.State == stateDegraded {
-			t.Fatalf("round %d: state = degraded without a wchan fact", round)
+		if v := observeWchan(t, agg, idleCards(), wchanFacts{}); v.Health == healthDegraded {
+			t.Fatalf("round %d: health = degraded without a wchan fact", round)
 		}
 	}
 }
 
-// The degraded rule is the weakest verdict here: a failed job stays failed, and
-// the note still records where the ranks were blocked.
-func TestObserve_FailedIsNotOverriddenByTheIdleRule(t *testing.T) {
+// One pod-failure scene on an otherwise running job is degraded, not failed:
+// every pod is still Running, so the job-level failure rule does not fire.
+func TestObserve_OnePodFailureSceneIsDegraded(t *testing.T) {
 	agg := New(Options{})
 	opt := idleCards()
 	opt.scenes = []*detector.Scene{{ID: detector.SceneJobFailed, Subject: testSID}}
@@ -309,8 +313,8 @@ func TestObserve_FailedIsNotOverriddenByTheIdleRule(t *testing.T) {
 	for round := 1; round <= 3; round++ {
 		v = observeWchan(t, agg, opt, blockedRanks())
 	}
-	if v.Spec.State != stateFailed {
-		t.Errorf("state = %q, want failed", v.Spec.State)
+	if v.Health != healthDegraded || !hasReason(v, whyPodsFailed) {
+		t.Errorf("health/reasons = %q/%v, want degraded/pods_failed", v.Health, v.Reasons)
 	}
 	if !noteContains(v.Spec.Notes, "cards are idle for 3 rounds while 8 rank(s) block in ep_poll (busiest thread)") {
 		t.Errorf("notes = %v, want the block recorded beside the failure", v.Spec.Notes)
@@ -327,8 +331,8 @@ func TestObserve_StalledIsNotOverriddenByTheIdleRule(t *testing.T) {
 	for round := 1; round <= 3; round++ {
 		v = observeWchan(t, agg, opt, blockedRanks())
 	}
-	if v.Spec.State != stateStalled {
-		t.Errorf("state = %q, want stalled", v.Spec.State)
+	if v.Health != healthDegraded || !hasReason(v, whyStalled) {
+		t.Errorf("health/reasons = %q/%v, want degraded/stalled", v.Health, v.Reasons)
 	}
 }
 
@@ -358,8 +362,8 @@ func TestObserve_IdleFromSMActivityWhenNoEngineGauge(t *testing.T) {
 	for round := 1; round <= 3; round++ {
 		v = single(t, agg.Observe(swapped, topo, nil, testNow))
 	}
-	if v.Spec.State != stateDegraded {
-		t.Errorf("state = %q, want degraded from the sm_active fallback (notes: %v)", v.Spec.State, v.Spec.Notes)
+	if v.Health != healthDegraded || !hasReason(v, whyIdleStuck) {
+		t.Errorf("health/reasons = %q/%v, want degraded/idle_stuck from the sm_active fallback (notes: %v)", v.Health, v.Reasons, v.Spec.Notes)
 	}
 }
 

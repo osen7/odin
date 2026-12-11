@@ -69,12 +69,12 @@ func TestPrintColumnLayers(t *testing.T) {
 	}
 
 	// kubectl always prints NAME first; it is not a declared column.
-	wantDefaults := []string{"NAME", "USER", "STATE", "RANKS", "GPUS", "UTIL", "LOW", "STEP", "AGE"}
+	wantDefaults := []string{"NAME", "USER", "ACTIVITY", "HEALTH", "RANKS", "GPUS", "UTIL", "LOW", "STEP", "AGE"}
 	if got := append([]string{"NAME"}, defaults...); !reflect.DeepEqual(got, wantDefaults) {
 		t.Errorf("default layer = %v, want %v", got, wantDefaults)
 	}
-	if len(defaults) != 8 {
-		t.Errorf("declared default columns = %d, want 8 (9 including NAME)", len(defaults))
+	if len(defaults) != 9 {
+		t.Errorf("declared default columns = %d, want 9 (10 including NAME)", len(defaults))
 	}
 
 	wantWide := []string{"TYPE", "STACK", "INTENT", "WALL", "WPS", "FETCH", "NET", "STUCK", "PHASE"}

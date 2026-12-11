@@ -208,7 +208,7 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 			r.agg.RetryClose(ref.SID)
 			continue
 		}
-		n, err := r.closeSubject(ctx, ref.SID, "job finished: "+ref.Reason)
+		n, err := r.closeSubject(ctx, ref.SID, "job ended: "+ref.Reason)
 		if err != nil {
 			stats.Failed++
 			r.agg.RetryClose(ref.SID)
@@ -262,14 +262,15 @@ func (r *Reconciler) adopt(ctx context.Context) error {
 			lastActive = finishedAt
 		}
 		r.agg.Adopt(obj.Spec.SID, obj.Namespace, obj.Name,
-			obj.Status.Phase, obj.Spec.State, lastActive, finishedAt, obj.Spec)
+			obj.Status.Phase, lastActive, finishedAt, obj.Spec,
+			obj.Status.FinishReason, obj.Status.FinishDetail)
 		// An object that is fully finished will never be written again, so its
 		// sort key has to be filled here or it would sort above every job that
 		// has one (kubectl treats a missing key as the smallest value). An
 		// object this process is about to repair gets the key from that write
 		// instead.
 		if obj.Status.Phase == phaseFinished && obj.Status.Order == 0 &&
-			obj.Spec.State == stateFinished && !finishedAt.IsZero() {
+			!finishedAt.IsZero() {
 			r.orderBackfill[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}] =
 				orderFor(phaseFinished, lastActive.Unix())
 		}
@@ -404,12 +405,14 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, exis
 			meta.SetStatusCondition(&conditions, v.Conditions[i])
 		}
 		status["conditions"] = conditions
-		// A job that came back is a new life: the previous finish's timestamp
-		// and reason must not survive into it. An explicit null removes the
-		// key in a merge patch; leaving them would make `kubectl get` show a
-		// finished time on an Active object.
+		status["reasons"] = v.Reasons
+		// A job that came back is a new life: the previous finish's timestamp,
+		// reason and detail must not survive into it. An explicit null removes
+		// the key in a merge patch; leaving them would make `kubectl get` show
+		// a finished time on an Active object.
 		status["finishedAt"] = nil
 		status["finishReason"] = nil
+		status["finishDetail"] = nil
 	}
 	body, err := json.Marshal(map[string]any{"status": status})
 	if err != nil {
@@ -423,7 +426,7 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, exis
 
 // finish freezes a finished job's view and records why it ended.
 //
-// The spec is written once, and only in one field: state moves to "finished",
+// The spec is written once, and only in one field: activity moves to "ended",
 // everything else stays at the last snapshot. That snapshot is already the
 // right one, because a round that loses a source no longer overwrites the last
 // real observation of the job's identity (see lastSeen): the final view still
@@ -435,7 +438,7 @@ func (r *Reconciler) patchStatus(ctx context.Context, v View, phase string, exis
 // The write order is spec first and status second. If the process dies between
 // them the next round re-emits the finish (finishedAnnounced is only set after
 // the whole call succeeds), so the visible outcome is the same. The reverse
-// order could leave a Finished object still claiming state=running forever,
+// order could leave a Finished object still claiming activity=computing forever,
 // because the next round would see it as already announced.
 func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 	obj := &v1alpha1.JobInsight{ObjectMeta: metav1.ObjectMeta{
@@ -449,8 +452,12 @@ func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 		// finished group rather than pretending it was just active.
 		lastActive = now
 	}
+	health := ref.Health
+	if health == "" {
+		health = healthUnknown
+	}
 	specBody, err := json.Marshal(map[string]any{
-		"spec": map[string]any{"state": stateFinished},
+		"spec": map[string]any{"activity": activityEnded, "health": health},
 	})
 	if err != nil {
 		return err
@@ -463,6 +470,7 @@ func (r *Reconciler) finish(ctx context.Context, ref Ref) error {
 		"phase":        phaseFinished,
 		"lastUpdate":   now.Format(time.RFC3339),
 		"finishReason": ref.Reason,
+		"finishDetail": ref.Detail,
 		// Frozen from the last active round, not from now: the retention
 		// window has nothing to do with where the object sorts.
 		"order": orderFor(phaseFinished, lastActive.Unix()),

@@ -16,10 +16,10 @@
 
 ```console
 $ kubectl -n training-pool get jobinsights
-NAME                       USER      STATE      RANKS    GPUS   UTIL        LOW   STEP   AGE
-job-1234                   alice     degraded   32/32*   32     0.79/1.00   8     1/?    14h
-job-1235                   root      finished   0/32*    32     0.89/0.94   0     10/?   14h
-job-1236                   bob       running    32/32    32     1.00/1.00   0     ?/?    3h18m
+NAME                       USER      ACTIVITY    HEALTH     RANKS    GPUS   UTIL        LOW   STEP   AGE
+job-1234                   alice     computing   degraded   32/32*   32     0.79/1.00   8     1/?    14h
+job-1235                   root      ended       ok         0/32*    32     0.89/0.94   0     10/?   14h
+job-1236                   bob       computing   ok         32/32    32     1.00/1.00   0     ?/?    3h18m
 ```
 
 这一行为什么长这样：
@@ -27,15 +27,18 @@ job-1236                   bob       running    32/32    32     1.00/1.00   0   
 - `RANKS 32/32*` —— 32 个 rank 都看到了；`*` 表示分母不是配置里的 `world_size`，而是**这个作业实际持有的卡数**——配置没读到时，不假装读到。
 - `UTIL 0.79/1.00` —— 全作业卡的 p50/p99，不是平均值。`LOW 8` 是低于本作业中位数 60% 的卡有几张。「有没有在算」和「算得均不均」是两件事，两列分开回答。
 - `STEP 1/?` —— 第 1 步；`?` 是「总步数不知道」，不是 0。
-- `STATE degraded` —— 有场景落在它身上。它不是「我坏了」，而是「有证据说它坏了」，证据在 describe 里。
-- `finished` 与空列 —— 作业结束后最后一帧被冻结保留；空的是从来没测到，不是 0。
+- `ACTIVITY computing` / `HEALTH degraded` —— 两个正交维度：「它在做什么」和「有没有问题」。
+  `degraded` 不是「我坏了」，而是「有证据说它坏了」，具体原因在 `status.reasons` 和 describe 里。
+  一个作业可以同时是 `computing` 和 `degraded`（在算但 stalled），旧模型用一个 `STATE` 说不出这句话。
+- `ended` 与空列 —— 作业结束后最后一帧被冻结保留，`status.finishReason` 说明是怎么结束的
+  （`succeeded` / `failed` / `oom-killed` / `preempted` / `deleted` / `unknown`）；空的是从来没测到，不是 0。
 
 宽表（`-o wide`）回答「它到底在跑什么、哪里不对」：
 
 ```console
 $ kubectl -n training-pool get jobinsights job-1234 -o wide
-NAME                       USER      STATE      RANKS    GPUS   UTIL        LOW   STEP   AGE   TYPE     STACK                                       INTENT       WALL   WPS   FETCH           NET   STUCK          PHASE
-job-1234                   alice     degraded   32/32*   32     0.79/1.00   8     1/?    14h   RayJob   uni-agent(agent) verl(orch) tokenflow(kv)   agentic-rl   -      -1    ~0.009/0.65ms   -     pipe_read×32   Active
+NAME                       USER      ACTIVITY    HEALTH     RANKS    GPUS   UTIL        LOW   STEP   AGE   TYPE     STACK                                       INTENT       WALL   WPS   FETCH           NET   STUCK          PHASE
+job-1234                   alice     computing   degraded   32/32*   32     0.79/1.00   8     1/?    14h   RayJob   uni-agent(agent) verl(orch) tokenflow(kv)   agentic-rl   -      -1    ~0.009/0.65ms   -     pipe_read×32   Active
 ```
 
 `STACK` 按层排、不按字母排：`uni-agent(agent) verl(orch) tokenflow(kv)` 是「一个编排器 + 它上面的 agent 层 + 它下面的 KV 层」，读的人不需要先懂生态。`STUCK pipe_read×32` 是 32 个 rank 的**主线程**都睡在 `pipe_read`——这是「卡在哪」的答案，不是「利用率低」。

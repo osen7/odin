@@ -118,9 +118,15 @@ gpu_memory_unattributed  critical  node-c
 **JobInsight** —— 每个作业一个对象，每轮更新。
 
 ```
-NAME                      STACK                                            INTENT        RANKS   STEP   WALL   CARDS  GPU           STUCK         STATE
-job-1237                  verl(orch) sglang(rollout) megatron(train) ...    rl-posttrain  32/32   ?/?    -      32     1.00/1.00/0   pipe_read×32  unknown
+NAME                      STACK                                            INTENT        RANKS   STEP   WALL   CARDS  GPU           STUCK         ACTIVITY   HEALTH
+job-1237                  verl(orch) sglang(rollout) megatron(train) ...    rl-posttrain  32/32   ?/?    -      32     1.00/1.00/0   pipe_read×32  unknown    unknown
 ```
+
+这一行的两个结论是正交的：`ACTIVITY` 是「它在做什么」（`computing` / `waiting` / `idle` /
+`ended` / `unknown`），`HEALTH` 是「有没有问题」（`ok` / `degraded` / `failed` / `unknown`）。
+旧模型把它们压进一个 `STATE`，于是 `degraded` 成了垃圾桶，而「在算但不前进」没有词可用。
+`ACTIVITY` 只允许读全集群可见的信号（DCGM、K8s API），否则同一个作业在有无 agent 的节点上
+会得到两个答案；`HEALTH` 可以读 agent 的发现，具体原因在 `status.reasons`。
 
 `STACK` 按层排列（agent → 编排 → rollout → kv → 训练），而不是一串字母序名字：一个编排器加它的可插拔后端，读的人不需要先懂生态。
 
@@ -190,7 +196,7 @@ job-1237                  verl(orch) sglang(rollout) megatron(train) ...    rl-p
 |---|---|---|
 | 整列都是 `-` | ① | 这个节点有没有 agent、`tail_sources` 是多少 |
 | IO/TCP 没进任何作业 | ② | `unattributed` 的**分类**（系统进程 / 已退出 / pod 内无 rank） |
-| 有数据但 `STATE=unknown` | ③ | `coverage.witnesses` 是否为空、`Progressing` 的 reason |
+| 有数据但 `ACTIVITY=unknown` | ③ | `coverage.witnesses` 是否为空、`Progressing` 的 reason |
 | 采到了却从不报警 | ④ | 规则是否注册、阈值是否永远够不到 |
 | 每次复发都是新对象 | ⑤ | 对象名是否由 `(场景, 主体)` 决定 |
 

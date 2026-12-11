@@ -45,6 +45,14 @@ const (
 	// accelerator index".
 	metricPodScheduled = "pod.scheduled"
 
+	// The pod lifecycle facts used by the terminal-reason and readiness rules.
+	// They are the same wire names pkg/cluster/k8sstatus.go publishes; the
+	// gather switch below is the only reader.
+	metricPodReady     = "pod.ready"
+	metricPodReason    = "pod.reason"
+	metricPodDeleting  = "pod.deleting"
+	metricPodDisrupted = "pod.disrupted"
+
 	// k8sStatusSource is the hub-side lifecycle source. Its facts carry a node
 	// but prove nothing about an odin-agent running there, so they must not
 	// count towards agent coverage.
@@ -105,10 +113,16 @@ var k8sStatusPodMetrics = map[string]struct{}{
 	"pod.phase":                   {},
 	"pod.scheduled":               {},
 	"pod.restarts":                {},
+	"pod.ready":                   {},
+	"pod.reason":                  {},
+	"pod.deleting":                {},
+	"pod.disrupted":               {},
 	"container.waiting_reason":    {},
 	"container.terminated_reason": {},
 	"container.exit_code":         {},
 	"pod.event":                   {},
+	cluster.MetricJobTerminal:     {},
+	cluster.MetricJobDeleting:     {},
 }
 
 // logpipeMetricPrefixes are the canonical metric groups pkg/metrics extracts
@@ -163,6 +177,16 @@ type jobFacts struct {
 	// pod can be scheduled without the topology index having an accelerator
 	// placement for it (a CPU coordinator pod), so this covers every pod.
 	scheduled map[topology.PodKey]struct{}
+	// podLifecycle is each pod's last observed lifecycle: phase, readiness,
+	// waiting and terminated reasons, exit codes, eviction events. It is what
+	// makes "all pods terminated", "k of N failed" and the finish reason
+	// answerable from facts rather than from a guess.
+	podLifecycle map[topology.PodKey]*podLifecycle
+	// crTerminal is the workload CR's own terminal verdict ("succeeded",
+	// "failed", "stopped"), empty while the job is running or when the CRD is
+	// unreadable. crDeleting records a deletionTimestamp on that CR.
+	crTerminal string
+	crDeleting bool
 	// podNode is the node each pod was reported on. It is the node half of the
 	// scheduling answer for pods the topology index does not hold.
 	podNode map[topology.PodKey]string
@@ -240,26 +264,27 @@ type jobFacts struct {
 
 func newJobFacts(sid string) *jobFacts {
 	return &jobFacts{
-		sid:        sid,
-		stepIndex:  -1,
-		config:     make(map[string]float64),
-		ranks:      make(map[int]struct{}),
-		nodes:      make(map[string]struct{}),
-		users:      make(map[string]int),
-		pods:       make(map[topology.PodKey]struct{}),
-		scheduled:  make(map[topology.PodKey]struct{}),
-		podNode:    make(map[topology.PodKey]string),
-		agentNodes: make(map[string]struct{}),
-		rankNodes:  make(map[string]struct{}),
-		devices:    make(map[string]struct{}),
-		util:       make(map[string]float64),
-		fbUsed:     make(map[string]float64),
-		smActive:   make(map[string]float64),
-		agentCards: make(map[string]struct{}),
-		ioPIDs:     make(map[pidKey]struct{}),
-		wchan:      make(map[string]*wchanReport),
-		wchanSelf:  make(map[string]*wchanReport),
-		sources:    make(map[string]struct{}),
+		sid:          sid,
+		stepIndex:    -1,
+		config:       make(map[string]float64),
+		ranks:        make(map[int]struct{}),
+		nodes:        make(map[string]struct{}),
+		users:        make(map[string]int),
+		pods:         make(map[topology.PodKey]struct{}),
+		scheduled:    make(map[topology.PodKey]struct{}),
+		podLifecycle: make(map[topology.PodKey]*podLifecycle),
+		podNode:      make(map[topology.PodKey]string),
+		agentNodes:   make(map[string]struct{}),
+		rankNodes:    make(map[string]struct{}),
+		devices:      make(map[string]struct{}),
+		util:         make(map[string]float64),
+		fbUsed:       make(map[string]float64),
+		smActive:     make(map[string]float64),
+		agentCards:   make(map[string]struct{}),
+		ioPIDs:       make(map[pidKey]struct{}),
+		wchan:        make(map[string]*wchanReport),
+		wchanSelf:    make(map[string]*wchanReport),
+		sources:      make(map[string]struct{}),
 	}
 }
 
@@ -412,6 +437,19 @@ func (f *jobFacts) addJobFact(e *event.Event) {
 		// the pod set alongside the pod itself.
 		if v, ok := numericOf(e); ok && v != 0 && e.PodName != "" {
 			f.scheduled[topology.PodKey{Namespace: e.Namespace, Name: e.PodName}] = struct{}{}
+		}
+
+	case isPodLifecycleMetric(e.Metric):
+		f.recordPodLifecycle(e)
+
+	case e.Metric == cluster.MetricJobTerminal:
+		if v := strings.ToLower(strings.TrimSpace(e.Value.Text)); v != "" {
+			f.crTerminal = v
+		}
+
+	case e.Metric == cluster.MetricJobDeleting:
+		if v, ok := numericOf(e); ok && v != 0 {
+			f.crDeleting = true
 		}
 
 	case e.Kind == event.KindConfigFact && strings.HasPrefix(e.Metric, "config."):
@@ -907,7 +945,7 @@ func scenesByJob(scenes []*detector.Scene, facts map[string]*jobFacts) map[strin
 // relatedScenes are the conditions this round implicates the job in: the ones
 // attributed to it by sid or pod, plus the ones about a node it runs on.
 //
-// The second half is not part of the state decision -- a fabric fault on one
+// The second half is not part of the health verdict -- a fabric fault on one
 // node is not a verdict about a job -- but a reader asking "what is wrong with
 // this job" needs it, because the net_fabric scene names the node and never the
 // job: without this join a job on a node with a flapping port would list no

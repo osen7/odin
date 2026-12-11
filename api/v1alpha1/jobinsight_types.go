@@ -28,9 +28,9 @@
 // Every quantity that can be absent has a value that cannot be confused with a
 // real reading: -1 for stepLast, wps and fetchRatio; 0 for a count that is
 // genuinely zero (cards) is only written when the count is known to be zero,
-// otherwise the note says what was missing. The state is the summary of that:
-// "unknown" is a first-class answer, and healthy is never used to mean "we
-// could not see anything".
+// otherwise the note says what was missing. Activity and Health are the
+// summary of that: "unknown" is a first-class answer, and neither ok nor
+// computing is ever used to mean "we could not see anything".
 package v1alpha1
 
 import (
@@ -46,10 +46,11 @@ import (
 // (marking an object finished by hand, say) cannot rewrite the numbers.
 // +kubebuilder:subresource:status
 // The columns are split into two layers. `kubectl get jobinsights` shows
-// NAME plus the eight default-priority columns below; `kubectl get -o wide`
+// NAME plus the nine default-priority columns below; `kubectl get -o wide`
 // adds the nine priority-1 columns. The default layer answers "whose job is
-// it, is it whole, is it moving"; the wide layer answers "what exactly is it
-// running and what is wrong with it". Everything at once was unreadable.
+// it, what is it doing, is anything wrong" -- activity and health are two
+// columns because they are two questions; the wide layer answers "what exactly
+// is it running and what is wrong with it". Everything at once was unreadable.
 //
 // NAME is the object name, which is the sid normalised to a DNS name, and is
 // the only identity column. There is no separate SID column: a normalised
@@ -64,7 +65,8 @@ import (
 // RANKS prints "31/32" when 32 is config.world_size and "31/32*" when the
 // denominator was derived from the card count; see JobInsightStatus.Ranks.
 // +kubebuilder:printcolumn:name="USER",type=string,JSONPath=`.spec.user`
-// +kubebuilder:printcolumn:name="STATE",type=string,JSONPath=`.spec.state`
+// +kubebuilder:printcolumn:name="ACTIVITY",type=string,JSONPath=`.spec.activity`
+// +kubebuilder:printcolumn:name="HEALTH",type=string,JSONPath=`.spec.health`
 // +kubebuilder:printcolumn:name="RANKS",type=string,JSONPath=`.status.ranks`
 // +kubebuilder:printcolumn:name="GPUS",type=integer,JSONPath=`.spec.cards`
 // +kubebuilder:printcolumn:name="UTIL",type=string,JSONPath=`.status.util`
@@ -305,19 +307,51 @@ type JobInsightSpec struct {
 	StuckWchan string `json:"stuckWchan,omitempty"`
 	StuckRanks int    `json:"stuckRanks,omitempty"`
 
-	// State is the verdict this round's evidence supports: running / waiting /
-	// idle / degraded / stalled / failed / unknown, and finished once the job
-	// is over.
+	// Activity says what the job is doing, and only cluster-wide signals may
+	// decide it: DCGM (are the cards computing?) and the Kubernetes API (do the
+	// pods exist, are they ready, has the workload CR reached a terminal
+	// phase?). It deliberately does not read wchan, logs or the framework
+	// stack: those exist only on nodes with an agent, and a verdict that
+	// changes when a node gains an agent is not a verdict about the job.
 	//
-	// It summarises what Odin knows, not what it hopes: unknown means the
-	// inputs a state needs were not there, and the notes say which. finished is
-	// a lifecycle verdict rather than an observation: it is written once, when
-	// the job has been absent long enough to be declared over, and the rest of
-	// the spec stays frozen at its last snapshot.
-	// +kubebuilder:validation:Enum=running;waiting;idle;degraded;stalled;failed;unknown;finished
-	State string `json:"state"`
+	// computing  the cards are doing work (p99 utilisation >= 2%)
+	// waiting    no card is held and the pods are not all ready yet: the
+	//            scheduler, the image pull or the container init is still in
+	//            front of the job. The notes say which.
+	// idle       a card is held, and the cards are not computing
+	// ended      the workload is over: the CR is terminal, or every known pod
+	//            is terminal. When the object itself finishes (three rounds
+	//            after the facts stop) the spec is frozen at this value; while
+	//            facts still arrive it stays ended and keeps being rewritten.
+	// unknown    nothing cluster-wide says what the job is doing
+	//
+	// +kubebuilder:validation:Enum=computing;waiting;idle;ended;unknown
+	// +kubebuilder:validation:Required
+	Activity string `json:"activity"`
 
-	// Notes say what this view is missing and why the state is what it is:
+	// Health says whether anything is known to be wrong. It is orthogonal to
+	// Activity on purpose: a job can be computing and degraded (stalled, a rank
+	// gap), or ended and failed. The reasons behind a non-ok value are in
+	// status.reasons; the sentences are in Notes.
+	//
+	// ok        nothing this round says the job is in trouble
+	// degraded  something is wrong but the job is not over: a scene, a rank
+	//           gap, a partial pod failure, a sustained stall
+	// failed    the job is over and it did not succeed: every pod terminated
+	//           with at least one non-zero exit, the workload CR is Failed, or
+	//           a pod has been in CrashLoopBackOff for enough rounds that the
+	//           job cannot start
+	// unknown   no evidence exists to judge health
+	//
+	// One failed pod among running ones is degraded, not failed; the note says
+	// "k of N pods failed". That distinction is the point: 32 pods with one
+	// restart is not a failed job.
+	//
+	// +kubebuilder:validation:Enum=ok;degraded;failed;unknown
+	// +kubebuilder:validation:Required
+	Health string `json:"health"`
+
+	// Notes say what this view is missing and why the verdict is what it is:
 	// "config missing", "1 rank not observed", "no step data". They are the
 	// difference between a field that is zero because the answer is zero and a
 	// field that is zero because nothing measured it.
@@ -348,9 +382,10 @@ type JobInsightStatus struct {
 	// Phase is Active while discovery still sees the job, Finished once it has
 	// been absent long enough that the job is over.
 	//
-	// It is separate from spec.state on purpose: a finished job's last view is
-	// kept (a job that ended while degraded is worth reading afterwards), and
-	// "finished" must not be confused with "healthy".
+	// It is separate from spec.activity on purpose: a finished job's last view
+	// is kept (a job that ended while degraded is worth reading afterwards),
+	// and phase=Finished is the lifecycle verdict while activity=ended is what
+	// the job was doing when it was last observed.
 	Phase string `json:"phase,omitempty"`
 
 	// FinishedAt is when the job was declared over. The retention window is
@@ -358,12 +393,39 @@ type JobInsightStatus struct {
 	// deadline instead of extending the object's life on every restart.
 	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 
-	// FinishReason says why the job was declared over: "failed" when its last
-	// observed round carried a job_failed scene, otherwise "no facts for N
-	// rounds". The distinction matters: a failed job deserves a look at its
-	// logs, a job that merely stopped being reported may have been deleted
-	// normally.
+	// FinishReason says why the job was declared over, from the terminal
+	// signal the workload left behind:
+	//
+	//   succeeded   every pod exited 0, or the workload CR is Succeeded
+	//   failed      a pod exited non-zero (the detail carries the code), or
+	//               the workload CR is Failed
+	//   oom-killed  a container was OOMKilled or exited 137
+	//   preempted   a pod was Evicted or DisruptionTarget
+	//   deleted     the workload object or its pods carried a deletionTimestamp
+	//   unknown     only the facts disappeared; no terminal signal exists
+	//
+	// unknown is a first-class answer: a job whose pods and CR were garbage
+	// collected before the next round has left no evidence, and guessing
+	// "succeeded" from silence would be a lie. FinishDetail carries the
+	// sentence and, for failed, the exit code.
 	FinishReason string `json:"finishReason,omitempty"`
+
+	// FinishDetail is the human-readable evidence behind FinishReason: which
+	// pod exited with which code, which CR phase was seen, or the exact
+	// sentence "facts stopped N rounds ago; no terminal signal from the
+	// workload or its pods" when there was nothing to read.
+	FinishDetail string `json:"finishDetail,omitempty"`
+
+	// Reasons are the machine tokens for why Health is not ok: scene IDs such
+	// as job_unschedulable, job_startup_failed, gpu_straggler, and derived
+	// tokens such as stalled, rank_gap, idle_stuck, pods_failed and
+	// crash_loop. Sorted and deduplicated. Empty when Health is ok or unknown;
+	// the sentences are in Notes.
+	//
+	// It is status and not spec because it is the current explanation of a
+	// verdict, not part of the frozen snapshot: a job that recovers keeps its
+	// numbers but loses its reasons.
+	Reasons []string `json:"reasons,omitempty"`
 
 	// Order is the key `kubectl get jobinsights --sort-by=.status.order` sorts
 	// on: active views first, then the most recently active inside each group.

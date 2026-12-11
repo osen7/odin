@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -12,6 +13,11 @@ import (
 	"github.com/osen7/odin/pkg/config"
 	"github.com/osen7/odin/pkg/event"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -50,16 +56,36 @@ const (
 	MetricPodOwnerKind              = "pod.owner_kind"
 	metricPodScheduled              = "pod.scheduled"
 	metricPodRestarts               = "pod.restarts"
+	metricPodReady                  = "pod.ready"
+	metricPodReason                 = "pod.reason"
+	metricPodDeleting               = "pod.deleting"
+	metricPodDisrupted              = "pod.disrupted"
 	metricContainerWaitingReason    = "container.waiting_reason"
 	metricContainerTerminatedReason = "container.terminated_reason"
 	metricContainerExitCode         = "container.exit_code"
 	metricPodEvent                  = "pod.event"
+
+	// MetricJobTerminal is the workload CR's own terminal verdict, as text:
+	// "succeeded", "failed" or "stopped". It is the one fact a pod cannot
+	// supply after the pod is garbage collected, and it is why the view can
+	// say how a job ended without guessing from silence.
+	MetricJobTerminal = "job.terminal"
+	// MetricJobDeleting is 1 while the workload CR carries a deletion
+	// timestamp. It is the definitive "somebody removed this job" signal; pods
+	// disappear with it, so without this fact a normal deletion is
+	// indistinguishable from a crash.
+	MetricJobDeleting = "job.deleting"
 
 	// k8sStatusMaxPods bounds one round. 2000 is comfortably above this
 	// cluster's training population and small enough that a runaway list (or a
 	// future cluster many times this size) cannot make one detect cycle
 	// unbounded.
 	k8sStatusMaxPods = 2000
+
+	// k8sStatusMaxWorkloads bounds the per-family CR list the same way. CRs
+	// accumulate: a controller that does not prune leaves one object per job
+	// ever run, and an unbounded list would grow without limit.
+	k8sStatusMaxWorkloads = 2000
 
 	// k8sStatusMaxEventsPerPod bounds the event fan-out. A crash-looping pod
 	// can accumulate hundreds of Events within the five-minute window, and the
@@ -288,6 +314,10 @@ func (s *K8sStatusSource) scrape(ctx context.Context, now time.Time) ([]*event.E
 	facts = append(facts, allocatedEvents...)
 	facts = append(facts, nodeTrainingPodEvents(pods, now)...)
 	facts = append(facts, out...)
+	// The workload CR's own terminal phase is the one fact that survives the
+	// pods. It is read last and best-effort: a cluster whose RBAC omits these
+	// CRDs still gets every pod fact above.
+	facts = append(facts, s.workloadFacts(ctx, now)...)
 	return facts, stats
 }
 
@@ -348,6 +378,20 @@ func podStatusFacts(p *k8sStatusPod, ts uint64) []*event.Event {
 		base(MetricPodOwnerKind, event.Value{Kind: event.ValueText, Text: ownerKindOf(pod)}),
 		base(metricPodScheduled, event.Value{Kind: event.ValueNumeric, Numeric: boolNumber(podScheduled(pod))}),
 		base(metricPodRestarts, event.Value{Kind: event.ValueNumeric, Numeric: float64(podRestarts(pod))}),
+		base(metricPodReady, event.Value{Kind: event.ValueNumeric, Numeric: boolNumber(podReady(pod))}),
+	}
+	// The pod-level reason and the deletion/disruption markers are the facts
+	// that separate "the job ended on its own" from "somebody removed it" and
+	// "the node was drained". Without them a normal deletion reads as an
+	// unexplained disappearance.
+	if reason := strings.TrimSpace(pod.Status.Reason); reason != "" {
+		out = append(out, base(metricPodReason, event.Value{Kind: event.ValueText, Text: reason}))
+	}
+	if !pod.DeletionTimestamp.IsZero() {
+		out = append(out, base(metricPodDeleting, event.Value{Kind: event.ValueNumeric, Numeric: 1}))
+	}
+	if podDisrupted(pod) {
+		out = append(out, base(metricPodDisrupted, event.Value{Kind: event.ValueNumeric, Numeric: 1}))
 	}
 
 	for _, statuses := range [][]corev1.ContainerStatus{
@@ -415,6 +459,209 @@ func podRestarts(pod *corev1.Pod) int {
 		}
 	}
 	return total
+}
+
+// podReady reads the PodReady condition. A terminal-success pod is ready in the
+// only sense this fact is used for: nothing is still starting.
+//
+// The ready answer and the phase answer are not the same question. A
+// CrashLoopBackOff container has phase=Running and Ready=False, and that gap is
+// what lets the view tell "up and working" from "up and dying".
+func podReady(pod *corev1.Pod) bool {
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return true
+	}
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// podDisrupted reports the DisruptionTarget condition, which is how Kubernetes
+// says a pod is being terminated by eviction or preemption rather than by its
+// own process. The condition exists on newer API servers; an older one simply
+// never sets it.
+func podDisrupted(pod *corev1.Pod) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodConditionType("DisruptionTarget") {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// workloadCRDs are the two CRD families a training job is submitted as.
+//
+// Only the CR's terminal phase and its deletion timestamp are read. Discovery
+// already lists the same objects to answer "is it active"; this source answers
+// the different question "how did it end", and it has to keep looking after the
+// job stops being active, because that is exactly the round in which the
+// terminal phase appears.
+var workloadCRDs = []struct {
+	name string
+	gvks []schema.GroupVersionKind
+}{
+	{
+		name: "pytorchjob",
+		gvks: []schema.GroupVersionKind{
+			{Group: "kubeflow.org", Version: "v1alpha1", Kind: "PyTorchJob"},
+			{Group: "kubeflow.org", Version: "v1", Kind: "PyTorchJob"},
+			{Group: "kubeflow.org", Version: "v1beta1", Kind: "PyTorchJob"},
+		},
+	},
+	{
+		name: "rayjob",
+		gvks: []schema.GroupVersionKind{
+			{Group: "ray.io", Version: "v1", Kind: "RayJob"},
+			{Group: "ray.io", Version: "v1alpha1", Kind: "RayJob"},
+		},
+	},
+}
+
+// workloadFacts publishes one fact per terminal workload CR and one per CR
+// being deleted.
+//
+// A missing CRD is not an error: a cluster without Ray simply has no RayJobs,
+// and the pod facts still describe what the job did. The list is best-effort
+// for the same reason: RBAC that omits these CRDs must degrade the reason to
+// "unknown", not disable the lifecycle source.
+func (s *K8sStatusSource) workloadFacts(ctx context.Context, now time.Time) []*event.Event {
+	var out []*event.Event
+	ts := uint64(now.UnixMilli())
+	for _, crd := range workloadCRDs {
+		list, kind, err := s.listWorkloadCRD(ctx, crd.gvks)
+		if err != nil {
+			log.Printf("k8s-status: listing %s: %v (terminal reasons fall back to pods)", crd.name, err)
+			continue
+		}
+		if list == nil {
+			continue
+		}
+		if len(list.Items) >= k8sStatusMaxWorkloads {
+			log.Printf("k8s-status: %s list hit the %d cap; terminal reasons beyond the page are not read",
+				crd.name, k8sStatusMaxWorkloads)
+		}
+		for i := range list.Items {
+			obj := &list.Items[i]
+			sid := strings.TrimSpace(s.cfg.SID(obj.GetLabels()))
+			if sid == "" {
+				// spec.sid is the same fallback discovery uses for a job whose
+				// label was lost at submission time.
+				if v, found, _ := unstructured.NestedString(obj.Object, "spec", "sid"); found {
+					sid = strings.TrimSpace(v)
+				}
+			}
+			if sid == "" {
+				continue
+			}
+			base := func(metric string) *event.Event {
+				return &event.Event{
+					TS: ts, Kind: event.KindProcessState, Source: k8sStatusSource,
+					EntityID: sid, Metric: metric, Namespace: obj.GetNamespace(),
+				}
+			}
+			if terminal := workloadTerminal(kind, obj); terminal != "" {
+				e := base(MetricJobTerminal)
+				e.Value = event.Value{Kind: event.ValueText, Text: terminal}
+				out = append(out, e)
+			}
+			if !obj.GetDeletionTimestamp().IsZero() {
+				e := base(MetricJobDeleting)
+				e.Value = event.Value{Kind: event.ValueNumeric, Numeric: 1}
+				out = append(out, e)
+			}
+		}
+	}
+	return out
+}
+
+// listWorkloadCRD returns the first version of one family the API server
+// serves, with the kind that version uses. A family that is not installed
+// returns (nil, "", nil).
+func (s *K8sStatusSource) listWorkloadCRD(ctx context.Context,
+	gvks []schema.GroupVersionKind) (*unstructured.UnstructuredList, string, error) {
+	var errs []error
+	for _, gvk := range gvks {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+		// Bounded on purpose: see k8sStatusMaxWorkloads. A page is the first
+		// page, not "all of them", and the count is logged below when it hits
+		// the cap.
+		if err := s.client.List(ctx, list, client.Limit(k8sStatusMaxWorkloads)); err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) {
+				continue
+			}
+			errs = append(errs, err)
+			continue
+		}
+		return list, gvk.Kind, nil
+	}
+	if len(errs) > 0 {
+		return nil, "", errors.Join(errs...)
+	}
+	return nil, "", nil
+}
+
+// workloadTerminal maps a CR's own status onto the finish-reason vocabulary.
+// An empty answer means the job is not terminal (or this version does not
+// report it), and the reason then falls back to the pods.
+func workloadTerminal(kind string, obj *unstructured.Unstructured) string {
+	switch kind {
+	case "RayJob":
+		// KubeRay: PENDING / RUNNING / SUCCEEDED / FAILED / STOPPED.
+		v, _, _ := unstructured.NestedString(obj.Object, "status", "jobStatus")
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "succeeded":
+			return "succeeded"
+		case "failed":
+			return "failed"
+		case "stopped":
+			// A user-stopped job is a deliberate teardown, not a crash. The
+			// finish reason calls that deleted; the detail names the CR phase.
+			return "stopped"
+		}
+	case "PyTorchJob":
+		// Kubeflow reports conditions; older versions of this cluster also
+		// write status.phase.
+		for _, want := range []struct{ cond, out string }{
+			{"Succeeded", "succeeded"},
+			{"Failed", "failed"},
+		} {
+			conds, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
+			for _, c := range conds {
+				m, ok := c.(map[string]any)
+				if !ok {
+					continue
+				}
+				typ, _ := m["type"].(string)
+				status, _ := m["status"].(string)
+				if strings.EqualFold(strings.TrimSpace(typ), want.cond) &&
+					strings.EqualFold(strings.TrimSpace(status), "True") {
+					return want.out
+				}
+			}
+		}
+		for _, p := range [][]string{
+			{"status", "phase"},
+			{"status", "state"},
+		} {
+			v, found, _ := unstructured.NestedString(obj.Object, p...)
+			if !found {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "succeeded", "success", "completed":
+				return "succeeded"
+			case "failed", "error":
+				return "failed"
+			}
+		}
+	}
+	return ""
 }
 
 // statusEventPod resolves an Event's involved object to one in-scope pod. UID
