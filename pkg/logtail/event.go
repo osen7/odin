@@ -90,12 +90,27 @@ type LineContext struct {
 	// Source is Event.Source. Empty means SourceName.
 	Source string
 
-	// NodeID, PodName, PodUID and PID are optional correlation fields; a caller
-	// that does not know them leaves them zero and the events are unchanged.
+	// NodeID, PodName and PodUID are optional correlation fields; a caller that
+	// does not know them leaves them zero and the events are unchanged.
 	NodeID  string
 	PodName string
 	PodUID  string
-	PID     uint32
+
+	// HostPID is the pid, in the host's pid namespace, of the process the line
+	// was read from: the one whose descriptor, working directory or cgroup named
+	// the file it is in (see Source.HostPID). It is the pid the eBPF, procfs and
+	// rank facts carry, so it is what lets a consumer join a log fact to them.
+	//
+	// It is never the pid the line prints. A container has its own pid
+	// namespace, so "(Trainer pid=1470)" names a process the host's /proc does
+	// not have, and every pod has its own 1470: putting that number here would
+	// attribute the fact to an unrelated same-numbered process, or to another
+	// pod's, and nothing would fail. The printed pid belongs to the sequence key
+	// (see ParseLine), where the entity scopes it.
+	//
+	// Zero means "no process": the Elasticsearch reader has only a document and
+	// cannot prove a host pid, so it leaves this zero rather than guessing.
+	HostPID uint32
 }
 
 // event builds one numeric event from this context.
@@ -114,7 +129,7 @@ func (c LineContext) event(metric string, value float64) *event.Event {
 		NodeID:   c.NodeID,
 		PodName:  c.PodName,
 		PodUID:   c.PodUID,
-		PID:      c.PID,
+		PID:      c.HostPID,
 		Value:    event.Value{Kind: event.ValueNumeric, Numeric: value},
 	}
 }

@@ -124,6 +124,12 @@ type Parser interface {
 // process identity it is the parser's name, which merges the sequences of a job
 // into one. A caller that needs a finer split must get it from the line itself.
 //
+// The pid in seq is the one the line printed, which is the container's and not
+// the host's. That makes seq unique only within one entity: every pod has its
+// own pid 1470, and two pods on one node can print the same role/ip/pid. A
+// caller must key state by entity+seq, never by seq alone, and must never put
+// this pid on an event (see LineContext.HostPID).
+//
 // The order matters and is not arbitrary:
 //
 //   - rollout first, because [RolloutServerStatus] is an explicit marker and the
@@ -203,6 +209,8 @@ func parseVerl(line string) (StepLine, string, bool) {
 	if !ok {
 		return StepLine{}, "", false
 	}
+	// The pid here is the line's, not the host's. It separates two ranks of one
+	// entity; the entity prefix the caller adds separates two pods.
 	seq := fmt.Sprintf("%s/%s/%d", s.Role, s.IP, s.PID)
 	if !s.IsTrainer() {
 		return StepLine{}, seq, false

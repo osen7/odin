@@ -513,6 +513,18 @@ func TestStepSeriesKey(t *testing.T) {
 			want: "sid-a",
 		},
 		{
+			// logpipe may learn a pid later -- a document can carry one. Its
+			// grouping must not change when it does, or every sid series that
+			// exists today would split in two the day it arrives.
+			name: "logpipe keeps the sid when it carries a pid",
+			e: func() *event.Event {
+				e := stepTimeEvent(1, "sid-a", 100)
+				e.PID = 1470
+				return e
+			}(),
+			want: "sid-a",
+		},
+		{
 			name: "logtail keys the job and the process",
 			e:    stepTimeLogtailEvent(1, "uid-a", "pod-a", 42, 100),
 			want: "uid-a/pid-42",

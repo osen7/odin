@@ -241,7 +241,7 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 	perJob := make(map[string]int, 8)
 	kept := make([]logtail.Source, 0, len(sources))
 	for _, s := range sources {
-		t, ok := byPID[s.PID]
+		t, ok := byPID[s.HostPID]
 		if !ok {
 			continue
 		}
@@ -284,7 +284,7 @@ func (l *logTail) collect(ts uint64, targets []tailTarget) ([]*event.Event, tail
 			}
 			moved++
 			budget -= int(l.tailer.Stats().Bytes - before)
-			l.consume(ts, byPID[s.PID], lines, &out)
+			l.consume(ts, byPID[s.HostPID], lines, &out)
 		}
 		if moved == 0 {
 			break
@@ -367,7 +367,9 @@ func (l *logTail) consume(ts uint64, t tailTarget, lines []string, out *[]*event
 		}
 		// The sequence key is the entity plus whatever identity the line carries:
 		// one job prints several sequences, and two trainers reporting step 238
-		// are two events, not one.
+		// are two events, not one. The entity prefix is load-bearing: the pid in
+		// seq is the container's, so two pods on this node can print the same
+		// role/ip/pid, and the bare seq would merge their step series.
 		marker := steplog.Marker{Step: sl.Step, Process: t.entity + "/" + seq}
 		*out = append(*out, logtail.StepEvents(ctx, marker, l.builder)...)
 		*out = append(*out, logtail.TokenEvents(ctx, sl.Tokens)...)
@@ -439,7 +441,11 @@ func (l *logTail) lineContext(ts uint64, t tailTarget) logtail.LineContext {
 		NodeID:   l.node,
 		PodName:  t.binding.PodName,
 		PodUID:   t.binding.PodUID,
-		PID:      t.binding.PID,
+		// The host pid of the process whose file this is: t.binding came from
+		// scanning the host's /proc. The pid printed in the line is the
+		// container's, which resolves nowhere on this node and is the same
+		// number in every pod; see logtail.LineContext.HostPID.
+		HostPID: t.binding.PID,
 	}
 }
 

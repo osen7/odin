@@ -1,6 +1,8 @@
 package logtail
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/osen7/odin/pkg/event"
@@ -136,4 +138,114 @@ func findMetric(events []*event.Event, metric string) (*event.Event, bool) {
 		}
 	}
 	return nil, false
+}
+
+// TestEventsCarryTheHostPIDNotThePrintedPID: a container has its own pid
+// namespace, so "(Trainer pid=1470)" names a process the host's /proc does not
+// have, and every pod has its own 1470. The caller passes the host pid of the
+// process whose file it read, and every event derived from the line must carry
+// that one. The printed pid stays in the sequence key, which is the only thing
+// it is good for.
+func TestEventsCarryTheHostPIDNotThePrintedPID(t *testing.T) {
+	const (
+		hostPID      = 1832070
+		containerPID = 1470
+	)
+	line := fmt.Sprintf("(FullyAsyncTrainer pid=%d, ip=10.118.60.87) step:238 - "+
+		"training/global_step:238.0 - global_seqlen/mean:64.0 - "+
+		"actor/loss:1.5 - actor/grad_norm:0.2", containerPID)
+	sl, seq, ok := ParseLine(line)
+	if !ok {
+		t.Fatalf("ParseLine(%q) did not recognise a verl trainer line", line)
+	}
+	if !strings.HasSuffix(seq, fmt.Sprintf("/%d", containerPID)) {
+		t.Errorf("seq = %q, want the printed pid in it: the sequence key is the only place it is used", seq)
+	}
+
+	first := LineContext{TS: 1_000, EntityID: "train-0", HostPID: hostPID}
+	second := first
+	second.TS = 7_000
+	marker := steplog.Marker{Step: sl.Step, Process: "train-0/" + seq}
+	b := steplog.NewBuilder()
+	var got []*event.Event
+	// The first marker only anchors the sequence; the second produces the step.
+	got = append(got, StepEvents(first, marker, b)...)
+	marker.Step++
+	got = append(got, StepEvents(second, marker, b)...)
+	got = append(got, TokenEvents(first, sl.Tokens)...)
+	got = append(got, TrainMetricEvents(first, sl.Train)...)
+	got = append(got, MetricEvents(first, line)...)
+	got = append(got, RolloutEvents(first, &RolloutStatus{Sample: 3, ElapsedS: 42})...)
+	got = append(got, StepIndexEvent(first, 238, 1_000)...)
+	for _, metric := range []string{
+		stepmark.MetricStepDuration,
+		MetricStepTokens,
+		MetricRolloutSample,
+		MetricStepIndex,
+	} {
+		if _, ok := findMetric(got, metric); !ok {
+			t.Fatalf("no %s event: got %d events from the line", metric, len(got))
+		}
+	}
+	for _, e := range got {
+		if e.PID != hostPID {
+			t.Errorf("%s pid = %d, want the host pid %d", e.Metric, e.PID, hostPID)
+		}
+		if e.PID == containerPID {
+			t.Errorf("%s pid = %d: the pid the line printed became the fact's pid", e.Metric, containerPID)
+		}
+	}
+}
+
+// TestSequenceKeyIsScopedByTheEntity: the sequence key is stable for one
+// printing process, and it is the same string in every pod whose process prints
+// that role/ip/pid -- because the pid is the container's. Keying by entity+seq
+// keeps the two pods' step series apart; the bare key merges them and drops one
+// of every pair of steps.
+func TestSequenceKeyIsScopedByTheEntity(t *testing.T) {
+	const line = "(FullyAsyncTrainer pid=1470, ip=10.118.60.87) step:1 - " +
+		"training/global_step:1.0 - actor/loss:1.0"
+	_, seq, ok := ParseLine(line)
+	if !ok {
+		t.Fatal("ParseLine did not recognise the line")
+	}
+	if _, again, _ := ParseLine(line); again != seq {
+		t.Fatalf("seq = %q then %q; one printed identity must be one stable key", seq, again)
+	}
+
+	add := func(b *steplog.Builder, key string, step int, ts uint64) int {
+		marker := steplog.Marker{Step: step, Process: key}
+		return len(StepEvents(LineContext{TS: ts, EntityID: "e"}, marker, b))
+	}
+
+	// Entity-scoped, which is what the agent and the ES reader both build.
+	scoped := steplog.NewBuilder()
+	for _, entity := range []string{"train-a", "train-b"} {
+		add(scoped, entity+"/"+seq, 1, 1_000)
+	}
+	durations := 0
+	for _, entity := range []string{"train-a", "train-b"} {
+		durations += add(scoped, entity+"/"+seq, 2, 3_000)
+	}
+	if durations != 2 {
+		t.Errorf("entity-scoped durations = %d, want 2: two pods printed one identity", durations)
+	}
+	for _, st := range scoped.Stats() {
+		if st.Dropped != 0 {
+			t.Errorf("entity-scoped series %q dropped %d markers", st.Process, st.Dropped)
+		}
+	}
+
+	// The bare key: the hazard the entity prefix exists for.
+	merged := steplog.NewBuilder()
+	for i := 0; i < 2; i++ {
+		add(merged, seq, 1, 1_000)
+	}
+	durations = 0
+	for i := 0; i < 2; i++ {
+		durations += add(merged, seq, 2, 3_000)
+	}
+	if durations != 1 {
+		t.Errorf("bare-key durations = %d, want 1: one identity without its entity is one series", durations)
+	}
 }

@@ -111,7 +111,13 @@ type Event struct {
 	PodName   string `json:"pod,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	JobID     string `json:"job_id,omitempty"` // legacy, for non-k8s sources
-	PID       uint32 `json:"pid,omitempty"`
+	// PID is the process the fact is about, in the host's pid namespace. It is
+	// the join key to the procfs, eBPF and rank facts of the same node, so a
+	// collector must put the pid the kernel sees here, never a pid printed
+	// inside a container: those do not resolve under /proc and repeat across
+	// pods. Zero means no process -- a node-level quantity, or a collector that
+	// could not prove one -- not a process whose pid is zero.
+	PID uint32 `json:"pid,omitempty"`
 
 	// PodUID is the join key between a process and a pod.
 	//

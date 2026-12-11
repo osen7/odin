@@ -139,8 +139,8 @@ func TestDiscoverDescriptors(t *testing.T) {
 	if got == nil {
 		t.Fatalf("the container path %q was not discovered; got %v", workerPath, paths(sources))
 	}
-	if got.PID != 42 {
-		t.Errorf("PID = %d, want 42", got.PID)
+	if got.HostPID != 42 {
+		t.Errorf("HostPID = %d, want 42", got.HostPID)
 	}
 	if got.Inode == 0 {
 		t.Error("Inode = 0, want the file's inode")
@@ -261,8 +261,8 @@ func TestDiscoverDedupesInode(t *testing.T) {
 	if len(sources) != 1 {
 		t.Fatalf("got %d sources (%v), want one: the two paths are one file", len(sources), paths(sources))
 	}
-	if sources[0].PID != 21 {
-		t.Errorf("PID = %d, want the first process that named it (21)", sources[0].PID)
+	if sources[0].HostPID != 21 {
+		t.Errorf("HostPID = %d, want the first process that named it (21)", sources[0].HostPID)
 	}
 }
 
