@@ -15,6 +15,7 @@
 - [ARCHITECTURE.md](ARCHITECTURE.md) - 系统架构与数据流
 - [IMPLEMENTATION.md](IMPLEMENTATION.md) - 底层实现细节：每个决定背后的反例
 - [CALIBRATION.md](CALIBRATION.md) - 阈值与判据的实测依据
+- [ARCH_AUDIT.md](ARCH_AUDIT.md) - 架构与冗余审计：死包、重复实现、过时资产
 - [CONFIG.md](CONFIG.md) - 集群约定配置：换集群要改哪几行
 - [WORKSPACE_ARCHITECTURE.md](WORKSPACE_ARCHITECTURE.md) - workspace 边界与职责
 - [RULES_ENGINE.md](RULES_ENGINE.md) - 规则格式与匹配机制
