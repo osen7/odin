@@ -39,7 +39,9 @@ type jobProbe struct {
 	SID       string        `json:"sid"`
 	User      *string       `json:"user"`
 	Type      *string       `json:"type"`
-	State     stateProbe    `json:"state"`
+	Activity  string        `json:"activity"`
+	Health    string        `json:"health"`
+	Reasons   []string      `json:"reasons"`
 	Coverage  coverageProbe `json:"coverage"`
 	Ranks     ranksProbe    `json:"ranks"`
 	Devices   devicesProbe  `json:"devices"`
@@ -48,11 +50,6 @@ type jobProbe struct {
 	Net       netProbe      `json:"net"`
 	Incidents []string      `json:"incidents"`
 	Notes     []string      `json:"notes"`
-}
-
-type stateProbe struct {
-	Value  string  `json:"value"`
-	Reason *string `json:"reason"`
 }
 
 type coverageProbe struct {
@@ -119,10 +116,11 @@ func fullView() insight.View {
 		Nodes:    []string{"node-a"},
 	}
 	return insight.View{
-		SID:         "job-1234",
-		Namespace:   "training",
-		State:       "running",
-		StateReason: "cards_busy",
+		SID:       "job-1234",
+		Namespace: "training",
+		Activity:  "computing",
+		Health:    "degraded",
+		Reasons:   []string{"gpu_straggler"},
 		Spec: v1alpha1.JobInsightSpec{
 			SID:              "job-1234",
 			User:             "alice",
@@ -141,7 +139,8 @@ func fullView() insight.View {
 			GPUUtilP99:       1.0,
 			TCPRetrans:       22,
 			TCPRetransMax10s: 3,
-			State:            "running",
+			Activity:         "computing",
+			Health:           "degraded",
 			Notes:            []string{"fabric: 1 signal on 1 of 2 node(s)"},
 		},
 		Pods:           4,
@@ -201,8 +200,11 @@ func TestJobsAPISchemaIsLocked(t *testing.T) {
 	if job.Type == nil || *job.Type != "RayJob" {
 		t.Errorf("type = %v, want RayJob", job.Type)
 	}
-	if job.State.Value != "running" || job.State.Reason == nil || *job.State.Reason != "cards_busy" {
-		t.Errorf("state = %+v, want running/cards_busy", job.State)
+	if job.Activity != "computing" || job.Health != "degraded" {
+		t.Errorf("activity/health = %q/%q, want computing/degraded", job.Activity, job.Health)
+	}
+	if len(job.Reasons) != 1 || job.Reasons[0] != "gpu_straggler" {
+		t.Errorf("reasons = %v, want [gpu_straggler]", job.Reasons)
 	}
 	if job.Coverage.Pods != 4 || job.Coverage.Nodes != 2 {
 		t.Errorf("coverage = %+v, want 4 pods on 2 nodes", job.Coverage)
@@ -287,13 +289,14 @@ func TestJobsAPIReadsVerdictThenCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	state := strings.Index(string(body), `"state"`)
+	activity := strings.Index(string(body), `"activity"`)
+	health := strings.Index(string(body), `"health"`)
 	coverage := strings.Index(string(body), `"coverage"`)
-	if state < 0 || coverage < 0 {
-		t.Fatalf("document is missing state or coverage: %s", body)
+	if activity < 0 || health < 0 || coverage < 0 {
+		t.Fatalf("document is missing activity/health/coverage: %s", body)
 	}
-	if state > coverage {
-		t.Errorf("coverage comes before state: %s", body)
+	if activity > coverage || health > coverage {
+		t.Errorf("coverage comes before the verdict: %s", body)
 	}
 }
 
@@ -317,8 +320,8 @@ func TestJobsAPINullMeansNotMeasured(t *testing.T) {
 	// spells "not measured" as -1 for the numeric fields, which is the whole
 	// reason the fields are not plain zeroes; this fixture carries the
 	// sentinels a real round would produce.
-	v := insight.View{SID: "sid-a", State: "unknown", Spec: v1alpha1.JobInsightSpec{
-		SID: "sid-a", State: "unknown",
+	v := insight.View{SID: "sid-a", Activity: "unknown", Health: "unknown", Spec: v1alpha1.JobInsightSpec{
+		SID: "sid-a", Activity: "unknown", Health: "unknown",
 		StepLast:      -1,
 		TrainWallMS:   -1,
 		WPS:           -1,
@@ -341,7 +344,6 @@ func TestJobsAPINullMeansNotMeasured(t *testing.T) {
 
 	for _, path := range []string{
 		"user", "type",
-		"state.reason",
 		"ranks.expected", "ranks.expected_source",
 		"devices.count", "devices.util_p50", "devices.util_p99",
 		"progress.step", "progress.step_total", "progress.wall_ms", "progress.wps",

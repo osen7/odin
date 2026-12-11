@@ -66,9 +66,11 @@ func TestRunDetectionWritesJobInsight(t *testing.T) {
 	if obj.Status.Phase != "Active" {
 		t.Errorf("phase = %q, want Active", obj.Status.Phase)
 	}
-	// No step, no config: the view must say so rather than look healthy.
-	if obj.Spec.State != "unknown" {
-		t.Errorf("state = %q, want unknown (notes: %v)", obj.Spec.State, obj.Spec.Notes)
+	// No step, no config, no pods: the view must say so rather than look
+	// healthy. Both dimensions are unknown, and neither claims ok.
+	if obj.Spec.Activity != "unknown" || obj.Spec.Health != "unknown" {
+		t.Errorf("activity/health = %q/%q, want unknown/unknown (notes: %v)",
+			obj.Spec.Activity, obj.Spec.Health, obj.Spec.Notes)
 	}
 	if obj.Status.LastUpdate.IsZero() {
 		t.Error("lastUpdate is zero")
@@ -99,7 +101,8 @@ func TestFinishedJobClosesItsIncidentsAndNotNodeIncidents(t *testing.T) {
 	jobKey := types.NamespacedName{Namespace: jobNS, Name: objInsightName(sid)}
 	insightObj := &v1alpha1.JobInsight{}
 	insightObj.Namespace, insightObj.Name = jobKey.Namespace, jobKey.Name
-	insightObj.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: jobNS, State: "running"}
+	insightObj.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: jobNS,
+		Activity: "computing", Health: "ok"}
 	if err := k8s.Create(ctx, insightObj); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +165,7 @@ func TestFinishedJobClosesItsIncidentsAndNotNodeIncidents(t *testing.T) {
 	if got.Status.ResolvedAt == nil {
 		t.Error("resolved incident has no resolvedAt")
 	}
-	if want := "job finished: no facts for 3 rounds"; got.Status.ResolveReason != want {
+	if want := "job ended: unknown"; got.Status.ResolveReason != want {
 		t.Errorf("resolveReason = %q, want %q", got.Status.ResolveReason, want)
 	}
 	jobResolvedAt, jobRV := got.Status.ResolvedAt, got.ResourceVersion
@@ -212,7 +215,8 @@ func TestRestartedHubClosesAdoptedFinishedJob(t *testing.T) {
 	const jobNS = "train"
 	finished := &v1alpha1.JobInsight{}
 	finished.Namespace, finished.Name = jobNS, objInsightName(sid)
-	finished.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: jobNS, State: "finished"}
+	finished.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: jobNS,
+		Activity: "ended", Health: "unknown"}
 	if err := k8s.Create(ctx, finished); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +269,7 @@ func TestRestartedHubClosesAdoptedFinishedJob(t *testing.T) {
 	if got.Status.Phase != "Resolved" {
 		t.Fatalf("adopted job's incident phase = %q, want Resolved", got.Status.Phase)
 	}
-	if want := "job finished: no facts for 3 rounds (adopted from a previous process)"; got.Status.ResolveReason != want {
+	if want := "job ended: unknown"; got.Status.ResolveReason != want {
 		t.Errorf("resolveReason = %q, want %q", got.Status.ResolveReason, want)
 	}
 	if err := k8s.Get(ctx, types.NamespacedName{Namespace: jobNS, Name: finished.Name}, finished); err != nil {

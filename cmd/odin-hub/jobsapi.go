@@ -11,9 +11,12 @@ package main
 // computed, and a field with no measurement is null with a witness list beside
 // it saying who could have measured it.
 //
-// Schema odin/v1 is additive-only. A rename is a version bump, and the test
-// beside this file is what enforces it: it decodes the document into a fixed
+// Schema odin/v1: the test beside this file decodes the document into a fixed
 // struct and asserts every field, so a renamed JSON tag goes zero and fails.
+// It broke once, on purpose: the single "state" verdict became the orthogonal
+// "activity" and "health" pair plus "reasons", because one enum could not say
+// "computing and broken" without inventing a word. Debug period, no
+// compatibility shim: a consumer that wants the old field is reading a lie.
 //
 // The endpoint is read-only and unauthenticated: it exposes numbers about
 // training jobs to anything that can reach the pod, which is why the Deployment
@@ -62,10 +65,20 @@ type jobsResponse struct {
 // because a zero is a measurement: 0 retransmits, 0% utilisation, a step total
 // of 0. The coverage block says who could have measured it.
 type jobView struct {
-	SID      string       `json:"sid"`
-	User     *string      `json:"user"`
-	Type     *string      `json:"type"`
-	State    stateView    `json:"state"`
+	SID  string  `json:"sid"`
+	User *string `json:"user"`
+	Type *string `json:"type"`
+	// Activity is what the job is doing, from cluster-wide signals only:
+	// computing / waiting / idle / ended / unknown.
+	Activity string `json:"activity"`
+
+	// Health is whether anything is known to be wrong: ok / degraded /
+	// failed / unknown.
+	Health string `json:"health"`
+
+	// Reasons are the tokens behind a non-ok Health, sorted. Empty when ok or
+	// unknown, because there is nothing to name.
+	Reasons  []string     `json:"reasons"`
 	Coverage coverageView `json:"coverage"`
 	Ranks    ranksView    `json:"ranks"`
 	Devices  devicesView  `json:"devices"`
@@ -79,18 +92,6 @@ type jobView struct {
 	// Notes are the view's own explanations of what is missing and why. They
 	// are the prose half of every null above.
 	Notes []string `json:"notes"`
-}
-
-// stateView is the verdict and the rule that produced it.
-type stateView struct {
-	// Value is one of running/waiting/idle/degraded/stalled/failed/unknown/
-	// pending/finished.
-	Value string `json:"value"`
-
-	// Reason is the token naming the rule that decided Value -- cards_busy,
-	// scene_failed, rank_gap, ... -- or null when no rule fired. See
-	// docs/METRICS.md for the closed list.
-	Reason *string `json:"reason"`
 }
 
 // coverageView is who could have answered questions about this job.
@@ -284,13 +285,12 @@ func jobsResponseOf(snap insight.Snapshot) jobsResponse {
 // measured zero stays zero.
 func jobViewOf(v insight.View) jobView {
 	return jobView{
-		SID:  v.SID,
-		User: nullIfEmpty(v.Spec.User),
-		Type: jobTypeJSON(v.Spec.JobType),
-		State: stateView{
-			Value:  v.Spec.State,
-			Reason: nullIfEmpty(v.StateReason),
-		},
+		SID:      v.SID,
+		User:     nullIfEmpty(v.Spec.User),
+		Type:     jobTypeJSON(v.Spec.JobType),
+		Activity: v.Activity,
+		Health:   v.Health,
+		Reasons:  nonNil(v.Reasons),
 		Coverage: coverageView{
 			Pods:      v.Pods,
 			Nodes:     len(v.Spec.Nodes),

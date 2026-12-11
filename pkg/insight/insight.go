@@ -56,9 +56,9 @@ import (
 )
 
 // Object lifecycle phases. They are written to .status.phase and describe the
-// object, not the job: a job that ended gets phase=Finished and state=finished,
-// so a finished job is never read as "healthy" or as still running. Its numbers
-// stay in the frozen spec; status.finishReason records whether it failed.
+// object, not the job: a job that ended gets phase=Finished and
+// activity=ended, so an ended job is never read as still running. Its numbers
+// stay in the frozen spec; status.finishReason records how it ended.
 const (
 	phaseActive   = "Active"
 	phaseFinished = "Finished"
@@ -178,8 +178,15 @@ func (o Options) withDefaults() Options {
 type View struct {
 	SID       string
 	Namespace string
-	State     string
-	Spec      v1alpha1.JobInsightSpec
+
+	// Activity and Health are the two orthogonal verdicts: what the job is
+	// doing, and whether anything is known to be wrong. Reasons lists the
+	// tokens behind a degraded/failed Health.
+	Activity string
+	Health   string
+	Reasons  []string
+
+	Spec v1alpha1.JobInsightSpec
 
 	// Ranks, Step, Util, Low, Fetch, Net and Stuck are the printer-column
 	// renderings of Spec.
@@ -191,11 +198,6 @@ type View struct {
 	Net   string
 	Stuck string
 	Wall  string
-
-	// StateReason names the rule that decided State, as a token from the
-	// closed vocabulary below. It is empty when no rule fired, which is a
-	// diagnostic in itself.
-	StateReason string
 
 	// Pods is how many of the job's pods this round attributed to it.
 	Pods int
@@ -249,11 +251,18 @@ type Ref struct {
 	Name      string
 	Missing   int
 
-	// Reason is why the object is finished: "failed" when the job's last
-	// observed round carried a job_failed scene, otherwise "no facts for N
-	// rounds". It is written to status.finishReason so a reader can tell a
-	// job that died from one that merely stopped being watched.
+	// Health is the last observed health verdict, carried so the finish patch
+	// can write a complete spec: activity and health are required, and an old
+	// object adopted without them must still be finishable.
+	Health string
+
+	// Reason is why the object is finished: one token from the finish-reason
+	// vocabulary (succeeded / failed / oom-killed / preempted / deleted /
+	// unknown). It is written to status.finishReason so a reader can tell a
+	// job that died from one that merely stopped being watched. Detail is the
+	// evidence sentence behind it.
 	Reason string
+	Detail string
 
 	// FinishedAt is when the job was declared over, not when the object was
 	// last written. The retention window is measured from it.
@@ -301,7 +310,7 @@ type Round struct {
 	Views []View
 
 	// Finished are jobs that have now been missing long enough to declare
-	// over; their objects keep their last view (with state frozen to finished)
+	// over; their objects keep their last view (with activity frozen to ended)
 	// and get phase=Finished plus the finish time and reason.
 	Finished []Ref
 
@@ -341,6 +350,12 @@ type Aggregator struct {
 
 	// rounds counts Observe calls, for diagnostics.
 	rounds uint64
+
+	// purged remembers the sids whose JobInsight was deleted after retention.
+	// A terminal workload CR can outlive its object by days, and without this
+	// the next round would recreate the object from the same facts: finish,
+	// purge, recreate, forever.
+	purged map[string]uint64
 }
 
 // jobState is the little that must survive a round.
@@ -362,11 +377,13 @@ type jobState struct {
 	// measured from this value rather than from the last write.
 	finishedAt time.Time
 	// finishReason is written with the finish, and kept so a repair after a
-	// restart writes the same words.
+	// restart writes the same words. finishDetail is the evidence sentence
+	// behind it.
 	finishReason string
+	finishDetail string
 	// finishedAnnounced is true once the finish patch has been emitted. An
-	// object adopted from a previous process that already carries the finished
-	// state starts announced, so a restart does not rewrite every old object.
+	// object adopted from a previous process that already carries Finished
+	// starts announced, so a restart does not rewrite every old object.
 	finishedAnnounced bool
 	// closeAnnounced is true once the finish's incident cleanup has been
 	// emitted. It is separate from finishedAnnounced because the two writes
@@ -374,11 +391,23 @@ type jobState struct {
 	// may still have open incidents, and a failed incident close must be
 	// retried without rewriting the object.
 	closeAnnounced bool
-	// lastFailed is true when the job's most recently observed round carried a
-	// job_failed scene. It is the evidence the finish reason is taken from:
-	// by the time the job has been absent three rounds there is no scene left
-	// to read.
-	lastFailed bool
+	// lastHealth is the last observed health verdict. The finish patch writes
+	// it back because health is required, and an object adopted from a version
+	// before the field existed has none.
+	lastHealth string
+	// lastEnd is the terminal signal the most recently observed round left
+	// behind. It is overwritten every round, including with an empty answer:
+	// an OOM that happened ten hours before the job disappeared is not evidence
+	// of how it ended.
+	lastEnd endEvidence
+	// crashLoop counts consecutive observed rounds with a pod in
+	// CrashLoopBackOff. Three rounds makes the job failed; see crashLoopRounds.
+	crashLoop int
+	// endedRounds counts consecutive observed rounds whose activity is ended.
+	// A workload is over once this reaches FinishAfterRounds even if its CR
+	// lingers, which is what gives the object a finish reason and starts the
+	// retention clock.
+	endedRounds int
 	// purgePending is true once the retention window has expired and the
 	// object's deletion has been asked for. The state is kept until the
 	// reconciler confirms the delete, so a failed API call is retried by the
@@ -435,7 +464,11 @@ type jobState struct {
 
 // New returns an aggregator. opt's zero fields take their defaults.
 func New(opt Options) *Aggregator {
-	return &Aggregator{opt: opt.withDefaults(), jobs: make(map[string]*jobState)}
+	return &Aggregator{
+		opt:    opt.withDefaults(),
+		jobs:   make(map[string]*jobState),
+		purged: make(map[string]uint64),
+	}
 }
 
 // Adopt seeds the per-sid state from an object a previous process left behind.
@@ -443,8 +476,9 @@ func New(opt Options) *Aggregator {
 // Without it a restarted hub does not know that the object exists, so it cannot
 // finish or delete it when the job ends, and every restart leaves one orphan per
 // job that has already finished.
-func (a *Aggregator) Adopt(sid, namespace, name, phase, state string,
-	lastUpdate, finishedAt time.Time, spec v1alpha1.JobInsightSpec) {
+func (a *Aggregator) Adopt(sid, namespace, name, phase string,
+	lastUpdate, finishedAt time.Time, spec v1alpha1.JobInsightSpec,
+	finishReason, finishDetail string) {
 	if sid == "" || name == "" {
 		return
 	}
@@ -492,19 +526,25 @@ func (a *Aggregator) Adopt(sid, namespace, name, phase, state string,
 	}
 	// An object a previous process already finished is adopted as finished:
 	// the job is gone, and this process must age it out rather than forget it.
-	// The repair case is an old object whose state still reads running or
-	// idle; it is announced as not announced so the next round writes
-	// state=finished once and then freezes it.
+	// The finish patch is already on the object, so it is announced; an old
+	// object written before this vocabulary is not repaired either --
+	// the retention window removes it, and rewriting old objects is not this
+	// process's job.
 	st.finished = true
 	st.finishedAt = finishedAt
-	st.lastFailed = state == stateFailed
-	st.finishReason = a.finishReason(st.lastFailed)
-	if !st.lastFailed {
-		// The exact number of missing rounds happened in a previous process
-		// and is not knowable here; saying so is better than inventing one.
-		st.finishReason += " (adopted from a previous process)"
+	st.lastHealth = spec.Health
+	if st.lastHealth == "" {
+		st.lastHealth = healthUnknown
 	}
-	st.finishedAnnounced = state == stateFinished && !finishedAt.IsZero()
+	st.finishReason = validFinishReason(finishReason)
+	st.finishDetail = finishDetail
+	if st.finishReason == "" {
+		// The previous process wrote a reason this version does not know (for
+		// example the old "no facts for N rounds"). Saying unknown is honest;
+		// inventing a terminal signal would not be.
+		st.finishReason = reasonUnknown
+	}
+	st.finishedAnnounced = phase == phaseFinished && !finishedAt.IsZero()
 	// Even an object that is already fully finished gets one incident close on
 	// this process's first round. The previous process may have died between
 	// writing the finish and closing them, and the object itself cannot record
@@ -535,7 +575,30 @@ func (a *Aggregator) RetryClose(sid string) {
 // this is called the purge stays pending, so a failed delete is retried by the
 // next round instead of orphaning the object.
 func (a *Aggregator) ConfirmPurged(sid string) {
+	a.purged[sid] = a.rounds
+	// Bounded like jobs: a cluster running for years must not accumulate one
+	// string per job ever purged.
+	for len(a.purged) >= a.opt.MaxJobs {
+		oldestSID, oldestRound := "", ^uint64(0)
+		for s, r := range a.purged {
+			if r < oldestRound {
+				oldestSID, oldestRound = s, r
+			}
+		}
+		if oldestSID == "" {
+			break
+		}
+		delete(a.purged, oldestSID)
+	}
 	delete(a.jobs, sid)
+}
+
+// purgedAlready reports a sid whose object was purged. The job is still
+// producing facts -- a terminal CR can linger -- and recreating the object
+// would undo the retention.
+func (a *Aggregator) purgedAlready(sid string) bool {
+	_, ok := a.purged[sid]
+	return ok
 }
 
 // stateFor returns the sid's state, creating it and evicting if at the bound.
@@ -599,7 +662,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	for sid, f := range facts {
 		// A sid with no DNS-1123 form cannot be an object name, and inventing
 		// one would file two jobs under the same key.
-		if !f.active() || objName(sid) == "" {
+		if !f.active() || objName(sid) == "" || a.purgedAlready(sid) {
 			continue
 		}
 		sids = append(sids, sid)
@@ -613,6 +676,19 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 	for _, sid := range sids {
 		f := facts[sid]
 		st := a.stateFor(sid)
+		if st.finished {
+			// The object is already frozen. A terminal CR can keep publishing
+			// facts for days; while the job still reads ended, leave the
+			// object alone rather than rewriting it Active every round.
+			// Anything else is a new life and reactivates it.
+			if a.activityFor(f, topo) == activityEnded {
+				st.lastEnd = f.endEvidence()
+				st.missing = 0
+				seen[sid] = struct{}{}
+				continue
+			}
+			st.resetFinish()
+		}
 		st.observe(f)
 
 		v := a.view(f, st, topo, bySID[sid], scenes, ioUnattributed, now)
@@ -621,68 +697,115 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		// real observation of each identity field is recorded inside view(),
 		// at the point where that field is computed.
 		st.lastActive = now
-		// The finish reason is taken from this round, while the scene is still
-		// here. When the job has been absent long enough to be declared over,
-		// no detector is producing a scene for it any more.
-		st.lastFailed = hasJobFailedScene(bySID[sid])
+		// The ending evidence is taken from this round, while the pods and the
+		// CR are still here. When the job has been absent long enough to be
+		// declared over, no fact about it is left to read.
+		st.lastEnd = f.endEvidence()
+		st.lastHealth = v.Health
+		if v.Activity == activityEnded {
+			st.endedRounds++
+		} else {
+			st.endedRounds = 0
+		}
 		seen[sid] = struct{}{}
 	}
 
 	round.Authoritative = a.absenceIsAuthoritative(facts)
 
-	// Age everything that was not in this round. Iterating the state map and
-	// deleting from it is safe in Go; the deletion is the purge decision, and
-	// it is recorded before the delete.
-	for sid, st := range a.jobs {
+	// A terminal CR phase or a deletion timestamp often arrives in the round
+	// after discovery has stopped calling the job active -- the CR is terminal
+	// precisely because the job is over. Record that evidence before absence
+	// is aged, or the finish would report unknown for a job whose own CR said
+	// Failed.
+	for sid, f := range facts {
 		if _, ok := seen[sid]; ok {
-			st.missing = 0
-			st.finished = false
 			continue
 		}
+		ev := f.endEvidence()
+		if ev.reason == "" {
+			continue
+		}
+		if st := a.jobs[sid]; st != nil {
+			st.lastEnd = ev
+		}
+	}
+
+	// Age every job: the ones that were absent and the ones that were seen.
+	// A job whose activity has been ended for FinishAfterRounds rounds is over
+	// even if its terminal CR keeps publishing facts -- that is what gives the
+	// object a finish reason and starts the retention clock.
+	//
+	// Iterating the state map and deleting from it is safe in Go; the deletion
+	// is the purge decision, and it is recorded before the delete.
+	for sid, st := range a.jobs {
+		_, present := seen[sid]
 		// An object adopted already-Finished is a fact recorded before this
 		// round, so closing its incidents does not depend on trusting this
 		// round's absence. Do it before the authority check, or a restart that
 		// begins with a blind round would leave them open until discovery
-		// recovers. A job that finishes in this round is handled below, after
-		// the finish that makes it true.
+		// recovers.
 		if st.finished && !st.closeAnnounced {
 			round.Close = append(round.Close, Ref{
 				SID: sid, Namespace: st.namespace, Name: st.name,
-				Reason: st.finishReason, FinishedAt: st.finishedAt,
+				Reason: st.finishReason, Detail: st.finishDetail, FinishedAt: st.finishedAt,
 			})
 			st.closeAnnounced = true
 		}
-		if !round.Authoritative {
-			continue
+
+		if present {
+			st.missing = 0
+		} else {
+			if !round.Authoritative {
+				continue
+			}
+			st.missing++
+			// A round the job was not in is not a round of evidence for the
+			// idle-and-blocked streak: it breaks the run rather than extending
+			// it. A round whose absence was not trusted never reaches here, so
+			// a hub without discovery does not reset the counter every round.
+			st.idleStuck = 0
 		}
-		st.missing++
-		// A round the job was not in is not a round of evidence for the
-		// idle-and-blocked streak: it breaks the run rather than extending it.
-		// A round whose absence was not trusted never reaches here, so a hub
-		// without discovery does not reset the counter every round.
-		st.idleStuck = 0
+
+		health := st.lastHealth
+		if health == "" {
+			health = healthUnknown
+		}
 		ref := Ref{
 			SID: sid, Namespace: st.namespace, Name: st.name, Missing: st.missing,
-			LastActive: st.lastActive,
+			LastActive: st.lastActive, Health: health,
 		}
-		if !st.finished && st.missing >= a.opt.FinishAfterRounds {
-			st.finished = true
-			st.finishedAt = now
-			st.finishReason = a.finishReason(st.lastFailed)
-			st.finishedAnnounced = false
-			st.closeAnnounced = false
-			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
+		if !st.finished {
+			done := present && st.endedRounds >= a.opt.FinishAfterRounds
+			gone := !present && st.missing >= a.opt.FinishAfterRounds
+			if done || gone {
+				ev := st.lastEnd
+				if ev.reason == "" {
+					// Nothing terminal was ever seen. That is not a failure and
+					// not a success: it is the honest "the facts stopped and
+					// left no evidence".
+					ev = endEvidence{
+						reason: reasonUnknown,
+						detail: fmt.Sprintf("facts stopped %d rounds ago; no terminal signal from the workload or its pods",
+							a.opt.FinishAfterRounds),
+					}
+				}
+				st.finished = true
+				st.finishedAt = now
+				st.finishReason, st.finishDetail = ev.reason, ev.detail
+				st.finishedAnnounced = false
+				st.closeAnnounced = false
+				ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
+			}
 		}
 		// An adopted object may carry no finishedAt (written before this
-		// version) or a state that still reads running. Backfill the time and
-		// emit one repair rather than leaving a stale view for the retention
-		// window.
+		// version). Backfill the time and emit one repair rather than leaving
+		// an object that can never age out.
 		if st.finished && st.finishedAt.IsZero() {
 			st.finishedAt = now
 			st.finishedAnnounced = false
 		}
 		if st.finished && !st.finishedAnnounced {
-			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
+			ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
 			round.Finished = append(round.Finished, ref)
 			st.finishedAnnounced = true
 		}
@@ -691,7 +814,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		// repeated. This fires for a job that just finished and for a finished
 		// object adopted from a previous process, which is the restart case.
 		if st.finished && !st.closeAnnounced {
-			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
+			ref.Reason, ref.Detail, ref.FinishedAt = st.finishReason, st.finishDetail, st.finishedAt
 			round.Close = append(round.Close, ref)
 			st.closeAnnounced = true
 		}
@@ -717,13 +840,14 @@ func (st *jobState) observe(f *jobFacts) {
 	if st.finished {
 		// The job is back. The object is reactivated by this round's view, so
 		// the finish bookkeeping goes with the previous life.
-		st.finished = false
-		st.finishedAnnounced = false
-		st.closeAnnounced = false
-		st.finishedAt = time.Time{}
-		st.finishReason = ""
-		st.lastFailed = false
-		st.purgePending = false
+		st.resetFinish()
+	}
+	// A crash loop is counted in observed rounds only: a round the job was
+	// absent neither confirms nor clears it, and the aging path resets it.
+	if f.crashLooping() {
+		st.crashLoop++
+	} else {
+		st.crashLoop = 0
 	}
 	if f.hasStep && f.lastStepTS >= st.lastStepTS {
 		st.lastStepTS = f.lastStepTS
@@ -759,6 +883,28 @@ func (st *jobState) observe(f *jobFacts) {
 			st.noteProgress(f.lastRolloutTS, progressRollout)
 		}
 	}
+}
+
+// resetFinish clears the lifecycle bookkeeping of a finished object that the
+// job's own facts brought back. The next view is a new life.
+func (st *jobState) resetFinish() {
+	st.finished = false
+	st.finishedAnnounced = false
+	st.closeAnnounced = false
+	st.finishedAt = time.Time{}
+	st.finishReason = ""
+	st.finishDetail = ""
+	st.endedRounds = 0
+	st.lastEnd = endEvidence{}
+	st.purgePending = false
+}
+
+// activityFor computes just the activity verdict, without the view. It is used
+// for a frozen object whose facts keep arriving: the object is left alone while
+// the job still reads ended, and reactivated if it does not.
+func (a *Aggregator) activityFor(f *jobFacts, topo *topology.Index) string {
+	currentCards, _ := f.cards(topo)
+	return activityOf(f, currentCards, f.computing())
 }
 
 // Progress kinds. They are the word the Progressing message uses.
@@ -863,6 +1009,10 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// keeps the last count, so the fallback denominator does not collapse to
 	// zero when the job ends.
 	cards, cardNote := f.cards(topo)
+	// currentCards is this round's count. The activity verdict must not use the
+	// retained one: "idle" and "waiting" are claims about now, and a card count
+	// from ten minutes ago cannot support them.
+	currentCards := cards
 	cards, cardsSince := st.cards.keep(cards, 0, now)
 	if cardNote != "" && cardsSince.IsZero() {
 		notes = append(notes, cardNote)
@@ -1006,9 +1156,8 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// The one rule in this file that needs history. A single round of idle
 	// cards and blocked ranks is what a synchronisation point looks like, so
 	// the observation only counts once it repeats: consecutive rounds increment,
-	// any round without both resets. When it has repeated enough, the state
-	// says degraded -- see the switch below for why that is the lowest-priority
-	// verdict here.
+	// any round without both resets. When it has repeated enough, health says
+	// degraded -- the block below is the lowest-priority health reason here.
 	cardsIdle := len(utils) > 0 && p50 == 0
 	if len(utils) == 0 {
 		// No gr_engine_active sample: fall back to DCGM's SM counter, which is
@@ -1051,7 +1200,7 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			" missing from this round's pid->pod table, so the samples are in no job's numbers")
 	}
 
-	// --- what the state is made of ----------------------------------------
+	// --- what the verdict is made of --------------------------------------
 	var (
 		failedScene  bool
 		stalledScene bool
@@ -1192,85 +1341,100 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	// two of them has a median of zero, so a working job read as idle and the
 	// idle rule fired on it. How evenly the cards are used is a different
 	// question, answered by the low-card count, not by this one.
-	computing := false
-	if len(utils) > 0 {
-		computing = percentile(utils, 0.99) >= computingFloor
+	computing := f.computing()
+
+	// --- the two verdicts -------------------------------------------------
+	//
+	// Activity and Health are deliberately separate. The old single State
+	// vocabulary mixed "what is it doing" with "is anything wrong", so degraded
+	// became a bucket for a rank gap, a detector scene, a partial failure and a
+	// stall, and a job could not read as both computing and broken.
+	//
+	// Activity reads only what every hub can see from the API server and DCGM:
+	// the cards' utilisation, the pods' phase and readiness, and the workload
+	// CR's terminal phase. Health may also read what only an agent sees (wchan,
+	// logs, rank coverage): those are findings, and a job is not less healthy
+	// because Odin has no agent on its nodes -- that is what coverage and notes
+	// are for.
+	activity := activityOf(f, currentCards, computing)
+
+	sceneIDs := make([]string, 0, len(hits))
+	for _, s := range hits {
+		if s != nil {
+			sceneIDs = append(sceneIDs, s.ID)
+		}
+	}
+	rankGap := !derivedFromCards && expected > 0 && observed > 0 && observed != expected
+	podsFailed := f.failedPods() > 0
+	crashLooping := f.crashLooping()
+	crashSustained := st.crashLoop >= crashLoopRounds
+	failed := terminalFailure(f, st.crashLoop)
+
+	reasons := healthReasons(sceneIDs, stalled, rankGap, idleStuck, podsFailed, crashLooping)
+	if f.crTerminal == "failed" {
+		reasons = append(reasons, whyWorkloadFailed)
+	}
+	reasons = dedupeSorted(reasons)
+
+	health := healthOK
+	switch {
+	case failed:
+		health = healthFailed
+	case len(reasons) > 0:
+		health = healthDegraded
+	case !f.hasHealthEvidence():
+		health = healthUnknown
 	}
 
-	// --- the state --------------------------------------------------------
-	//
-	// The verdict is decided by which kind of evidence exists, not by whether
-	// one particular fact arrived. The previous version asked "is there a step
-	// counter and a config" and answered "unknown" otherwise, so fifty-six of
-	// sixty-six jobs read unknown while forty-four of them had GPU data in hand
-	// -- sources were added for weeks and the verdict never moved.
-	//
-	// Precedence, highest first:
-	//
-	//   failed   something already went wrong
-	//   stalled  no progress and no compute for the stall window
-	//   running  the cards are doing work, with or without a step counter
-	//   waiting  no compute, but a named wait point explains it
-	//   degraded a scene or a rank gap says something is wrong
-	//   unknown  no evidence of any kind reached this job
-	//
-	// "healthy" is gone. It claimed both progress and full visibility, and the
-	// only thing it could ever mean here is "running and also fully observed",
-	// which the notes already say.
-	// reason names the rule that decided the state. It is a token and not a
-	// sentence because the notes already carry the sentence: a consumer that
-	// wants "how many jobs are idle because their cards are empty" needs
-	// something it can count, and a reader that wants the evidence reads the
-	// notes beside it.
-	state, reason := stateUnknown, whyNoEvidence
-	switch {
-	case failedScene:
-		state, reason = stateFailed, whySceneFailed
-	case stalled:
-		state, reason = stateStalled, whyStallWindow
-	case pendingStart(otherScenes, cards, len(f.pods)):
-		// A job whose pods have not been placed has nothing to observe: no node,
-		// no card, no process, no log. Calling that degraded reads like a fault
-		// in a running job, and calling it unknown reads like our own blind spot;
-		// it is neither. It is waiting for the scheduler.
-		state, reason = statePending, whyPodsNotPlaced
-		notes = append(notes, "pending: the job's pods are not placed yet, so no "+
-			"card, process or log of it can exist")
-	case len(otherScenes) > 0:
-		// A scene outranks "running": a job whose cards are busy and which has
-		// something wrong with it should read as the problem, not as the work.
-		state, reason = stateDegraded, whyScene
-		notes = append(notes, "degraded by scene: "+joinSceneIDs(otherScenes))
-	case idleStuck:
-		state, reason = stateDegraded, whyIdleStuck
-	case !derivedFromCards && expected > 0 && observed > 0 && observed != expected:
-		state, reason = stateDegraded, whyRankGap
-		notes = append(notes, "degraded: "+itoa(observed)+" rank(s) observed against "+
-			itoa(expected)+" expected")
-	case computing:
-		state, reason = stateRunning, whyCardsBusy
+	// The human sentences. The verdict names never carry a cause; these do.
+	if podsFailed {
+		notes = append(notes, itoa(f.failedPods())+" of "+itoa(len(f.pods))+" pods failed")
+	}
+	if crashLooping {
+		note := "a pod is in CrashLoopBackOff"
+		if st.crashLoop > 0 {
+			note += " for " + itoa(st.crashLoop) + " round(s)"
+		}
+		if crashSustained {
+			note += "; the job has not started and reads failed"
+		}
+		notes = append(notes, note)
+	}
+	switch activity {
+	case activityWaiting:
+		// One activity condition, two sentences: the scheduler refusing and a
+		// container still pulling its image are the same activity (nothing is
+		// running yet) and very different problems.
+		placed, total, _ := f.placementSummary(topo)
+		switch {
+		case placed < total:
+			notes = append(notes, "waiting: the scheduler has not placed "+
+				itoa(total-placed)+" of "+itoa(total)+" pod(s)")
+		case len(f.waitingReasons()) > 0:
+			notes = append(notes, "waiting: the containers are still starting ("+
+				strings.Join(f.waitingReasons(), ", ")+")")
+		default:
+			notes = append(notes, "waiting: the pods are not all ready yet")
+		}
+	case activityIdle:
+		notes = append(notes, "idle: the job's cards are visible and the p99 "+
+			"utilisation is below "+formatPct(computingFloor))
+	case activityComputing:
 		if !f.hasStep {
-			notes = append(notes, "running: the cards are working but no step counter is "+
+			notes = append(notes, "computing: the cards are working but no step counter is "+
 				"available, so throughput cannot be measured")
 		}
-	case stuckWchan != "":
-		state, reason = stateWaiting, whyRanksBlocked
-		notes = append(notes, "waiting: no compute, and ranks are parked in "+stuckWchan)
-	case len(utils) > 0:
-		// The cards are visible and they are not working. That is a finding, not
-		// an absence: "allocated, idle" is what a job waiting on its own
-		// pipeline looks like from the GPU side, and it is worth a row of its
-		// own. Unknown is reserved for a job nothing reached at all.
-		state, reason = stateIdle, whyCardsIdle
-		notes = append(notes, "idle: the job's cards are visible and the median "+
-			"utilisation is below "+formatPct(computingFloor)+", with no wait "+
-			"channel to say why")
-	case expected > 0 && observed == 0:
-		// Nothing was observed. That is not the same as a job with no ranks:
-		// with no agent on its nodes we cannot see ranks at all.
-		state, reason = stateUnknown, whyNoRank
-		notes = append(notes, "no rank observed: neither this job's nodes have an agent "+
-			"nor did it report any rank this round")
+	case activityEnded:
+		switch {
+		case f.crTerminal != "":
+			notes = append(notes, "ended: the workload CR reported "+f.crTerminal)
+		case f.allPodsTerminal():
+			notes = append(notes, "ended: all "+itoa(len(f.pods))+" known pod(s) reached a terminal phase")
+		}
+	}
+	if activity == activityUnknown && health == healthUnknown {
+		notes = append(notes, "unknown: no card, pod phase or workload CR status reached this job, "+
+			"so neither activity nor health can be judged")
 	}
 
 	conditions := []metav1.Condition{
@@ -1280,10 +1444,11 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 
 	return View{
-		SID:         f.sid,
-		Namespace:   namespace,
-		State:       state,
-		StateReason: reason,
+		SID:       f.sid,
+		Namespace: namespace,
+		Activity:  activity,
+		Health:    health,
+		Reasons:   reasons,
 		Spec: v1alpha1.JobInsightSpec{
 			SID:           f.sid,
 			User:          user,
@@ -1315,7 +1480,8 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 			TCPRetransMax10s: retransPeak,
 			StuckWchan:       stuckWchan,
 			StuckRanks:       stuckRanks,
-			State:            state,
+			Activity:         activity,
+			Health:           health,
 			Notes:            notes,
 		},
 		Ranks:          ranksDisplay(observed, expected, derivedFromCards),
@@ -1339,50 +1505,11 @@ func (a *Aggregator) view(f *jobFacts, st *jobState, topo *topology.Index,
 	}
 }
 
-// The closed state vocabulary. The CRD enum must list the same values.
-const (
-	stateDegraded = "degraded"
-	stateRunning  = "running"
-	stateWaiting  = "waiting"
-	stateIdle     = "idle"
-	statePending  = "pending"
-	stateStalled  = "stalled"
-	stateFailed   = "failed"
-	stateUnknown  = "unknown"
-
-	// stateFinished is the job's final state, not merely the object's phase.
-	// It is written once, when the job has been absent long enough to be
-	// declared over, and the rest of the spec stays frozen at its last
-	// snapshot. A finished job must not keep reading "idle" or "running":
-	// those are claims about a job that is still being observed.
-	stateFinished = "finished"
-
-	// computingFloor is the median GPU utilisation above which a job is called
-	// running. Two percent: a card in an active kernel sits far above it, and a
-	// card waiting for a batch sits at zero, so the gap is wide enough that the
-	// exact value does not matter.
-	computingFloor = 0.02
-)
-
-// The closed state-reason vocabulary: which rule decided Spec.State.
-//
-// Snake_case and not the CamelCase of the conditions, because these are machine
-// tokens: a consumer counts them, and a rename is a schema change the jobs API
-// documents. The sentence the human reads is in Notes; this is what a selector
-// can match and a histogram can bucket.
-const (
-	whySceneFailed   = "scene_failed"    // a job_failed scene
-	whyStallWindow   = "stall_window"    // no step inside the stall window
-	whyPodsNotPlaced = "pods_not_placed" // the scheduler has not placed the job
-	whyScene         = "scene"           // some other scene matched
-	whyIdleStuck     = "idle_stuck"      // every card idle while ranks block
-	whyRankGap       = "rank_gap"        // observed ranks disagree with expected
-	whyCardsBusy     = "cards_busy"      // the cards are doing work
-	whyRanksBlocked  = "ranks_blocked"   // no compute, ranks parked in one channel
-	whyCardsIdle     = "cards_idle"      // cards visible and not working
-	whyNoRank        = "no_rank_observed"
-	whyNoEvidence    = "no_evidence" // nothing reached this job
-)
+// computingFloor is the p99 GPU utilisation above which a job is called
+// computing. Two percent: a card in an active kernel sits far above it, and a
+// card waiting for a batch sits at zero, so the gap is wide enough that the
+// exact value does not matter.
+const computingFloor = 0.02
 
 // Condition types and reasons. The reasons are a closed, CamelCase
 // vocabulary: a condition is a machine-readable claim as well as a sentence,
@@ -1864,29 +1991,6 @@ func sortedKeys(set map[string]struct{}) []string {
 	return out
 }
 
-// finishReason names why a job was declared over. It is the one thing the
-// status can add that the frozen spec cannot: a job that failed and one that
-// simply stopped being reported are the same absence, and only the last
-// observed round can separate them.
-func (a *Aggregator) finishReason(failed bool) string {
-	if failed {
-		return "failed"
-	}
-	return "no facts for " + itoa(a.opt.FinishAfterRounds) + " rounds"
-}
-
-// hasJobFailedScene reports whether this round's scenes for a job include the
-// terminal failure. It is read from the scenes attributed to the sid, which is
-// the same attribution the view applies.
-func hasJobFailedScene(hits []*detector.Scene) bool {
-	for _, s := range hits {
-		if s != nil && s.ID == detector.SceneJobFailed {
-			return true
-		}
-	}
-	return false
-}
-
 func sortRefs(refs []Ref) {
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].Namespace != refs[j].Namespace {
@@ -1908,7 +2012,7 @@ func wallDisplay(ms float64) string {
 	return strconv.FormatFloat(ms/1000, 'f', 1, 64) + "s"
 }
 
-// joinSceneIDs renders the scenes that put a job in its state, sorted and
+// joinSceneIDs renders the scenes that put a job in its health, sorted and
 // bounded: a job with twelve scenes would otherwise push the useful notes out of
 // a describe output.
 func joinSceneIDs(scenes []string) string {
@@ -2037,21 +2141,4 @@ func intentOf(set string, hasSteps bool) (string, string) {
 // formatPct renders a fraction as a percentage for the notes.
 func formatPct(v float64) string {
 	return strconv.FormatFloat(v*100, 'f', 0, 64) + "%"
-}
-
-// pendingStart reports whether the only thing wrong with a job is that it has not
-// been placed yet.
-//
-// The scheduler says so directly -- a gang that cannot fit is one scene and no
-// placement -- and every empty column then follows from it rather than from a
-// gap in what we collect. Requires cards == 0, so a job that was placed and later
-// lost its cards is not mistaken for one that never started.
-func pendingStart(scenes []string, cards, pods int) bool {
-	if cards != 0 || pods == 0 {
-		return false
-	}
-	if len(scenes) != 1 {
-		return false
-	}
-	return scenes[0] == detector.SceneJobUnschedulable
 }

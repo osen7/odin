@@ -32,14 +32,24 @@ spec:
         status: {}
       # `kubectl get jobinsights` 是这套视图唯一的人可读出口,列分两层:
       #
-      # 默认层(9 列,含 kubectl 自带的 NAME)回答"谁的作业、整不整、在不在
-      # 动":NAME USER STATE RANKS GPUS UTIL LOW STEP AGE。
+      # 默认层(10 列,含 kubectl 自带的 NAME)回答"谁的作业、在做什么、有
+      # 没有毛病、整不整、在不在动":NAME USER ACTIVITY HEALTH RANKS GPUS
+      # UTIL LOW STEP AGE。
+      #   - ACTIVITY 是"它在做什么":computing / waiting / idle / ended /
+      #     unknown,只由全集群可见的信号决定(DCGM + K8s API);
+      #   - HEALTH 是"有没有问题":ok / degraded / failed / unknown,
+      #     具体原因在 status.reasons[];
       #   - GPUS 是作业占了多少张卡(spec.cards),是规模;
       #   - UTIL 是 p50/p99,是分布的宽度;
       #   - LOW 是落后卡数,是"有几张卡没在出力";
       #   - RANKS 的 "/32" 来自 config.world_size 时是"应有 32 个 rank";
       #     来自卡数兜底时显示 "32*",表示分母是卡数而不是配置,32/32*
       #     只说明"一卡一 rank",不说明"所有 rank 都在"。
+      #
+      # 九个默认列(不含 NAME)之后是一个 ACTIVITY+HEALTH 的取舍:旧的
+      # 单一 STATE 列把"在做什么"和"有没有问题"压进一个枚举,degraded
+      # 因此成了垃圾桶;拆成两列多占一列,但少了"一个状态名同时回答两个
+      # 问题"的歧义。
       #
       # wide 层(priority=1)回答"它到底跑的是什么、哪里不对":TYPE STACK
       # INTENT WALL WPS FETCH NET STUCK PHASE。PRINTCOLUMN 的 priority=1
@@ -55,9 +65,12 @@ spec:
         - name: USER
           type: string
           jsonPath: .spec.user
-        - name: STATE
+        - name: ACTIVITY
           type: string
-          jsonPath: .spec.state
+          jsonPath: .spec.activity
+        - name: HEALTH
+          type: string
+          jsonPath: .spec.health
         - name: RANKS
           type: string
           jsonPath: .status.ranks
@@ -123,7 +136,7 @@ spec:
           properties:
             spec:
               type: object
-              required: [sid, state]
+              required: [sid, activity, health]
               properties:
                 sid:
                   type: string
@@ -266,17 +279,35 @@ spec:
                 stuckRanks:
                   type: integer
                   description: 报出该 wchan 的 rank 数(一个 rank 一条事实)
-                # finished 是生命周期判定,不是观测:作业连续 M 轮没有新事实后
-                # 写一次,其余字段冻结在最后一轮快照。phase=Finished 描述对象,
-                # state=finished 描述作业——一个已经结束的作业不应继续显示
-                # idle/running,那是"仍在观测"的断言。
-                state:
+                # 两个正交维度,不是一个枚举:
+                #   activity 回答"它在做什么",只用全集群可见的信号
+                #   (DCGM 的卡利用率、K8s API 的 pod/CR 状态);
+                #   health   回答"有没有问题",可以用场景、rank 缺口、
+                #   stall 这些检测器的结论。
+                # 旧模型把两件事压进 state,degraded 成了垃圾桶;拆开后
+                # "在算但不前进"是 computing + degraded(stalled),而不是
+                # 一个既不是 running 也不是 stalled 的词。
+                activity:
                   type: string
                   description: >-
-                    running(在算) / waiting(没在算,但知道在等什么) / idle(卡可见且闲着) / pending(还没调度上) /
-                    degraded / stalled / failed / unknown(什么数据都没有) /
-                    finished(作业已结束,视图冻结)
-                  enum: [running, waiting, idle, pending, degraded, stalled, failed, unknown, finished]
+                    computing(卡在算,p99 利用率 >= 2%)/ waiting(没占卡且 pod
+                    未全部就绪,调度器/拉镜像/初始化还在前面)/ idle(占着卡
+                    但没在算)/ ended(作业已结束:CR 终态或所有已知 pod 终态)/
+                    unknown(没有任何集群级信号能回答)。只依赖 DCGM 和 K8s
+                    API,不依赖 agent 覆盖率;wchan、日志、框架栈只进 detail。
+                  enum: [computing, waiting, idle, ended, unknown]
+                health:
+                  type: string
+                  description: >-
+                    ok(本轮没有说它有问题)/ degraded(有问题但作业没结束:场景、
+                    rank 缺口、部分 pod 失败、持续 stall)/ failed(作业已结束且
+                    没有成功:所有 pod 终止且至少一个非零退出,或 CR 终态
+                    Failed,或 pod 持续 CrashLoopBackOff 到作业起不来)/
+                    unknown(没有证据可判)。单个 pod 失败而其余在跑是 degraded,
+                    不是 failed;notes 里写 "k of N pods failed"。
+                  enum: [ok, degraded, failed, unknown]
+                # 旧的 state 字段已删除,不做兼容、不迁移:调试期读取方
+                # 按 activity=unknown / health=unknown 处理旧对象即可。
                 notes:
                   type: array
                   description: >-
@@ -304,8 +335,30 @@ spec:
                 finishReason:
                   type: string
                   description: >-
-                    failed(最后一轮有 job_failed 场景)/ no facts for N rounds
-                    (连续 N 轮没有该作业的事实)
+                    succeeded(所有 pod exit 0 / CR 终态 Succeeded)/
+                    failed(有 pod 非零退出或 CR 终态 Failed)/
+                    oom-killed(OOMKilled 或 exit 137)/
+                    preempted(pod 被 Evicted / DisruptionTarget)/
+                    deleted(工作负载对象或 pod 带 deletionTimestamp)/
+                    unknown(只有事实消失,没有任何终态证据)。unknown 是
+                    诚实答案,不是失败:pod 和 CR 都被 GC 掉时没有证据可读。
+                  enum: [succeeded, failed, oom-killed, preempted, deleted, unknown]
+                finishDetail:
+                  type: string
+                  description: >-
+                    finishReason 的证据句:哪个 pod 退出码是多少、看到 CR 的
+                    哪个相位;unknown 时是 "facts stopped N rounds ago; no
+                    terminal signal from the workload or its pods"。
+                reasons:
+                  type: array
+                  description: >-
+                    health 不是 ok 的原因 token:场景 ID(job_unschedulable、
+                    job_startup_failed、gpu_straggler ...)和派生 token
+                    (stalled、rank_gap、idle_stuck、pods_failed、
+                    crash_loop)。已排序、去重;health=ok/unknown 时为空。
+                    句子的解释在 spec.notes。
+                  items:
+                    type: string
                 # 排序键,不是展示列。kubectl 的 printcolumn 控制不了顺序,
                 # 默认按名字排会让活作业被历史作业淹没;用
                 # --sort-by=.status.order 排序即可:活作业全部在 finished
