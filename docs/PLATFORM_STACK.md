@@ -21,13 +21,13 @@
 
 ```
 $ grep -oE "ip=10\.118\.[0-9]+\.[0-9]+" RUN/ky.log | sort | uniq -c | sort -rn
-  21354 ip=10.118.60.87
-  18546 ip=10.118.60.89
-  18115 ip=10.118.60.94
-   2458 ip=10.118.60.91
+  21354 ip=198.51.100.88
+  18546 ip=198.51.100.90
+  18115 ip=198.51.100.95
+   2458 ip=198.51.100.92
 ```
 
-`.87` 是 Ray head 且同时是 4 个训练节点之一。`10.118.60.88 / 90 / 105` 上跑的是 `fxpan` 那个作业（现场 `ps` 已确认）。见 §5.5。
+`.87` 是 Ray head 且同时是 4 个训练节点之一。`198.51.100.89 / 90 / 105` 上跑的是 `fxpan` 那个作业（现场 `ps` 已确认）。见 §5.5。
 
 ---
 
@@ -78,8 +78,8 @@ tokenflow  uni-agent  verl
 `RUN/ky_submit_ifly_colocate_async.sh:69-93` 组装 `ky exp submit RayJob ... -l ${LOG_FILE}`。所以 `ky.log` **不是训练进程的日志文件**，而是 Ray Job 的日志流——文件头就是 Ray CLI 的原文：
 
 ```
-2026-12-10 17:19:06,394 INFO cli.py:42 -- Job submission server address: http://10.118.60.91:8265
-2026-12-10 17:19:06,592 SUCC cli.py:67 -- Job 'bt-hzwen-07a48944-5ae1' submitted successfully
+2026-12-10 17:19:06,394 INFO cli.py:42 -- Job submission server address: http://198.51.100.92:8265
+2026-12-10 17:19:06,592 SUCC cli.py:67 -- Job 'job-1234' submitted successfully
 2026-12-10 17:19:06,594 INFO cli.py:351 -- Tailing logs until the job exits (disable with --no-wait):
 ```
 
@@ -146,7 +146,7 @@ class Runner(TaskRunnerV1.__ray_metadata__.modified_class):
 - 日志前缀 `Runner` = Ray 的 `actor_name`（= 动态子类名）；
 - 但进程标题是 `ray::TaskRunnerV1.run`——**继承来的基类名**，不是 `Runner`（实测映射见 §5.2）；
 - 那一大坨 `{'actor_rollout_ref': ...}` 来自 `verl/.../main_ppo.py:153` 的 `pprint(OmegaConf.to_container(config, resolve=True))`，不是报错；
-- 每个 step 的指标也由它打：`(Runner pid=1470, ip=10.118.60.87) step:1 - ... - training/update_step:1 - training/sync_step:1 - training/param_version:1`。
+- 每个 step 的指标也由它打：`(Runner pid=1470, ip=198.51.100.88) step:1 - ... - training/update_step:1 - training/sync_step:1 - training/param_version:1`。
 
 **⑥ 训练主循环：`TaskRunnerV1.run` 的语句顺序就是执行顺序**
 
@@ -208,8 +208,8 @@ agent_runners:
 `uni_agent/gateway/gateway.py:53` 起：一个 Ray actor 里跑 FastAPI（`:103`），实现 Anthropic/OpenAI 两套 wire 协议（`:18-28`），按 session 持 `GatewaySession`（`:99`）。启动即打端口：
 
 ```
-(_GatewayActor pid=10790, ip=10.118.60.87) INFO:2026-12-10 17:26:23,433:HTTP server started on port 39163
-(_GatewayActor pid=10209, ip=10.118.60.94) INFO:2026-12-10 17:26:17,738:HTTP server started on port 45119 [repeated 7x across cluster]
+(_GatewayActor pid=10790, ip=198.51.100.88) INFO:2026-12-10 17:26:23,433:HTTP server started on port 39163
+(_GatewayActor pid=10209, ip=198.51.100.95) INFO:2026-12-10 17:26:17,738:HTTP server started on port 45119 [repeated 7x across cluster]
 ```
 
 `repeated 7x` + 1 = 8 个网关 actor，与 `gateway_count=8` 一致。**端口是随机分配的**，没有固定值。
@@ -219,7 +219,7 @@ agent_runners:
 `SGLangHttpServer.launch_server`（`async_sglang_server.py:348`）调 sglang 自己的 `Engine._launch_subprocesses`（`:521/:533/:542`），产出 `sglang::scheduler` 子进程；进程名由 `sglang/srt/managers/scheduler.py:6294` 的 `setproctitle` 设定。日志原文：
 
 ```
-(SGLangHttpServer pid=5048, ip=10.118.60.87) SGLang http server: rollout_mode=<RolloutMode.HYBRID: 'hybrid'>, replica_rank=0, node_rank=0, nnodes=1, cuda_visible_devices='0', role=null
+(SGLangHttpServer pid=5048, ip=198.51.100.88) SGLang http server: rollout_mode=<RolloutMode.HYBRID: 'hybrid'>, replica_rank=0, node_rank=0, nnodes=1, cuda_visible_devices='0', role=null
 ```
 
 `HYBRID` = 训练/推理同卡，与 `NNODES_ROLLOUT=0`（`RUN/env.sh:6`）、`rollout.nnodes: 0`（`effective-config.yaml:339`）、`hybrid_engine=True`（driver 命令行）一致。
@@ -277,8 +277,8 @@ tokenflow/
 - **它其实打了日志，只是借了 sglang 的前缀。** 这是"从没见它单独打日志"的真正原因——`grep -i tokenflow RUN/ky.log` 只有 8 行，其中 6 行是配置 dump，剩下 2 条真日志挂在 `SGLangHttpServer` 名下：
 
 ```
-(SGLangHttpServer pid=5056, ip=10.118.60.87) [2026-12-10 17:23:01] [tokenflow] registered external model entries
-(SGLangHttpServer pid=5056, ip=10.118.60.87) [2026-12-10 17:23:01] [tokenflow] registered unified plugin
+(SGLangHttpServer pid=5056, ip=198.51.100.88) [2026-12-10 17:23:01] [tokenflow] registered external model entries
+(SGLangHttpServer pid=5056, ip=198.51.100.88) [2026-12-10 17:23:01] [tokenflow] registered unified plugin
 (SGLangHttpServer pid=4783) [2026-12-10 17:23:05] [tokenflow] registered unified plugin [repeated 63x across cluster]
 ```
 

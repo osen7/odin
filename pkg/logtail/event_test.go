@@ -151,7 +151,7 @@ func TestEventsCarryTheHostPIDNotThePrintedPID(t *testing.T) {
 		hostPID      = 1832070
 		containerPID = 1470
 	)
-	line := fmt.Sprintf("(FullyAsyncTrainer pid=%d, ip=10.118.60.87) step:238 - "+
+	line := fmt.Sprintf("(FullyAsyncTrainer pid=%d, ip=198.51.100.88) step:238 - "+
 		"training/global_step:238.0 - global_seqlen/mean:64.0 - "+
 		"actor/loss:1.5 - actor/grad_norm:0.2", containerPID)
 	sl, seq, ok := ParseLine(line)
@@ -203,7 +203,7 @@ func TestEventsCarryTheHostPIDNotThePrintedPID(t *testing.T) {
 // keeps the two pods' step series apart; the bare key merges them and drops one
 // of every pair of steps.
 func TestSequenceKeyIsScopedByTheEntity(t *testing.T) {
-	const line = "(FullyAsyncTrainer pid=1470, ip=10.118.60.87) step:1 - " +
+	const line = "(FullyAsyncTrainer pid=1470, ip=198.51.100.88) step:1 - " +
 		"training/global_step:1.0 - actor/loss:1.0"
 	_, seq, ok := ParseLine(line)
 	if !ok {

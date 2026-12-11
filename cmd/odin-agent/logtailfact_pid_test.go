@@ -17,7 +17,7 @@ import (
 // cluster, the line "(Runner pid=1470)" was printed by host pid 1832070, and
 // /proc/1470 did not exist on the host.
 func trainerLineAt(pid, step int) string {
-	return fmt.Sprintf("(FullyAsyncTrainer pid=%d, ip=10.118.60.87) step:%d - "+
+	return fmt.Sprintf("(FullyAsyncTrainer pid=%d, ip=198.51.100.88) step:%d - "+
 		"training/global_step:%d.0 - global_seqlen/mean:64.0 - "+
 		"actor/ppo_kl:0.001 - actor/grad_norm:0.2\n", pid, step, step)
 }
