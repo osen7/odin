@@ -55,6 +55,51 @@ func signalRound(ts uint64, sid string, cards int, util float64, wchan string) (
 	return out, topo
 }
 
+// withFramebuffer appends one fb_used_bytes/fb_free_bytes pair per measured
+// card to a round built by signalRound. The values are bytes per card; the job
+// total the detector sees is cards times this.
+func withFramebuffer(ts uint64, evs []*event.Event, used, free float64) []*event.Event {
+	out := append([]*event.Event(nil), evs...)
+	for _, e := range evs {
+		if e.Metric != metricGRUtil && e.Metric != metricSM && e.Metric != metricGPUUtil {
+			continue
+		}
+		out = append(out,
+			&event.Event{
+				TS: ts, Kind: event.KindComputeMem, Source: dcgmSource,
+				EntityID: e.EntityID, Metric: gpuFBUsedMetric, Value: numVal(used),
+				PodName: e.PodName, Namespace: e.Namespace, NodeID: e.NodeID,
+			},
+			&event.Event{
+				TS: ts, Kind: event.KindComputeMem, Source: dcgmSource,
+				EntityID: e.EntityID, Metric: gpuFBFreeMetric, Value: numVal(free),
+				PodName: e.PodName, Namespace: e.Namespace, NodeID: e.NodeID,
+			})
+	}
+	return out
+}
+
+// withNodeGPUAllocation adds the scheduler's per-node GPU accounting to a
+// round, counted from the cards signalRound placed on each node. It is the
+// fact the "not external" sentence reads.
+func withNodeGPUAllocation(ts uint64, evs []*event.Event) []*event.Event {
+	out := append([]*event.Event(nil), evs...)
+	perNode := make(map[string]int)
+	for _, e := range evs {
+		if e.Metric == metricGRUtil && e.NodeID != "" {
+			perNode[e.NodeID]++
+		}
+	}
+	for node, n := range perNode {
+		out = append(out, &event.Event{
+			TS: ts, Kind: event.KindConfigFact, Source: "k8s",
+			EntityID: node, Metric: MetricNodeGPUAllocated,
+			Value: numVal(float64(n)), NodeID: node,
+		})
+	}
+	return out
+}
+
 // stepRound appends a step counter advance to a normal round.
 func stepRound(ts uint64, sid string, step float64) []*event.Event {
 	return []*event.Event{{
@@ -101,12 +146,15 @@ func oneScene(t *testing.T, scenes []*Scene, wantID string) *Scene {
 
 func detailText(s *Scene) string { return strings.Join(s.Detail, "\n") }
 
-// A job that holds cards, uses none of them and does not progress must become
-// a finding on the tenth consecutive round -- not on the first, and not never.
+// A job that holds cards, uses none of them, has a flat framebuffer and does
+// not progress must become a finding on the twentieth consecutive round -- not
+// on the first, and not never.
 func TestJobIdleFiresAfterTwentyRounds(t *testing.T) {
 	det := &JobIdleDetector{}
 	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
-		return signalRound(ts, sigSID, 8, 0.001, "ep_poll×8")
+		evs, topo := signalRound(ts, sigSID, 8, 0.001, "")
+		evs = withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB)
+		return withNodeGPUAllocation(ts, evs), topo
 	})
 
 	for i := 0; i < jobIdleRounds-1; i++ {
@@ -131,7 +179,13 @@ func TestJobIdleFiresAfterTwentyRounds(t *testing.T) {
 			t.Errorf("RootCause = %q, want it to contain %q", s.RootCause, want)
 		}
 	}
-	for _, want := range []string{"peak GPU utilisation", "no step progress", "8 rank(s) wait in ep_poll"} {
+	for _, want := range []string{
+		"8 card(s) held; median util 0.10% for 20 rounds; framebuffer steady at 160.0 GiB (no growth); no wait channel names a reason; no step progress in 20 rounds",
+		"not external: pods on these 2 nodes requested 8 GPU(s)",
+		"not loading: framebuffer flat over the window",
+		"not waiting: no non-futex wchan fact for these ranks",
+		"no step progress",
+	} {
 		if !strings.Contains(detailText(s), want) {
 			t.Errorf("Detail = %v, want it to contain %q", s.Detail, want)
 		}
@@ -153,7 +207,8 @@ func TestJobIdleResetsOnABusyRound(t *testing.T) {
 		if i == 5 {
 			util = 0.9
 		}
-		return signalRound(ts, sigSID, 8, util, "")
+		evs, topo := signalRound(ts, sigSID, 8, util, "")
+		return withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB), topo
 	})
 	// Round 6 is busy, so after 15 rounds the longest run is 9 (rounds 7-15).
 	if len(rounds[14]) != 0 {
@@ -168,6 +223,7 @@ func TestJobIdleResetsOnRolloutProgress(t *testing.T) {
 	det := &JobIdleDetector{}
 	rounds := runSignal(t, det, jobIdleRounds+1, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
+		evs = withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB)
 		// A rollout sample moves late in the streak, which must reset it: an
 		// asynchronous pipeline that is still producing is not holding cards
 		// for nothing, however idle its cards look between phases.
@@ -196,6 +252,7 @@ func TestJobIdleNeedsMeasuredCards(t *testing.T) {
 	det := &JobIdleDetector{}
 	rounds := runSignal(t, det, 15, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 4, 0.0, "")
+		evs = withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB)
 		// Drop the utilisation facts.
 		var kept []*event.Event
 		for _, e := range evs {
@@ -218,7 +275,8 @@ func TestJobIdleResetsWhenTheJobDisappears(t *testing.T) {
 		if i == 8 {
 			return nil, topology.NewIndex()
 		}
-		return signalRound(ts, sigSID, 8, 0.001, "")
+		evs, topo := signalRound(ts, sigSID, 8, 0.001, "")
+		return withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB), topo
 	})
 	if len(rounds[17]) != 0 {
 		t.Errorf("round 18 reported a scene although the run was broken at round 9")
@@ -231,11 +289,129 @@ func TestJobIdleResetsWhenTheJobDisappears(t *testing.T) {
 func TestJobIdleReportsAJobWithNoStepFacts(t *testing.T) {
 	det := &JobIdleDetector{}
 	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
-		return signalRound(ts, sigSID, 32, 0.0001, "")
+		evs, topo := signalRound(ts, sigSID, 32, 0.0001, "")
+		return withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB), topo
 	})
 	s := oneScene(t, rounds[jobIdleRounds-1], SceneJobIdle)
 	if !strings.Contains(detailText(s), "no step fact") {
 		t.Errorf("Detail = %v, want it to say no step fact reached the job", s.Detail)
+	}
+}
+
+func noteFor(t *testing.T, notes []JobIdleNote, sid string) JobIdleNote {
+	t.Helper()
+	for _, n := range notes {
+		if n.Subject == sid {
+			return n
+		}
+	}
+	t.Fatalf("no note for %q in %v", sid, notes)
+	return JobIdleNote{}
+}
+
+// A framebuffer that is climbing is a job loading weights, not a job holding
+// cards for nothing. It must not become a finding, and the detector must say
+// which decision it made: silence alone is indistinguishable from health.
+func TestJobIdleStaysSilentWhileFramebufferGrows(t *testing.T) {
+	det := &JobIdleDetector{}
+	rounds := runSignal(t, det, jobIdleRounds+6, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
+		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
+		// 4 GiB per card per round, 32 GiB across the job: unmistakably a
+		// load. free shrinks in step so the card's capacity stays 140 GiB and
+		// the window is not reset as a different denominator.
+		evs = withFramebuffer(ts, evs,
+			float64(20+i*4)*gpuBytesPerGiB,
+			float64(120-i*4)*gpuBytesPerGiB)
+		return evs, topo
+	})
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported a job_idle scene while the framebuffer was growing", i+1)
+		}
+	}
+	note := noteFor(t, det.Notes(), sigSID)
+	if note.State != JobIdleStateLoading {
+		t.Errorf("state = %q, want %q", note.State, JobIdleStateLoading)
+	}
+	for _, want := range []string{"framebuffer is growing", "judged loading, not idle"} {
+		if !strings.Contains(note.Detail, want) {
+			t.Errorf("note = %q, want it to contain %q", note.Detail, want)
+		}
+	}
+}
+
+// With no framebuffer facts, utilisation cannot tell loading from idleness.
+// The rule must stay silent and say why, rather than falling back to the
+// utilisation-only judgement that produced the false positives.
+func TestJobIdleStaysSilentWithoutFramebufferFacts(t *testing.T) {
+	det := &JobIdleDetector{}
+	rounds := runSignal(t, det, jobIdleRounds+2, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+		return signalRound(ts, sigSID, 8, 0.0, "")
+	})
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported a job_idle scene with no framebuffer facts", i+1)
+		}
+	}
+	note := noteFor(t, det.Notes(), sigSID)
+	if note.State != JobIdleStateNoFramebuffer {
+		t.Errorf("state = %q, want %q", note.State, JobIdleStateNoFramebuffer)
+	}
+	if !strings.Contains(note.Detail, "no framebuffer facts, cannot tell loading from idle") {
+		t.Errorf("note = %q, want the no-framebuffer disclosure", note.Detail)
+	}
+}
+
+// A non-futex wait channel is shape (3), and JobWaitingDetector already says
+// it better. job_idle must not report the same job for the same evidence.
+func TestJobIdleDefersToJobWaiting(t *testing.T) {
+	det := &JobIdleDetector{}
+	rounds := runSignal(t, det, jobIdleRounds+2, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
+		evs, topo := signalRound(ts, sigSID, 8, 0.0, "ep_poll×8")
+		return withFramebuffer(ts, evs, 20*gpuBytesPerGiB, 120*gpuBytesPerGiB), topo
+	})
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported job_idle although a non-futex wchan named a reason", i+1)
+		}
+	}
+	note := noteFor(t, det.Notes(), sigSID)
+	if note.State != JobIdleStateWaiting {
+		t.Errorf("state = %q, want %q", note.State, JobIdleStateWaiting)
+	}
+	if !strings.Contains(note.Detail, "ep_poll") {
+		t.Errorf("note = %q, want the wait channel named", note.Detail)
+	}
+}
+
+// The steady limit is min(2% of capacity, 2 GiB). A 24 GiB card proves the
+// percentage half; a 140 GiB card proves the absolute half.
+func TestFBSteadyLimitIsTheSmallerOfTwoPercentAndTwoGiB(t *testing.T) {
+	if got, want := fbSteadyLimit(24*gpuBytesPerGiB), 0.48*gpuBytesPerGiB; absFloat(got-want) > 1 {
+		t.Errorf("limit for 24 GiB = %.0f bytes, want %.0f (2%%)", got, want)
+	}
+	if got, want := fbSteadyLimit(140*gpuBytesPerGiB), float64(2*gpuBytesPerGiB); got != want {
+		t.Errorf("limit for 140 GiB = %.0f bytes, want %.0f (2 GiB cap)", got, want)
+	}
+}
+
+// The growth that matters is the job's total across its cards, not each card
+// alone: eight cards growing 0.3 GiB each is 2.4 GiB of loading even though no
+// single card crossed the 2 GiB limit.
+func TestJobIdleMeasuresTheJobTotalNotEachCard(t *testing.T) {
+	det := &JobIdleDetector{}
+	rounds := runSignal(t, det, jobIdleRounds, func(i int, ts uint64) ([]*event.Event, *topology.Index) {
+		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
+		// 0.015 GiB per card per round: 0.3 GiB per card over the window
+		// (below 2 GiB), 2.4 GiB across eight cards (above it).
+		delta := float64(i) * 0.015 * gpuBytesPerGiB
+		evs = withFramebuffer(ts, evs, 20*gpuBytesPerGiB+delta, 120*gpuBytesPerGiB-delta)
+		return evs, topo
+	})
+	for i, scenes := range rounds {
+		if len(scenes) != 0 {
+			t.Fatalf("round %d reported job_idle; per-card growth was below the limit but the job grew past it", i+1)
+		}
 	}
 }
 

@@ -125,6 +125,14 @@ type jobSignal struct {
 	smActive  map[string]float64
 	utilOther map[string]float64
 
+	// Framebuffer, keyed by the same device key as util. used and free are
+	// kept apart because capacity is their sum: without both halves the
+	// denominator is unknown and a percentage would be a guess. The idle rule
+	// is the consumer; it asks for every judged card, not for whichever card
+	// happened to report.
+	fbUsed map[string]float64
+	fbFree map[string]float64
+
 	// Step progress, as the newest facts this round. hasStepIndex/stepIndex is
 	// the trainer's own counter; the counter is published when it changes, so
 	// an unchanged value across rounds is the absence of progress.
@@ -160,6 +168,7 @@ type jobSignal struct {
 	// caps them; keeping them apart means a chatty category cannot push the
 	// others out.
 	utilSample  []*event.Event
+	fbSample    []*event.Event
 	stepSample  []*event.Event
 	wchanSample []*event.Event
 	sigSample   []*event.Event
@@ -187,6 +196,8 @@ func newJobSignal() *jobSignal {
 		util:       make(map[string]float64),
 		smActive:   make(map[string]float64),
 		utilOther:  make(map[string]float64),
+		fbUsed:     make(map[string]float64),
+		fbFree:     make(map[string]float64),
 		wchan:      make(map[string]*wchanCount),
 		wchanSelf:  make(map[string]*wchanCount),
 		signatures: make(map[string]*logSignature),
@@ -390,6 +401,27 @@ func (j *jobSignal) addFact(e *event.Event) {
 			j.utilSample = append(j.utilSample, e)
 		}
 
+	case gpuFBUsedMetric, gpuFBFreeMetric:
+		// The framebuffer gauges are device-level measurements; the exporter
+		// labels them with the pod it resolved from the process's cgroup, so
+		// the pod attribution above is what makes them the job's numbers.
+		// Zero is a reading, not a missing one: an empty card reads 0 used.
+		if e.Source != dcgmSource || e.EntityID == "" || e.Value.Kind != event.ValueNumeric {
+			return
+		}
+		v := e.Value.Numeric
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return
+		}
+		if e.Metric == gpuFBUsedMetric {
+			j.fbUsed[e.EntityID] = v
+		} else {
+			j.fbFree[e.EntityID] = v
+		}
+		if len(j.fbSample) < 8 {
+			j.fbSample = append(j.fbSample, e)
+		}
+
 	case metricRank:
 		// A rank is the node agent's statement that it can see this process.
 		// It is the coverage signal the compute-stalled rule needs: DCGM reads
@@ -557,18 +589,83 @@ func (j *jobSignal) rankCount() int { return len(j.ranks) }
 // medianUtil's: gr_engine_active, then sm_active, then gpu_util_ratio. The
 // values are not mixed across gauges, because their units differ.
 func (j *jobSignal) utilValues() ([]float64, bool) {
-	for _, m := range []map[string]float64{j.util, j.smActive, j.utilOther} {
-		if len(m) == 0 {
-			continue
-		}
-		vals := make([]float64, 0, len(m))
-		for _, v := range m {
-			vals = append(vals, v)
-		}
-		sort.Float64s(vals)
-		return vals, true
+	m := j.strongestUtil()
+	if len(m) == 0 {
+		return nil, false
 	}
-	return nil, false
+	vals := make([]float64, 0, len(m))
+	for _, v := range m {
+		vals = append(vals, v)
+	}
+	sort.Float64s(vals)
+	return vals, true
+}
+
+// strongestUtil returns the map of the strongest gauge that reported any card,
+// in the same order utilValues reads them. It is the set the job-level
+// utilisation judgement is built from.
+func (j *jobSignal) strongestUtil() map[string]float64 {
+	for _, m := range []map[string]float64{j.util, j.smActive, j.utilOther} {
+		if len(m) > 0 {
+			return m
+		}
+	}
+	return nil
+}
+
+// measuredDevices is every device that reported any utilisation gauge this
+// round. The framebuffer coverage test uses the union, not the strongest map:
+// a card the judgement saw through a fallback gauge is still a card whose
+// framebuffer must be accounted for, or a loading card could be left out of
+// the sum.
+func (j *jobSignal) measuredDevices() map[string]struct{} {
+	out := make(map[string]struct{}, len(j.util)+len(j.smActive)+len(j.utilOther))
+	for _, m := range []map[string]float64{j.util, j.smActive, j.utilOther} {
+		for device := range m {
+			out[device] = struct{}{}
+		}
+	}
+	return out
+}
+
+// fbTotals sums the framebuffer used and the framebuffer capacity over the
+// job's devices and returns how many devices contributed. It returns
+// ok=false unless every device that reported either half reported both: a
+// partial sum would understate the growth precisely on the card that is
+// loading, which is the one case this rule must not misread as idle.
+//
+// The device set is the union of the utilisation gauges and the framebuffer
+// gauges. A card the exporter knew well enough to label but whose utilisation
+// gauge is missing is still memory this job holds; leaving it out would let
+// its load hide behind the cards that did report.
+//
+// The capacity is used+free, not a driver constant: it is the denominator of
+// the 2% limit and it moves when a MIG profile changes.
+func (j *jobSignal) fbTotals() (used, capacity float64, devices int, ok bool) {
+	seen := j.measuredDevices()
+	for device := range j.fbUsed {
+		seen[device] = struct{}{}
+	}
+	for device := range j.fbFree {
+		seen[device] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return 0, 0, 0, false
+	}
+	for device := range seen {
+		u, hasUsed := j.fbUsed[device]
+		f, hasFree := j.fbFree[device]
+		if !hasUsed || !hasFree {
+			return 0, 0, 0, false
+		}
+		used += u
+		capacity += u + f
+		devices++
+	}
+	if capacity <= 0 {
+		return 0, 0, 0, false
+	}
+	return used, capacity, devices, true
 }
 
 // stragglerStats counts the cards below ratio of the job's median utilisation,
@@ -645,6 +742,26 @@ func (j *jobSignal) podList() []topology.PodKey {
 func (j *jobSignal) evidence() []*event.Event {
 	all := make([]*event.Event, 0,
 		len(j.utilSample)+len(j.wchanSample)+len(j.stepSample)+len(j.sigSample))
+	all = append(all, j.utilSample...)
+	all = append(all, j.wchanSample...)
+	all = append(all, j.stepSample...)
+	all = append(all, j.sigSample...)
+	return capEvents(all, 12)
+}
+
+// idleEvidence is the idle scene's evidence: the framebuffer that ruled out
+// loading, then the utilisation that judged idle, then the progress and wait
+// facts. It is separate from evidence so the detectors that never read the
+// framebuffer do not lose their own facts to eight extra gauges; the first
+// four framebuffer samples are enough to show the window was measured.
+func (j *jobSignal) idleEvidence() []*event.Event {
+	fb := j.fbSample
+	if len(fb) > 4 {
+		fb = fb[:4]
+	}
+	all := make([]*event.Event, 0,
+		len(fb)+len(j.utilSample)+len(j.wchanSample)+len(j.stepSample)+len(j.sigSample))
+	all = append(all, fb...)
 	all = append(all, j.utilSample...)
 	all = append(all, j.wchanSample...)
 	all = append(all, j.stepSample...)
