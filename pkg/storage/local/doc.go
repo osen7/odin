@@ -10,15 +10,15 @@
 //	  2026-09-20.jsonl    - One file per day, auto-rotated after 14 days
 //
 //	jobs/
-//	  bt-chgao3-xxx.json  - Job summaries, one file per sid (permanent)
-//	  bt-yuzhu21-yyy.json
+//	  job-1234.json        - Job summaries, one file per sid (permanent)
+//	  job-1235.json
 //
 //	timelines/
 //	  2026-09-21/
-//	    bt-chgao3-xxx.parquet  - DCGM metrics over time (14 day retention)
+//	    job-1234.parquet  - DCGM metrics over time (14 day retention)
 //
 //	incidents/
-//	  20260921-114523-bt-yuzhu21.json  - Diagnostic reports (permanent)
+//	  20260921-114523-job-1235.json  - Diagnostic reports (permanent)
 //
 //	index.db              - SQLite index for fast queries (can be rebuilt)
 //

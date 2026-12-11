@@ -28,7 +28,7 @@ func TestLocalStorage_AppendEvent(t *testing.T) {
 		Layer:     types.LayerScheduling,
 		Severity:  types.SeverityCritical,
 		Type:      "pod_pending",
-		SID:       "bt-test-123",
+		SID:       "job-1234",
 		Username:  "testuser",
 		Message:   "Gang scheduling failed",
 		Details:   map[string]interface{}{"gang_size": 17},
@@ -51,7 +51,7 @@ func TestLocalStorage_AppendEvent(t *testing.T) {
 
 	// Query back
 	events, err := store.QueryEvents(context.Background(), storage.EventQueryOpts{
-		SIDs: []string{"bt-test-123"},
+		SIDs: []string{"job-1234"},
 	})
 	if err != nil {
 		t.Fatalf("QueryEvents: %v", err)
@@ -76,7 +76,7 @@ func TestLocalStorage_UpsertJob(t *testing.T) {
 
 	submitTime := time.Now()
 	job := &types.Job{
-		SID:          "bt-test-job-1",
+		SID:          "job-1235",
 		Username:     "alice",
 		Framework:    types.FrameworkRay,
 		CRDKind:      "RayJob",
@@ -93,7 +93,7 @@ func TestLocalStorage_UpsertJob(t *testing.T) {
 	}
 
 	// Read back
-	summary, err := store.GetJob(context.Background(), "bt-test-job-1")
+	summary, err := store.GetJob(context.Background(), "job-1235")
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestLocalStorage_UpsertJob(t *testing.T) {
 	}
 
 	// Read updated
-	summary, err = store.GetJob(context.Background(), "bt-test-job-1")
+	summary, err = store.GetJob(context.Background(), "job-1235")
 	if err != nil {
 		t.Fatalf("GetJob (after update): %v", err)
 	}
@@ -141,7 +141,7 @@ func TestLocalStorage_CreateIncident(t *testing.T) {
 	incident := &types.Incident{
 		ID:        "inc-1",
 		Timestamp: time.Now(),
-		SID:       "bt-stuck-job",
+		SID:       "job-1236",
 		Username:  "bob",
 		Layer:     types.LayerScheduling,
 		Severity:  types.SeverityCritical,
@@ -162,7 +162,7 @@ func TestLocalStorage_CreateIncident(t *testing.T) {
 
 	// Query back
 	incidents, err := store.ListIncidents(context.Background(), storage.IncidentQueryOpts{
-		SIDs: []string{"bt-stuck-job"},
+		SIDs: []string{"job-1236"},
 	})
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)

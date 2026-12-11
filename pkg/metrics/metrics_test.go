@@ -12,7 +12,7 @@ import (
 // after the balanced_min field. The prefix and every key below it are byte-for-
 // byte what the trainer printed; do not "clean it up". A parser tested against
 // an invented format passes while production produces nothing.
-const prodLine = "(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100 - " +
+const prodLine = "(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100 - " +
 	"training/global_step:1100.0 - training/epoch:0.0 - " +
 	"critic/score/mean:0.9277246093843132 - critic/score/min:0.0 - critic/score/max:1.0 - " +
 	"critic/rewards/mean:0.9277246093843132 - actor/ppo_kl:0.000123 - actor/grad_norm:0.87 - " +
@@ -102,7 +102,7 @@ func TestParseWholeWhitelist(t *testing.T) {
 		keys = append(keys, raw)
 	}
 	sort.Strings(keys)
-	fields := []string{"(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100"}
+	fields := []string{"(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100"}
 	valueOf := make(map[string]float64, len(keys))
 	for i, raw := range keys {
 		v := float64(i) + 0.25
@@ -155,7 +155,7 @@ func TestParseSkipsInvalidValues(t *testing.T) {
 }
 
 func TestParseColourCodes(t *testing.T) {
-	line := "\x1b[36m(FullyAsyncTrainer pid=2253, ip=10.118.60.84)\x1b[0m step:1100 - " +
+	line := "\x1b[36m(FullyAsyncTrainer pid=2253, ip=198.51.100.84)\x1b[0m step:1100 - " +
 		"\x1b[32mactor/ppo_kl\x1b[0m:0.000123 - " +
 		"\x1b[33mcritic/rewards/mean:0.92\x1b[0m - " +
 		"\x1b[31mtiming_s/gen:57.3\x1b[0m"
@@ -177,7 +177,7 @@ func TestParseMissingAndUnknownFields(t *testing.T) {
 		line string
 	}{
 		{"empty", ""},
-		{"prefix and step only", "(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100 - training/global_step:1100.0"},
+		{"prefix and step only", "(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100 - training/global_step:1100.0"},
 		{"no whitelisted key", "step:1 - critic/score/mean:0.9 - training/epoch:3.0"},
 		// Exact key match, not substring: neither the canonical spelling nor a
 		// raw key with a suffix may match.
@@ -264,7 +264,7 @@ func TestStripANSIKeepsText(t *testing.T) {
 
 func longLine(fields int) string {
 	parts := make([]string, 0, fields)
-	parts = append(parts, "(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100")
+	parts = append(parts, "(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100")
 	for i := 1; i < fields; i++ {
 		switch {
 		case i == fields/2:

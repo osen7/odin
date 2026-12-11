@@ -48,8 +48,8 @@ import (
 const (
 	// The calibrated production job from docs/CALIBRATION.md. The sid is the
 	// document field logpipe groups by; one sid is one sequence.
-	e2eJob = "bt-kjlin-9a786cc5-97ba"
-	e2eSID = "bt-kjlin-9a786cc5-97ba-0"
+	e2eJob = "job-1234"
+	e2eSID = "job-1234-0"
 
 	e2eIndex    = "prod-training-job-log-v2-1-*"
 	e2ePageSize = 10 // small on purpose: forces Search across several pages
@@ -117,7 +117,7 @@ func e2ePhaseFault() e2eFixture {
 // production fixture. One non-whitelisted field is included on purpose so the
 // metrics whitelist is part of what runs.
 func e2eTrainerLine(step int, gen, update float64) string {
-	return fmt.Sprintf("\x1b[36m(FullyAsyncTrainer pid=2253, ip=10.118.60.84)\x1b[0m step:%d - "+
+	return fmt.Sprintf("\x1b[36m(FullyAsyncTrainer pid=2253, ip=198.51.100.84)\x1b[0m step:%d - "+
 		"training/global_step:%d.0 - training/epoch:0.0 - "+
 		"critic/rewards/mean:0.736 - actor/ppo_kl:-3.34e-6 - actor/grad_norm:0.202 - "+
 		"actor/entropy:0.317 - reward_bucket/all_right:0.0 - reward_bucket/all_wrong:0.0 - "+
@@ -136,7 +136,7 @@ func e2eTrainerLine(step int, gen, update float64) string {
 // It carries step:N but no training/global_step, so pkg/steplog must reject it:
 // a runner's step counter is not a training step.
 func e2eRunnerLine(step int) string {
-	return fmt.Sprintf("\x1b[36m(TaskRunnerV1 pid=1691, ip=10.118.60.106)\x1b[0m step:%d - "+
+	return fmt.Sprintf("\x1b[36m(TaskRunnerV1 pid=1691, ip=198.51.100.106)\x1b[0m step:%d - "+
 		"critic/score/mean:0.59765625 - critic/rewards/mean:0.59765625 - "+
 		"response/aborted_ratio:0.0 - actor/entropy:0.5630970597267151 - "+
 		"global_seqlen/min:51200.0 - global_seqlen/max:56320.0 - "+
@@ -149,7 +149,7 @@ func e2eRunnerLine(step int) string {
 // dropped and this document reached the pipeline, the event count assertions
 // would see it.
 func e2eNoiseLine(step int) string {
-	return fmt.Sprintf("(AgentLoopWorker pid=4401, ip=10.118.60.12) rollout batch %d complete - "+
+	return fmt.Sprintf("(AgentLoopWorker pid=4401, ip=198.51.100.12) rollout batch %d complete - "+
 		"response/aborted_ratio:0.0 - tokens:4096", step)
 }
 
@@ -322,8 +322,8 @@ func (f *e2eFakeES) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"_source": map[string]any{
 				"@timestamp": d.ts.UTC().Format(time.RFC3339Nano),
 				"sid":        d.sid,
-				"pod":        "bt-kjlin-9a786cc5-97ba-worker-0",
-				"hostname":   "xj-gnode-60-001",
+				"pod":        "job-1234-worker-0",
+				"hostname":   "node-a",
 				"stream":     "stderr",
 				"message":    d.msg,
 			},

@@ -65,7 +65,7 @@ func TestNormalizeRules(t *testing.T) {
 		},
 		{
 			name: "path",
-			in:   "Failed at /xj-home/agentinfra/hzwen/train_outputs/run/ky.log:12",
+			in:   "Failed at /shared/train/agentinfra/alice/train_outputs/run/ky.log:12",
 			want: "Failed at <path>",
 			ok:   true,
 		},
@@ -101,7 +101,7 @@ func TestNormalizeRules(t *testing.T) {
 		},
 		{
 			name: "process prefix",
-			in:   "\x1b[36m(_GatewayActor pid=12869, ip=10.118.60.88)\x1b[0m ERROR:2026-12-09 17:21:01,592:Messages failed",
+			in:   "\x1b[36m(_GatewayActor pid=12869, ip=198.51.100.88)\x1b[0m ERROR:2026-12-09 17:21:01,592:Messages failed",
 			want: "ERROR:<ts>:Messages failed",
 			ok:   true,
 		},
@@ -131,15 +131,15 @@ func TestNormalizeRules(t *testing.T) {
 	}
 }
 
-// The three printings below are real lines from the 51 MB log on 10.118.60.88.
+// The three printings below are real lines from the 51 MB log on 198.51.100.88.
 // They differ in process, timestamp, IP and even where the path begins (the
 // exception text is truncated at different lengths by different callers), and
 // they are one failure.
 func streamFailureLines() []string {
 	return []string{
-		"\x1b[36m(_GatewayActor pid=12869, ip=10.118.60.88)\x1b[0m ERROR:2026-12-09 17:21:01,592:Messages stream generation failed: HTTPException: uts/2026-[REDACTED]2-09/[REDACTED]5-37-42/frozen-source/verl/aster/src/aster/sglang/srt/managers/scheduler/dspark_lifecycle.py\", line 560, in generate_ready",
-		"\x1b[36m(_GatewayActor pid=13401, ip=10.118.60.105)\x1b[0m ERROR:2026-12-09 17:26:18,048:Messages stream generation failed: HTTPException: [REDACTED]2-09/[REDACTED]5-37-42/frozen-source/verl/aster/src/aster/sglang/srt/managers/scheduler/dspark_lifecycle.py\", line 560, in generate_ready",
-		"\x1b[36m(_GatewayActor pid=12848, ip=10.118.60.90)\x1b[0m ERROR:2026-12-09 17:20:57,679:Messages stream generation failed: ValueError: Spark user context supports text blocks only",
+		"\x1b[36m(_GatewayActor pid=12869, ip=198.51.100.88)\x1b[0m ERROR:2026-12-09 17:21:01,592:Messages stream generation failed: HTTPException: uts/2026-[REDACTED]2-09/[REDACTED]5-37-42/frozen-source/verl/aster/src/aster/sglang/srt/managers/scheduler/dspark_lifecycle.py\", line 560, in generate_ready",
+		"\x1b[36m(_GatewayActor pid=13401, ip=198.51.100.105)\x1b[0m ERROR:2026-12-09 17:26:18,048:Messages stream generation failed: HTTPException: [REDACTED]2-09/[REDACTED]5-37-42/frozen-source/verl/aster/src/aster/sglang/srt/managers/scheduler/dspark_lifecycle.py\", line 560, in generate_ready",
+		"\x1b[36m(_GatewayActor pid=12848, ip=198.51.100.90)\x1b[0m ERROR:2026-12-09 17:20:57,679:Messages stream generation failed: ValueError: Spark user context supports text blocks only",
 	}
 }
 
@@ -161,7 +161,7 @@ func TestNormalizeRealStreamFailureIsStable(t *testing.T) {
 	if !strings.Contains(sigs[0], "<path>") {
 		t.Errorf("signature %q has no <path>: the path was not folded", sigs[0])
 	}
-	for _, leak := range []string{"10.118.60.", "12869", "13401", "2026-12-09"} {
+	for _, leak := range []string{"198.51.100.", "12869", "13401", "2026-12-09"} {
 		if strings.Contains(sigs[0], leak) {
 			t.Errorf("signature %q still carries %q", sigs[0], leak)
 		}
@@ -176,7 +176,7 @@ func TestNormalizeRealStreamFailureIsStable(t *testing.T) {
 // The claude line is the second failure the log repeated thousands of times. Its
 // prefix and timestamp differ on every printing and nothing else does.
 func TestNormalizeRealClaudeLineIsStable(t *testing.T) {
-	a := "\x1b[36m(_run_agent_runner_ray_task pid=18490, ip=10.118.60.105)\x1b[0m 2026-12-09 17:23:03 | …nts.claude_code.agent | WARNING  | claude_code: claude exited 1"
+	a := "\x1b[36m(_run_agent_runner_ray_task pid=18490, ip=198.51.100.105)\x1b[0m 2026-12-09 17:23:03 | …nts.claude_code.agent | WARNING  | claude_code: claude exited 1"
 	b := "\x1b[36m(_run_agent_runner_ray_task pid=17754)\x1b[0m 2026-12-09 17:24:53 | …nts.claude_code.agent | WARNING  | claude_code: claude exited 1"
 	sa, oka := Normalize(a)
 	sb, okb := Normalize(b)

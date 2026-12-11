@@ -609,7 +609,7 @@ type liveGPU struct {
 }
 
 // liveVeRLScrape is a read-only DCGM scrape of a production VeRL job:
-// 32 H200 across 4 nodes, namespace xjdlp3-agent-cogllm-h200-reserved, taken
+// 32 H200 across 4 nodes, namespace training-pool-agent-cogllm-h200-reserved, taken
 // while the job had been running 30h. Values are verbatim.
 //
 // The job declares no parallelism anywhere Odin can see it, which is the whole
@@ -619,38 +619,38 @@ type liveGPU struct {
 // for experience, and the rollout half generating it. Nothing in the cluster
 // says so; only the memory and the engine counters do.
 var liveVeRLScrape = []liveGPU{
-	{"xj-gnode-60-020", 0, 109588, 0.000063, 0.000000},
-	{"xj-gnode-60-020", 1, 109592, 0.000062, 0.000000},
-	{"xj-gnode-60-020", 2, 110584, 0.000063, 0.000000},
-	{"xj-gnode-60-020", 3, 107414, 0.000063, 0.000000},
-	{"xj-gnode-60-020", 4, 104578, 0.000062, 0.000000},
-	{"xj-gnode-60-020", 5, 112832, 0.000063, 0.000000},
-	{"xj-gnode-60-020", 6, 109294, 0.000062, 0.000000},
-	{"xj-gnode-60-020", 7, 105128, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 0, 110638, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 1, 108440, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 2, 103642, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 3, 110170, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 4, 105056, 0.000062, 0.000000},
-	{"xj-gnode-60-040", 5, 102628, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 6, 106102, 0.000063, 0.000000},
-	{"xj-gnode-60-040", 7, 105548, 0.000063, 0.000000},
-	{"xj-gnode-60-028", 0, 74025, 0.834453, 0.067226},
-	{"xj-gnode-60-028", 1, 74169, 0.823370, 0.069869},
-	{"xj-gnode-60-028", 2, 77265, 0.840615, 0.075202},
-	{"xj-gnode-60-028", 3, 74169, 0.834275, 0.072277},
-	{"xj-gnode-60-028", 4, 75005, 0.828129, 0.067366},
-	{"xj-gnode-60-028", 5, 75549, 0.823880, 0.069215},
-	{"xj-gnode-60-028", 6, 75025, 0.823312, 0.071180},
-	{"xj-gnode-60-028", 7, 76229, 0.820386, 0.074227},
-	{"xj-gnode-60-024", 0, 78503, 0.863911, 0.070250},
-	{"xj-gnode-60-024", 1, 74467, 0.861266, 0.068515},
-	{"xj-gnode-60-024", 2, 74451, 0.858852, 0.073587},
-	{"xj-gnode-60-024", 3, 75327, 0.861131, 0.074252},
-	{"xj-gnode-60-024", 4, 76489, 0.863497, 0.064887},
-	{"xj-gnode-60-024", 5, 76505, 0.867592, 0.067862},
-	{"xj-gnode-60-024", 6, 76089, 0.862410, 0.070855},
-	{"xj-gnode-60-024", 7, 75885, 0.860988, 0.074004},
+	{"node-a", 0, 109588, 0.000063, 0.000000},
+	{"node-a", 1, 109592, 0.000062, 0.000000},
+	{"node-a", 2, 110584, 0.000063, 0.000000},
+	{"node-a", 3, 107414, 0.000063, 0.000000},
+	{"node-a", 4, 104578, 0.000062, 0.000000},
+	{"node-a", 5, 112832, 0.000063, 0.000000},
+	{"node-a", 6, 109294, 0.000062, 0.000000},
+	{"node-a", 7, 105128, 0.000063, 0.000000},
+	{"node-d", 0, 110638, 0.000063, 0.000000},
+	{"node-d", 1, 108440, 0.000063, 0.000000},
+	{"node-d", 2, 103642, 0.000063, 0.000000},
+	{"node-d", 3, 110170, 0.000063, 0.000000},
+	{"node-d", 4, 105056, 0.000062, 0.000000},
+	{"node-d", 5, 102628, 0.000063, 0.000000},
+	{"node-d", 6, 106102, 0.000063, 0.000000},
+	{"node-d", 7, 105548, 0.000063, 0.000000},
+	{"node-c", 0, 74025, 0.834453, 0.067226},
+	{"node-c", 1, 74169, 0.823370, 0.069869},
+	{"node-c", 2, 77265, 0.840615, 0.075202},
+	{"node-c", 3, 74169, 0.834275, 0.072277},
+	{"node-c", 4, 75005, 0.828129, 0.067366},
+	{"node-c", 5, 75549, 0.823880, 0.069215},
+	{"node-c", 6, 75025, 0.823312, 0.071180},
+	{"node-c", 7, 76229, 0.820386, 0.074227},
+	{"node-b", 0, 78503, 0.863911, 0.070250},
+	{"node-b", 1, 74467, 0.861266, 0.068515},
+	{"node-b", 2, 74451, 0.858852, 0.073587},
+	{"node-b", 3, 75327, 0.861131, 0.074252},
+	{"node-b", 4, 76489, 0.863497, 0.064887},
+	{"node-b", 5, 76505, 0.867592, 0.067862},
+	{"node-b", 6, 76089, 0.862410, 0.070855},
+	{"node-b", 7, 75885, 0.860988, 0.074004},
 }
 
 func liveScrapeEvents() []*event.Event {
@@ -677,8 +677,8 @@ func TestGroupByBehavior_LiveVeRLScrape(t *testing.T) {
 
 	// The split has to fall on the idle/busy line, not merely be 16/16 by
 	// luck. Both nodes of a half must agree, and the halves must differ.
-	idle := groups.byEntity["gpu-0@xj-gnode-60-020"]
-	busy := groups.byEntity["gpu-0@xj-gnode-60-028"]
+	idle := groups.byEntity["gpu-0@node-a"]
+	busy := groups.byEntity["gpu-0@node-c"]
 	if idle == busy {
 		t.Fatalf("the parked half and the generating half landed in the same group (%d)", idle)
 	}
@@ -697,8 +697,8 @@ func TestGroupByBehavior_LiveVeRLScrape(t *testing.T) {
 	// This is what lets a host-level event, which names no device, still be
 	// compared against the right sixteen GPUs.
 	for node, want := range map[string]int{
-		"xj-gnode-60-020": idle, "xj-gnode-60-040": idle,
-		"xj-gnode-60-028": busy, "xj-gnode-60-024": busy,
+		"node-a": idle, "node-d": idle,
+		"node-c": busy, "node-b": busy,
 	} {
 		got := groups.groupOf(&event.Event{NodeID: node, EntityID: node})
 		if got != want {
@@ -751,11 +751,11 @@ func TestGroupByBehavior_SplitSurvivesPhaseTransition(t *testing.T) {
 		t.Fatalf("group sizes = %v, want [16 16] — memory alone must hold the split "+
 			"when both halves are computing, or the grouping flaps between ticks", sizes)
 	}
-	trainID := groups.byEntity["gpu-0@xj-gnode-60-020"]
+	trainID := groups.byEntity["gpu-0@node-a"]
 	for _, g := range liveVeRLScrape {
 		want := trainID
 		if g.fbMiB < 90000 {
-			want = groups.byEntity["gpu-0@xj-gnode-60-028"]
+			want = groups.byEntity["gpu-0@node-c"]
 		}
 		entity := fmt.Sprintf("gpu-%d@%s", g.gpu, g.node)
 		if got := groups.byEntity[entity]; got != want {
@@ -802,8 +802,8 @@ func TestGroupByBehavior_IdleClusterDoesNotDistortActiveJob(t *testing.T) {
 	// What matters is not the total group count — the idle cards may land
 	// wherever — but that the job's own 16/16 split is still there and still
 	// falls on the train/rollout line.
-	train := groups.byEntity["gpu-0@xj-gnode-60-020"]
-	rollout := groups.byEntity["gpu-0@xj-gnode-60-028"]
+	train := groups.byEntity["gpu-0@node-a"]
+	rollout := groups.byEntity["gpu-0@node-c"]
 	if train == rollout {
 		t.Fatalf("the job's two halves collapsed into group %d once idle cards "+
 			"from other jobs were in the same scrape", train)

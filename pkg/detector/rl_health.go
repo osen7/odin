@@ -42,7 +42,7 @@ import (
 // # Calibration
 //
 // The thresholds were first replayed against one production RL job
-// (bt-kjlin-9a786cc5-97ba, verl_megatron, ~8 hours, 102 trainer steps; the
+// (job-1234, verl_megatron, ~8 hours, 102 trainer steps; the
 // numbers and the defects they exposed are in docs/CALIBRATION.md). The replay
 // found three rules that could not fire on an update-dominated job:
 //

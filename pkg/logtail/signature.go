@@ -22,7 +22,7 @@ import (
 // for grouping, not evidence: the evidence is the sample line kept beside it,
 // and the operator reads that when a count is worth investigating. The rules are
 // the ones that were needed to collapse the production log measured on
-// 10.118.60.88 (51 MB, 322k lines): timestamps, process prefixes, UUIDs, paths,
+// 198.51.100.88 (51 MB, 322k lines): timestamps, process prefixes, UUIDs, paths,
 // numbers and quoted payloads are what differ between two printings of one
 // failure.
 

@@ -21,10 +21,10 @@ import (
 //
 //	/var/lib/odin-hub/
 //	  events/2026-09-21.jsonl      - append-only daily files
-//	  jobs/bt-chgao3-xxx.json      - one file per job
+//	  jobs/job-1234.json           - one file per job
 //	  timelines/2026-09-21/        - daily subdirs
-//	    bt-chgao3-xxx.parquet
-//	  incidents/20260921-114523-bt-yuzhu21.json
+//	    job-1234.parquet
+//	  incidents/20260921-114523-job-1235.json
 //	  index.db                     - SQLite index
 type LocalStorage struct {
 	rootDir string

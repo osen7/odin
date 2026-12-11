@@ -65,14 +65,14 @@ func entryHit(symbol string, pid uint32, ts, id uint64) uprobe.Hit {
 func TestObserver_ResolveThenConnect(t *testing.T) {
 	o := NewObserver(uprobe.NewFakeBackend())
 
-	if !o.Add(entryHit(SymbolResolve, 100, 10, 0x1000), sockaddrInet("10.118.60.34", 18515)) {
+	if !o.Add(entryHit(SymbolResolve, 100, 10, 0x1000), sockaddrInet("198.51.100.34", 18515)) {
 		t.Fatal("resolve was not recorded")
 	}
 	want := Peer{
 		PID:       100,
 		Local:     "0x1000",
-		Remote:    "10.118.60.34:18515",
-		RemoteIP:  "10.118.60.34",
+		Remote:    "198.51.100.34:18515",
+		RemoteIP:  "198.51.100.34",
 		Port:      18515,
 		Event:     EventResolve,
 		State:     StateActive,
@@ -90,7 +90,7 @@ func TestObserver_ResolveThenConnect(t *testing.T) {
 
 	// The connect for the same cm_id and address updates the record instead of
 	// adding a second one: this is the dedupe the endpoint identity exists for.
-	if !o.Add(entryHit(SymbolConnect, 100, 20, 0x1000), sockaddrInet("10.118.60.34", 18515)) {
+	if !o.Add(entryHit(SymbolConnect, 100, 20, 0x1000), sockaddrInet("198.51.100.34", 18515)) {
 		t.Fatal("connect was not recorded")
 	}
 	peers = o.Peers()
@@ -106,7 +106,7 @@ func TestObserver_ResolveThenConnect(t *testing.T) {
 		t.Fatalf("got %d summaries, want 1", len(sum))
 	}
 	s := sum[0]
-	if s.PID != 100 || s.RemoteIP != "10.118.60.34" || s.Peers != 1 || s.Active != 1 || s.Disconnected != 0 {
+	if s.PID != 100 || s.RemoteIP != "198.51.100.34" || s.Peers != 1 || s.Active != 1 || s.Disconnected != 0 {
 		t.Errorf("summary = %+v", s)
 	}
 	if s.Resolves != 1 || s.Connects != 1 || s.Disconnects != 0 {

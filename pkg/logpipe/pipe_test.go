@@ -25,7 +25,7 @@ import (
 // after the balanced_min field. The prefix and every key below it are byte-for-
 // byte what the trainer printed; the tests below derive their inputs from it
 // rather than inventing a friendlier format.
-const prodLine = "(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100 - " +
+const prodLine = "(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100 - " +
 	"training/global_step:1100.0 - training/epoch:0.0 - " +
 	"critic/score/mean:0.9277246093843132 - critic/score/min:0.0 - critic/score/max:1.0 - " +
 	"critic/rewards/mean:0.9277246093843132 - actor/ppo_kl:0.000123 - actor/grad_norm:0.87 - " +
@@ -451,12 +451,12 @@ func TestNewNilProviderDefaultsToVerl(t *testing.T) {
 }
 
 // taskRunnerLine is a real TaskRunnerV1 line from the production index (shape
-// and values from bt-chgao3-bc73e58c-68de), truncated after the sequence-length
+// and values from job-1234), truncated after the sequence-length
 // fields. The production line is 45 KiB and also carries training/global_step
 // further down; this sample keeps only the head and the seq.* block so the test
 // proves the seq metrics are parsed from a runner line independently of the
 // step marker.
-const taskRunnerLine = "\x1b[36m(TaskRunnerV1 pid=1691, ip=10.118.60.106)\x1b[0m step:7 - " +
+const taskRunnerLine = "\x1b[36m(TaskRunnerV1 pid=1691, ip=198.51.100.106)\x1b[0m step:7 - " +
 	"critic/score/mean:0.59765625 - critic/rewards/mean:0.59765625 - " +
 	"response/aborted_ratio:0.0 - actor/entropy:0.5630970597267151 - " +
 	"global_seqlen/min:19014.0 - global_seqlen/max:119664.0 - " +

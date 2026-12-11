@@ -184,11 +184,11 @@ func TestPoolRolesMatch(t *testing.T) {
 		pool string
 		want string
 	}{
-		{"xjdlp3-cog1-cogllm-h200-reserved", RoleService},
-		{"xjdlp3-cog1-h200-reserved", RoleDebug},
-		{"xjdlp3-coding-cogllm-h200-reserved", RoleTrain},
-		{"xjdlp3-infra-cogllm-h200-reserved", ""},
-		{"XJDLP3-COD1-H200", ""}, // no key is a subsequence of an unrelated word
+		{"training-pool-cog1-cogllm-h200-reserved", RoleService},
+		{"training-pool-cog1-h200-reserved", RoleDebug},
+		{"training-pool-coding-cogllm-h200-reserved", RoleTrain},
+		{"training-pool-infra-cogllm-h200-reserved", ""},
+		{"TRAINING-POOL-COD1-H200", ""}, // no key is a subsequence of an unrelated word
 		{"", ""},
 	}
 	for _, tc := range cases {
@@ -201,7 +201,7 @@ func TestPoolRolesMatch(t *testing.T) {
 func TestPoolRoleCaseInsensitiveAndDeterministicTie(t *testing.T) {
 	cfg := Default()
 	cfg.Cluster.PoolRoles = map[string]string{"cog1": RoleDebug}
-	if got := cfg.PoolRole("XJDLP3-COG1-H200"); got != RoleDebug {
+	if got := cfg.PoolRole("TRAINING-POOL-COG1-H200"); got != RoleDebug {
 		t.Errorf("PoolRole is not case insensitive: %q", got)
 	}
 

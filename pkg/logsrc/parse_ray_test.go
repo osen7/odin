@@ -9,7 +9,7 @@ import (
 func TestParseRayHostOOM(t *testing.T) {
 	// Real line from /root/ky.log
 	line := `ray.exceptions.OutOfMemoryError: 15 worker(s) were killed due to the node running
-low on memory. Memory on the node (IP: 10.118.60.90, ID: 7da46f9cd9d9802b8847c3f349ca2de24e546bbe55dd94b7bfa4c15a) was
+low on memory. Memory on the node (IP: 198.51.100.90, ID: 7da46f9cd9d9802b8847c3f349ca2de24e546bbe55dd94b7bfa4c15a) was
 1885.40GB / 1920.00GB (0.981978); OOM kill reason`
 
 	p := ParseRayLog(line)
@@ -20,8 +20,8 @@ low on memory. Memory on the node (IP: 10.118.60.90, ID: 7da46f9cd9d9802b8847c3f
 	if p.Type != "oom_host" {
 		t.Errorf("type: want oom_host, got %s", p.Type)
 	}
-	if p.NodeIP != "10.118.60.90" {
-		t.Errorf("node IP: want 10.118.60.90, got %s", p.NodeIP)
+	if p.NodeIP != "198.51.100.90" {
+		t.Errorf("node IP: want 198.51.100.90, got %s", p.NodeIP)
 	}
 	if p.Severity != types.SeverityCritical {
 		t.Errorf("severity: want critical, got %v", p.Severity)
@@ -45,7 +45,7 @@ low on memory. Memory on the node (IP: 10.118.60.90, ID: 7da46f9cd9d9802b8847c3f
 func TestParseRayTaskError(t *testing.T) {
 	// Extract exception type and actor context
 	line := `ray.exceptions.RayTaskError(OutOfMemoryError): ray::TaskRunnerV1.run()
-  (pid=1216, ip=10.118.60.105, actor_id=e46acd91923246b7a46784a702000000,
+  (pid=1216, ip=198.51.100.105, actor_id=e46acd91923246b7a46784a702000000,
    repr=<verl.trainer.main_ppo.TaskRunnerV1 object at 0xdb6ef377b00>)`
 
 	p := ParseRayLog(line)
@@ -65,13 +65,13 @@ func TestParseRayTaskError(t *testing.T) {
 	if ip, ok := p.Details["actor_id"].(string); !ok || ip != "e46acd91923246b7a46784a702000000" {
 		t.Errorf("actor_id mismatch, got %v", p.Details["actor_id"])
 	}
-	if p.NodeIP != "10.118.60.105" {
-		t.Errorf("node IP: want 10.118.60.105, got %s", p.NodeIP)
+	if p.NodeIP != "198.51.100.105" {
+		t.Errorf("node IP: want 198.51.100.105, got %s", p.NodeIP)
 	}
 }
 
 func TestParseRayJobTerminal(t *testing.T) {
-	line := `Job 'bt-hzwen-e0e08c12-e84f' failed with exit code 1`
+	line := `Job 'job-1234' failed with exit code 1`
 
 	p := ParseRayLog(line)
 	if p == nil {
@@ -81,8 +81,8 @@ func TestParseRayJobTerminal(t *testing.T) {
 	if p.Type != "job_terminal" {
 		t.Errorf("type: want job_terminal, got %s", p.Type)
 	}
-	if jobID, ok := p.Details["job_id"].(string); !ok || jobID != "bt-hzwen-e0e08c12-e84f" {
-		t.Errorf("job_id: want bt-hzwen-e0e08c12-e84f, got %v", p.Details["job_id"])
+	if jobID, ok := p.Details["job_id"].(string); !ok || jobID != "job-1234" {
+		t.Errorf("job_id: want job-1234, got %v", p.Details["job_id"])
 	}
 	if status, ok := p.Details["status"].(string); !ok || status != "failed" {
 		t.Errorf("status: want failed, got %v", p.Details["status"])

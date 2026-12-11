@@ -147,7 +147,7 @@ func buildIBFixture(t *testing.T) string {
 }
 
 func TestRDMAPortState(t *testing.T) {
-	s := NewRDMASourceAt(buildIBFixture(t), "xj-gnode-60-001")
+	s := NewRDMASourceAt(buildIBFixture(t), "node-a")
 
 	events := s.Collect()
 
@@ -184,7 +184,7 @@ func TestRDMAPortState(t *testing.T) {
 
 	// Node identity must be on every event, or nothing can be correlated.
 	for _, ev := range events {
-		if ev.NodeID != "xj-gnode-60-001" || ev.Source != "sysfs" {
+		if ev.NodeID != "node-a" || ev.Source != "sysfs" {
 			t.Fatalf("event missing identity: %+v", ev)
 		}
 	}

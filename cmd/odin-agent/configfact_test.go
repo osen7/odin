@@ -184,8 +184,8 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
 		"/usr/bin/timeout", "4500s", "bash",
-		"/xj-home/user/job-1/entry.sh")
-	writeFile(t, filepath.Join(dir, "root", "xj-home", "user", "job-1",
+		"/shared/train/user/job-1/entry.sh")
+	writeFile(t, filepath.Join(dir, "root", "shared", "train", "user", "job-1",
 		"run", ".hydra", "config.yaml"), agentHydraConfig)
 
 	events, stats := newFactSource("node-a", root, false).collect(1)
@@ -194,7 +194,7 @@ func TestFactSource_HostJobConfigFacts(t *testing.T) {
 	if len(cfgs) != 11 {
 		t.Fatalf("host config facts = %d, want 11: %v", len(cfgs), cfgs)
 	}
-	wantEntity := "host:10010:/xj-home/user/job-1/entry.sh"
+	wantEntity := "host:10010:/shared/train/user/job-1/entry.sh"
 	for _, e := range cfgs {
 		if e.EntityID != wantEntity {
 			t.Errorf("%s entity = %q, want %q", e.Metric, e.EntityID, wantEntity)

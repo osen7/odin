@@ -39,7 +39,7 @@
 // # Why the query filters on content
 //
 // A production job's log is dominated by rollout output. Measured on
-// bt-kjlin-9a786cc5-97ba: a 60-minute window held 16,231 documents and four
+// job-1234: a 60-minute window held 16,231 documents and four
 // trainer lines, and the first 5000 documents -- the old cap -- contained
 // exactly those four. Fetching the window and selecting client-side therefore
 // spends the whole document budget on lines that carry no whitelisted metric.

@@ -52,13 +52,13 @@ malformed
 }
 
 func TestUserOf(t *testing.T) {
-	users := map[uint32]string{0: "root", 20091: "hlfan5"}
+	users := map[uint32]string{0: "root", 20091: "alice"}
 	tests := []struct {
 		uid  int
 		want string
 	}{
 		{0, "root"},
-		{20091, "hlfan5"},
+		{20091, "alice"},
 		// An unlisted account falls back to its number, which is the honest
 		// answer on this cluster: ordinary accounts live in LDAP.
 		{20200, "20200"},

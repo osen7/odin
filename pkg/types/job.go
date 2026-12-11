@@ -17,7 +17,7 @@ const (
 // It spans CRDs (RayJob/PyTorchJob), pods, and runtime state.
 type Job struct {
 	// Identity (from labels)
-	SID       string    `json:"sid"`       // bt-chgao3-e5fbe1ac-4d49
+	SID       string    `json:"sid"`       // job-1234
 	Username  string    `json:"username"`  // ky-username label
 	Framework Framework `json:"framework"` // Inferred from CRD kind
 

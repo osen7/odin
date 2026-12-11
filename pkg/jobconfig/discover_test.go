@@ -273,11 +273,11 @@ func TestDiscoverer_HostJobReadsHydraConfig(t *testing.T) {
 	writeTestFile(t, filepath.Join(worker, "cmdline"),
 		"/usr/bin/python3\x00code/train.py\x00--rank\x0016\x00")
 	launcher := filepath.Join(proc, "101")
-	writeTestFile(t, filepath.Join(launcher, "cmdline"), entryCmdline("/xj-home/user/job-1"))
-	writeTestFile(t, filepath.Join(launcher, "root", "xj-home", "user", "job-1",
+	writeTestFile(t, filepath.Join(launcher, "cmdline"), entryCmdline("/shared/train/user/job-1"))
+	writeTestFile(t, filepath.Join(launcher, "root", "shared", "train", "user", "job-1",
 		"run", ".hydra", "config.yaml"), hydraConfig)
 
-	entity := "host:10010:/xj-home/user/job-1/entry.sh"
+	entity := "host:10010:/shared/train/user/job-1/entry.sh"
 	d := NewDiscoverer(proc)
 	d.NodeID = "node-a"
 	targets := []Target{
@@ -331,11 +331,11 @@ func TestDiscoverer_PodAndHostCoexist(t *testing.T) {
 		"run", ".hydra", "config.yaml"), hydraWithTP(2))
 
 	host := filepath.Join(proc, "200")
-	writeTestFile(t, filepath.Join(host, "cmdline"), entryCmdline("/xj-home/host-1"))
-	writeTestFile(t, filepath.Join(host, "root", "xj-home", "host-1",
+	writeTestFile(t, filepath.Join(host, "cmdline"), entryCmdline("/shared/train/host-1"))
+	writeTestFile(t, filepath.Join(host, "root", "shared", "train", "host-1",
 		"run", ".hydra", "config.yaml"), hydraWithTP(4))
 
-	hostEntity := "host:10010:/xj-home/host-1/entry.sh"
+	hostEntity := "host:10010:/shared/train/host-1/entry.sh"
 	d := NewDiscoverer(proc)
 	d.NodeID = "node-a"
 	events, stats := d.Collect(1, []Target{
@@ -386,9 +386,9 @@ func TestDiscoverer_PodAndHostCoexist(t *testing.T) {
 // and is counted, exactly like a pod job. Being a host job must not turn an
 // unreadable path into a silent skip or a fabricated fact.
 func TestDiscoverer_HostJobUnreadableCountsNoEvent(t *testing.T) {
-	proc := fakeProc(t, 100, entryCmdline("/xj-home/job-1"), nil)
+	proc := fakeProc(t, 100, entryCmdline("/shared/train/job-1"), nil)
 	d := NewDiscoverer(proc)
-	entity := "host:10010:/xj-home/job-1/entry.sh"
+	entity := "host:10010:/shared/train/job-1/entry.sh"
 	targets := []Target{{PID: 100, HostEntity: entity}}
 
 	events, stats := d.Collect(1, targets)
@@ -932,7 +932,7 @@ func TestDiscoverStats_String(t *testing.T) {
 	}
 }
 
-// The measured feijie4 shape: the job is started through a keep-alive shell, so
+// The measured alice shape: the job is started through a keep-alive shell, so
 // cwd is "/" and the only pointer to the run directory is PWD in the
 // environment. The config is the launcher's environment dump, a JSON object
 // whose values are strings and whose keys are upper case.
@@ -948,11 +948,11 @@ func TestDiscoverer_PWDAndDriverEnvJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dir, "environ"),
-		"PWD=/xj-home/user/job-1\x00"+
+		"PWD=/shared/train/user/job-1\x00"+
 			"PYTHONPATH=/frozen-source/verl:/frozen-source/uni-agent\x00")
 	writeTestFile(t, filepath.Join(dir, "maps"),
 		"7f00-7f01 r-xp 00000000 00:3b 1 /opt/cache/spark_megatron_sglang/python/bin/python3.12\n")
-	writeTestFile(t, filepath.Join(dir, "root", "xj-home", "user", "job-1", "driver_env.json"), `{
+	writeTestFile(t, filepath.Join(dir, "root", "shared", "train", "user", "job-1", "driver_env.json"), `{
 	  "WORLD_SIZE": "32",
 	  "TP": "8",
 	  "PIPELINE_MODEL_PARALLEL_SIZE": "2",
@@ -1061,7 +1061,7 @@ func TestDiscoverer_NoConfigNoFacts(t *testing.T) {
 func TestDiscoverer_FrameworkAcrossProcesses(t *testing.T) {
 	root := t.TempDir()
 	proc := filepath.Join(root, "proc")
-	run := "/xj-home/user/job-1"
+	run := "/shared/train/user/job-1"
 
 	wrapper := filepath.Join(proc, "100")
 	if err := os.MkdirAll(wrapper, 0o755); err != nil {
@@ -1082,7 +1082,7 @@ func TestDiscoverer_FrameworkAcrossProcesses(t *testing.T) {
 		"7f02-7f03 r-xp 00000000 00:3b 1 /opt/cache/spark_megatron_sglang/python/bin/python3.12\n")
 	// The PWD base is interpreted against the process that supplied it: in a
 	// pod every rank shares one root, so the wrapper's root is the right place.
-	writeTestFile(t, filepath.Join(wrapper, "root", "xj-home", "user", "job-1", "driver_env.json"),
+	writeTestFile(t, filepath.Join(wrapper, "root", "shared", "train", "user", "job-1", "driver_env.json"),
 		`{"WORLD_SIZE": "8"}`)
 
 	events, _ := NewDiscoverer(proc).Collect(1, []Target{

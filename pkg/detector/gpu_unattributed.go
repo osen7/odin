@@ -418,7 +418,7 @@ func gpuEventNode(e *event.Event) string {
 	return ""
 }
 
-// gpuDeviceName turns "gpu-3@xj-gnode-60-126" into "gpu-3" for a report.
+// gpuDeviceName turns "gpu-3@node-a" into "gpu-3" for a report.
 func gpuDeviceName(entityID string) string {
 	if i := strings.IndexByte(entityID, '@'); i > 0 {
 		return entityID[:i]

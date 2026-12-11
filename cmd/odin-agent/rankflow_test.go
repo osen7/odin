@@ -28,8 +28,8 @@ const (
 	// The measured host job: a relative script under an output cwd, and an
 	// absolute --runtime that is the stable root. The cwd is deliberately not
 	// the code checkout, which is why dirname(entry) alone would be wrong.
-	testHostRuntime = "/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b"
-	testHostCwd     = "/xj-home/pretraininfra/danliu/code/rsi/spark-x26-loop-bench/self-distill-scale-sft-20261207"
+	testHostRuntime = "/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b"
+	testHostCwd     = "/shared/train/pretraininfra/alice/code/rsi/spark-x26-loop-bench/self-distill-scale-sft-20261207"
 )
 
 // podCgroup is the cgroup v2 path the kubelet's systemd driver writes for a
@@ -385,7 +385,7 @@ func TestFactSource_HostJobFacts(t *testing.T) {
 	proc := filepath.Join(root, "proc")
 	dir := addHostProc(t, proc, 500, 10010, envBlock("PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
-		"/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
+		"/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
 		"code/train_self_distill.py",
 		"--runtime", testHostRuntime,
 		"--mode", "loop2_only_copied",
@@ -1074,7 +1074,7 @@ func TestFactSource_EmitsOneUserFactPerEntity(t *testing.T) {
 			"RANK="+strconv.Itoa(int(pid-100)),
 			"CUDA_VISIBLE_DEVICES=0",
 			"USER=someone",
-		), namedPodCgroup(testPodUIDSystemd, "bt-job-0"), "python3\n")
+		), namedPodCgroup(testPodUIDSystemd, "job-1234"), "python3\n")
 	}
 	events, stats := newFactSource("node-a", root, false).collect(1000)
 

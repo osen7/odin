@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	gpuTestNode = "xj-gnode-60-126"
+	gpuTestNode = "node-a"
 	testGiB     = float64(1 << 30)
 )
 
@@ -451,8 +451,8 @@ func TestGPUUnattributed_TwoDevicesOnOneNodeAreOneScene(t *testing.T) {
 // to carry it so the incident is actionable; a holder on another node and a
 // pod process must not leak in.
 func TestGPUUnattributed_HostRankHolderInDetail(t *testing.T) {
-	const entity = "host:10148:/xj-home/pretraininfra/user/job/train.py"
-	const otherEntity = "host:10000:/xj-home/someone-else/other.sh"
+	const entity = "host:10148:/shared/train/pretraininfra/user/job/train.py"
+	const otherEntity = "host:10000:/shared/train/someone-else/other.sh"
 
 	d := &GPUUnattributedDetector{}
 	round := func(ts uint64) []*event.Event {
@@ -492,7 +492,7 @@ func TestGPUUnattributed_HostRankHolderInDetail(t *testing.T) {
 // The gpu_device fact is not deployed yet. It has to be consumed when present
 // and the scene has to remain complete when it is absent.
 func TestGPUUnattributed_GPUDeviceFactTolerated(t *testing.T) {
-	const entity = "host:10149:/xj-home/pretraininfra/user/job/other.py"
+	const entity = "host:10149:/shared/train/pretraininfra/user/job/other.py"
 
 	d := &GPUUnattributedDetector{}
 	round := func(ts uint64) []*event.Event {
@@ -603,7 +603,7 @@ func TestGPUUnattributed_EntitySuffixIsNodeFallback(t *testing.T) {
 // shape does not promise a pid. Facts for one entity are one holder with one
 // pid label each; a pid-less fact must not add a duplicate bare entity.
 func TestGPUUnattributed_HolderProcessesMergeByEntity(t *testing.T) {
-	const entity = "host:10148:/xj-home/pretraininfra/user/job/train.py"
+	const entity = "host:10148:/shared/train/pretraininfra/user/job/train.py"
 	d := &GPUUnattributedDetector{}
 	round := func(ts uint64) []*event.Event {
 		return []*event.Event{
@@ -663,13 +663,13 @@ func TestGPUUnattributedNamesTheHolderAccount(t *testing.T) {
 			testGPUAllocated(uint64(round), gpuTestNode, 0),
 			{
 				TS: uint64(round), Kind: event.KindConfigFact, Source: "procfs",
-				EntityID: "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh",
-				Metric:   "user", Value: event.Value{Kind: event.ValueText, Text: "fyyuan"},
+				EntityID: "host:10148:/shared/train/agentinfra/alice/test-each.sh",
+				Metric:   "user", Value: event.Value{Kind: event.ValueText, Text: "alice"},
 				NodeID: gpuTestNode, PID: 277533,
 			},
 			{
 				TS: uint64(round), Kind: event.KindConfigFact, Source: "procfs",
-				EntityID: "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh",
+				EntityID: "host:10148:/shared/train/agentinfra/alice/test-each.sh",
 				Metric:   "rank", Value: event.Value{Kind: event.ValueNumeric, Numeric: 0},
 				NodeID: gpuTestNode, PID: 277533,
 			},
@@ -680,10 +680,10 @@ func TestGPUUnattributedNamesTheHolderAccount(t *testing.T) {
 		t.Fatalf("scenes = %d, want 1", len(scenes))
 	}
 	joined := strings.Join(scenes[0].Detail, "\n")
-	if !strings.Contains(joined, "fyyuan") {
+	if !strings.Contains(joined, "alice") {
 		t.Errorf("Detail does not name the account:\n%s", joined)
 	}
-	if !strings.Contains(joined, "host:10148:/xj-home/agentinfra/fyyuan/test-each.sh") {
+	if !strings.Contains(joined, "host:10148:/shared/train/agentinfra/alice/test-each.sh") {
 		t.Errorf("Detail does not keep the entity:\n%s", joined)
 	}
 }

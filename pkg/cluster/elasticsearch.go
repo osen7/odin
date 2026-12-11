@@ -255,7 +255,7 @@ func (c *ESLogClient) page(ctx context.Context, body []byte) ([]ESLogHit, []any,
 	// line is 17-45 KiB (a task-runner line is the larger one). A 500-hit page
 	// is therefore ~22 MiB, so an 8 MiB cap cut the JSON mid-object and the
 	// only symptom was "unexpected end of JSON input" -- measured on
-	// bt-chgao3-bc73e58c-68de.
+	// job-1234.
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil, nil, fmt.Errorf("elasticsearch log source: read response: %w", err)

@@ -14,7 +14,7 @@ func TestK8sStatusUsesConfiguredLabels(t *testing.T) {
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 
 	node := statusNode("node-a")
-	node.Labels = map[string]string{"pool-name": "xjdlp3-cog1-h200-reserved"}
+	node.Labels = map[string]string{"pool-name": "training-pool-cog1-h200-reserved"}
 
 	pod := statusPod("train-0", "training", "", corev1.PodRunning)
 	pod.Labels["custom-sid"] = "sid-x"
@@ -36,7 +36,7 @@ func TestK8sStatusUsesConfiguredLabels(t *testing.T) {
 	}
 
 	pool := statusFact(t, got, "node-a", "", MetricNodePool)
-	if pool.Value.Text != "xjdlp3-cog1-h200-reserved" {
+	if pool.Value.Text != "training-pool-cog1-h200-reserved" {
 		t.Errorf("node.pool = %q", pool.Value.Text)
 	}
 	role := statusFact(t, got, "node-a", "", MetricNodePoolRole)
@@ -51,12 +51,12 @@ func TestK8sStatusUsesConfiguredLabels(t *testing.T) {
 func TestK8sStatusDefaultProfilePublishesNoRole(t *testing.T) {
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	node := statusNode("node-a")
-	node.Labels = map[string]string{"reserved": "xjdlp3-agent-cogllm-h200-reserved"}
+	node.Labels = map[string]string{"reserved": "training-pool-agent-cogllm-h200-reserved"}
 
 	src := NewK8sStatusSource(newStatusTestClient(t, node))
 	got := scrapeStatus(t, src, now)
 
-	if e := statusFact(t, got, "node-a", "", MetricNodePool); e.Value.Text != "xjdlp3-agent-cogllm-h200-reserved" {
+	if e := statusFact(t, got, "node-a", "", MetricNodePool); e.Value.Text != "training-pool-agent-cogllm-h200-reserved" {
 		t.Errorf("node.pool = %q", e.Value.Text)
 	}
 	for _, e := range got {

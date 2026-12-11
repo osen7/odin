@@ -5,7 +5,7 @@
 //
 // A production verl line carries 1409 key:value fields:
 //
-//	(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:1100 - training/global_step:1100.0 - ...
+//	(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:1100 - training/global_step:1100.0 - ...
 //
 // At one step per second one job emits 1409 values a second. Ten concurrent
 // jobs emit ~14k/s, 1.2 billion a day, and Odin reads 25 of them. Parsing the

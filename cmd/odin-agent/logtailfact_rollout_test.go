@@ -12,9 +12,9 @@ import (
 
 // rolloutStatusLine is the production status line shape: an ANSI-wrapped
 // launcher prefix, the marker, and the three fields the parser reads. The values
-// are the ones measured on feijie4's 88-minute step-0 job.
+// are the ones measured on alice's 88-minute step-0 job.
 func rolloutStatusLine(step, sample int, elapsed float64) string {
-	return fmt.Sprintf("\x1b[36m(ManagedTaskRunner pid=4242, ip=10.118.60.88)\x1b[0m "+
+	return fmt.Sprintf("\x1b[36m(ManagedTaskRunner pid=4242, ip=198.51.100.88)\x1b[0m "+
 		"[RolloutServerStatus] time=2026-12-09T16:48:48+08:00 sample=%d training_step=%d "+
 		"interval_seconds=60.000 elapsed_seconds=%v servers=32\n", sample, step, elapsed)
 }

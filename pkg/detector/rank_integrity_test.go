@@ -516,12 +516,12 @@ func TestJobNameFromPod_PidFallbackIsNotAJob(t *testing.T) {
 func TestRankIntegrityGroupsPodsByTheJobFactNotTheName(t *testing.T) {
 	evs := []*event.Event{
 		// The join: entity is the job, PodName is the pod.
-		{EntityID: "bt-hzwen-1eacd4f2-c0cc", PodName: "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b"},
+		{EntityID: "job-1234", PodName: "job-1234-rc-workers-worker-62j2x-1-rcq9b"},
 	}
 	sid := jobOfEvent(
-		&event.Event{EntityID: "pid-1", PodName: "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b"},
-		"bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b", "pid-1", podToJob(evs))
-	if sid != "bt-hzwen-1eacd4f2-c0cc" {
+		&event.Event{EntityID: "pid-1", PodName: "job-1234-rc-workers-worker-62j2x-1-rcq9b"},
+		"job-1234-rc-workers-worker-62j2x-1-rcq9b", "pid-1", podToJob(evs))
+	if sid != "job-1234" {
 		t.Errorf("job = %q, want the job the pod belongs to", sid)
 	}
 }

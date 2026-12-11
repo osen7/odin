@@ -4,7 +4,7 @@
 // # Why aggregates and not facts
 //
 // The agent's facts name their subject: an entity like
-// "host:10148:/xj-home/agentinfra/fyyuan/workspace/x3_ep2_.../test-each.sh".
+// "host:10148:/shared/train/agentinfra/alice/workspace/x3_ep2_.../test-each.sh".
 // Each distinct entity is a distinct time series to Prometheus, and a cluster
 // of 128 nodes carries thousands of processes whose paths change with every
 // run. Publishing the facts themselves would make the number of series a
@@ -139,7 +139,7 @@ type Snapshot struct {
 // Exporter posts snapshots to one VictoriaMetrics import endpoint.
 //
 // URL is the complete import endpoint, for example
-// http://10.118.10.6:8480/insert/0/prometheus/api/v1/import/prometheus.
+// http://203.0.113.6:8480/insert/0/prometheus/api/v1/import/prometheus.
 // Node is the label every exported series carries. Interval is the cadence the
 // caller's loop uses; Export itself does not sleep or rate-limit.
 type Exporter struct {

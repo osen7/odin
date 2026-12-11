@@ -12,11 +12,11 @@ import (
 )
 
 // The three failures below are the production shapes measured in ky.log on
-// 10.118.60.88. Two of them repeat, one does not; the repeated ones must become
+// 198.51.100.88. Two of them repeat, one does not; the repeated ones must become
 // facts, the one-off must not.
 const (
 	sigLineHTTP = "ERROR:2026-12-09 17:21:01,592:Messages stream generation failed: " +
-		"HTTPException: /xj-home/agentinfra/hzwen/run/frozen-source/verl/aster/dspark_lifecycle.py\", line 560, in generate_ready\n"
+		"HTTPException: /shared/train/agentinfra/alice/run/frozen-source/verl/aster/dspark_lifecycle.py\", line 560, in generate_ready\n"
 	sigLineValue = "ERROR:2026-12-09 17:20:57,679:Messages stream generation failed: " +
 		"ValueError: Spark user context supports text blocks only\n"
 	sigLineOnce = "WARNING:2026-12-09 17:23:03,000:claude_code: claude exited 1\n"

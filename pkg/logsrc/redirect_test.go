@@ -73,20 +73,20 @@ func TestParseRedirects_RejectsRelativeAndDevNull(t *testing.T) {
 func TestParseRedirects_RealPyTorchJobEntrypoint(t *testing.T) {
 	arg := `kylog="/repo1/dlp/ky-job-log/` + "`date +'%Y%m%d'`" + `" ;mkdir -p -m 775 ${kylog} ` +
 		`> /dev/null 2>&1; kylog=${kylog}/ptjob; mkdir -p -m 775 ${kylog} > /dev/null 2>&1;` +
-		`su chgao3 -c "chmod u+x /xj-home/agent/chgao3/workspace/tools/run.sh; ` +
-		`/bin/bash /xj-home/agent/chgao3/workspace/tools/run.sh |& ` +
-		`tee -i /xj-home/agent/chgao3/workspace/tools/ky.log ;exit \${PIPESTATUS[0]}"` +
-		`|& tee -i ${kylog}/bt-chgao3-infer-ptjob.log;export EXIT_CODE=${PIPESTATUS[0]}; exit $EXIT_CODE`
+		`su alice -c "chmod u+x /shared/train/agent/alice/workspace/tools/run.sh; ` +
+		`/bin/bash /shared/train/agent/alice/workspace/tools/run.sh |& ` +
+		`tee -i /shared/train/agent/alice/workspace/tools/ky.log ;exit \${PIPESTATUS[0]}"` +
+		`|& tee -i ${kylog}/job-1234-infer-ptjob.log;export EXIT_CODE=${PIPESTATUS[0]}; exit $EXIT_CODE`
 
 	got := ParseRedirects([]string{"/bin/bash", "-c"}, []string{arg})
 
 	// The literal inner path is resolvable and must be found.
-	if !has(got, "/xj-home/agent/chgao3/workspace/tools/ky.log") {
+	if !has(got, "/shared/train/agent/alice/workspace/tools/ky.log") {
 		t.Errorf("missed resolvable literal tee target; got %v", got)
 	}
 	// The ${kylog} target is not resolvable and must not be emitted.
 	for _, p := range got {
-		if p == "/bt-chgao3-infer-ptjob.log" {
+		if p == "/job-1234-infer-ptjob.log" {
 			t.Error("emitted a path from an unexpanded ${kylog} prefix")
 		}
 	}

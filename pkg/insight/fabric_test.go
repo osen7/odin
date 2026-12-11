@@ -239,7 +239,7 @@ func TestOutliersAreNamedAndAscending(t *testing.T) {
 
 func TestSplitDeviceKey(t *testing.T) {
 	cases := []struct{ key, node, device string }{
-		{"gpu-3@xj-gnode-60-088", "xj-gnode-60-088", "nvidia3"},
+		{"gpu-3@node-a", "node-a", "nvidia3"},
 		{"gpu-0@node-a", "node-a", "nvidia0"},
 		{"nvidia7", "", "nvidia7"},
 	}

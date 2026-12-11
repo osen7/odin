@@ -18,12 +18,12 @@ const realLabels = `gpu="3",UUID="GPU-590ee3c9-8b29-8561-f1bb-7ae814629a42",` +
 	`DCGM_FI_DEV_OEM_INFOROM_VER="2.1",DCGM_FI_DEV_SERIAL="1754824044550",` +
 	`DCGM_FI_DEV_VBIOS_VERSION="96.00.A5.00.03",DCGM_FI_DRIVER_VERSION="595.58.03",` +
 	`DCGM_FI_NVML_VERSION="13.595.58.03",container="ray-worker",` +
-	`namespace="xjdlp3-agent-cogllm-h200-reserved",` +
-	`pod="bt-feijie4-13e081f3-615a-rc-workers-worker-wc2bx-2-kxwdn"`
+	`namespace="training-pool-agent-cogllm-h200-reserved",` +
+	`pod="job-1234-rc-workers-worker-wc2bx-2-kxwdn"`
 
 func parseOne(t *testing.T, body string) []*event.Event {
 	t.Helper()
-	return parsePrometheusText(strings.NewReader(body), "xj-gnode-60-083",
+	return parsePrometheusText(strings.NewReader(body), "node-a",
 		time.UnixMilli(1700000000000))
 }
 
@@ -43,16 +43,16 @@ func TestParse_XID48_UncorrectableECC(t *testing.T) {
 	if e.Source != "dcgm" {
 		t.Errorf("source: got %s, want dcgm", e.Source)
 	}
-	if e.EntityID != "gpu-3@xj-gnode-60-083" {
-		t.Errorf("entity: got %s, want gpu-3@xj-gnode-60-083", e.EntityID)
+	if e.EntityID != "gpu-3@node-a" {
+		t.Errorf("entity: got %s, want gpu-3@node-a", e.EntityID)
 	}
-	if e.NodeID != "xj-gnode-60-083" {
+	if e.NodeID != "node-a" {
 		t.Errorf("node: got %s", e.NodeID)
 	}
-	if e.PodName != "bt-feijie4-13e081f3-615a-rc-workers-worker-wc2bx-2-kxwdn" {
+	if e.PodName != "job-1234-rc-workers-worker-wc2bx-2-kxwdn" {
 		t.Errorf("pod: got %s", e.PodName)
 	}
-	if e.Namespace != "xjdlp3-agent-cogllm-h200-reserved" {
+	if e.Namespace != "training-pool-agent-cogllm-h200-reserved" {
 		t.Errorf("namespace: got %s", e.Namespace)
 	}
 
@@ -155,7 +155,7 @@ func TestParse_SBE_ReportsAdvanceNotTotal(t *testing.T) {
 		return "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{" + realLabels + "} " + v + "\n"
 	}
 	parse := func(v string) []*event.Event {
-		return s.parseMetrics(strings.NewReader(line(v)), "xj-gnode-60-083", time.Now())
+		return s.parseMetrics(strings.NewReader(line(v)), "node-a", time.Now())
 	}
 
 	// First sight of a large total says nothing: these errors were corrected
@@ -295,7 +295,7 @@ func TestParse_UnallocatedDeviceHasNoPod(t *testing.T) {
 	if e.PodName != "" || e.Namespace != "" {
 		t.Errorf("expected no pod correlation, got %s/%s", e.Namespace, e.PodName)
 	}
-	if e.EntityID != "gpu-7@xj-gnode-60-083" {
+	if e.EntityID != "gpu-7@node-a" {
 		t.Errorf("entity: got %s", e.EntityID)
 	}
 }

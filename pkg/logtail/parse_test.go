@@ -9,17 +9,17 @@ import (
 //
 // realLineTrainerHead is the first ~700 bytes of line 85645 of
 //
-//	/xj-home/agentinfra/hzwen/train_outputs/30b_cc_megatron_sglang_colocate_async/
+//	/shared/train/agentinfra/alice/train_outputs/30b_cc_megatron_sglang_colocate_async/
 //	outputs/2026-12-09/10-38-49/ky.log
 //
-// on 10.118.60.87, read on 2026-12-09 15:2x from the container of pid 408163
+// on 198.51.100.87, read on 2026-12-09 15:2x from the container of pid 408163
 // through /proc/408163/root. The line is 39 542 bytes and carries 1409 fields;
 // `training/global_step` sits at byte 32 769, far past the part a unit test
 // should hold, so the fixture keeps the head verbatim and appends the two fields
 // the assertions read, with values copied from that same line. Nothing is made
 // up; what is missing is 32 KB of metrics this parser does not read.
 const (
-	realLineHead = "\x1b[36m(Runner pid=1425, ip=10.118.60.89)\x1b[0m step:4 - " +
+	realLineHead = "\x1b[36m(Runner pid=1425, ip=198.51.100.89)\x1b[0m step:4 - " +
 		"training/rollout_failure/evicted_samples:61.0 - " +
 		"training/sample_dispatch/published_sessions:190.07537154989384 - " +
 		"training/sample_dispatch/dispatched_prompts:23.856687898089174 - " +
@@ -46,8 +46,8 @@ func TestParseLineVerlRealTrainerLine(t *testing.T) {
 	if !ok {
 		t.Fatal("ParseLine did not recognise the production trainer line")
 	}
-	if seq != "Runner/10.118.60.89/1425" {
-		t.Errorf("seq = %q, want Runner/10.118.60.89/1425", seq)
+	if seq != "Runner/198.51.100.89/1425" {
+		t.Errorf("seq = %q, want Runner/198.51.100.89/1425", seq)
 	}
 	if sl.Step != 4 {
 		t.Errorf("Step = %d, want 4", sl.Step)
@@ -89,7 +89,7 @@ func TestParseLineVerlDeclinesNonTrainer(t *testing.T) {
 // pkg/steplog: the local step and the global one differ, and the global one is
 // what "how far has training got" means.
 func TestParseLineVerlPrefersGlobalStep(t *testing.T) {
-	line := "(FullyAsyncTrainer pid=2253, ip=10.118.60.84) step:4 - training/global_step:7.0 - " +
+	line := "(FullyAsyncTrainer pid=2253, ip=198.51.100.84) step:4 - training/global_step:7.0 - " +
 		"training/epoch:0.0 - perf/mfu/actor_infer:0.108"
 	sl, seq, ok := ParseLine(line)
 	if !ok {
@@ -98,7 +98,7 @@ func TestParseLineVerlPrefersGlobalStep(t *testing.T) {
 	if sl.Step != 7 {
 		t.Errorf("Step = %d, want the global step 7, not the local 4", sl.Step)
 	}
-	if seq != "FullyAsyncTrainer/10.118.60.84/2253" {
+	if seq != "FullyAsyncTrainer/198.51.100.84/2253" {
 		t.Errorf("seq = %q", seq)
 	}
 	if sl.Tokens != 0 {
@@ -113,7 +113,7 @@ func TestParseLineVerlPrefersGlobalStep(t *testing.T) {
 // that has step:N and no global step (documented in pkg/logsrc): a trainer's
 // metric set without the progress counter is still a step.
 func TestParseLineVerlNoGlobalStepStillATrainer(t *testing.T) {
-	line := "(Trainer pid=3073, ip=10.118.60.7) step:1100 - critic/score/mean:0.9 - actor/ppo_kl:-3.34e-6"
+	line := "(Trainer pid=3073, ip=198.51.100.7) step:1100 - critic/score/mean:0.9 - actor/ppo_kl:-3.34e-6"
 	sl, _, ok := ParseLine(line)
 	if !ok {
 		t.Fatal("ParseLine rejected a trainer line with no global step")
@@ -194,7 +194,7 @@ func TestParseLineGeneric(t *testing.T) {
 func TestParseLineRejectsNoise(t *testing.T) {
 	for _, line := range []string{
 		"",
-		"(AgentLoopWorker pid=4401, ip=10.118.60.12) rollout batch 4 complete - response/aborted_ratio:0.0 - tokens:4096",
+		"(AgentLoopWorker pid=4401, ip=198.51.100.12) rollout batch 4 complete - response/aborted_ratio:0.0 - tokens:4096",
 		"\x1b[36m(AgentFrameworkWorker pid=10712)\x1b[0m   File \"gateway_control.py\", line 97, in __call__",
 		"2026-12-09 10:41:19,116\tINFO cli.py:42 -- Job submission server address",
 	} {

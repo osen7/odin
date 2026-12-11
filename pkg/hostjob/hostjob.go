@@ -202,7 +202,7 @@ func identifyPath(uid int, cmdline []string, cwd string) (Identity, bool) {
 	// Rule 3: the runtime directory. Checked before the .py rule because a
 	// command line such as
 	//
-	//	python code/train.py --runtime /xj-home/.../spark-x2.6-4b
+	//	python code/train.py --runtime /shared/train/.../spark-x2.6-4b
 	//
 	// carries both, and the absolute runtime directory is the stable root
 	// while the relative script is resolved against a cwd that is often the

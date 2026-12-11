@@ -283,7 +283,7 @@ func (d *RankIntegrityDetector) groupByJob(
 	// publishes one fact per pod whose entity is the job and whose PodName is
 	// the pod, so the mapping is already in the round. The name convention is
 	// the fallback, and on this platform it does not parse: a pod is called
-	// "bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b", so every pod
+	// "job-1234-rc-workers-worker-62j2x-1-rcq9b", so every pod
 	// became its own "job" and its eight ranks were compared against the job's
 	// thirty-two -- four critical incidents per job, every round.
 	podSID := podToJob(all)

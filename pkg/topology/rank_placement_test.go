@@ -11,21 +11,21 @@ import (
 )
 
 const (
-	testRayCluster = "bt-jingye11-dfa4a475-0797-rc"
+	testRayCluster = "job-1234-rc"
 	testRayPodName = testRayCluster + "-workers-worker-%s-%d-%s"
 )
 
 // testNodes is the production ordinal -> node mapping reported for this job:
-// 1 -> xj-gnode-60-020, 2 -> 060-013, ..., 8 -> 060-086.
+// 1 -> node-d, 2 -> node-b, ..., 8 -> node-h.
 var testNodes = []string{
-	"xj-gnode-60-020",
-	"xj-gnode-60-013",
-	"xj-gnode-60-006",
-	"xj-gnode-60-042",
-	"xj-gnode-60-027",
-	"xj-gnode-60-018",
-	"xj-gnode-60-026",
-	"xj-gnode-60-086",
+	"node-d",
+	"node-b",
+	"node-a",
+	"node-g",
+	"node-f",
+	"node-c",
+	"node-e",
+	"node-h",
 }
 
 // rayWorkerPod builds one pod in the production shape: a Ray worker that
@@ -227,17 +227,17 @@ func TestRayWorkerOrdinalWithNumericSegments(t *testing.T) {
 	}{
 		{
 			name: "production shape",
-			pod:  "bt-jingye11-dfa4a475-0797-rc-workers-worker-a1b2c-1-9f3k2",
+			pod:  "job-1234-rc-workers-worker-a1b2c-1-9f3k2",
 			want: 1,
 		},
 		{
 			name: "random suffix and hash are both numeric",
-			pod:  "bt-jingye11-dfa4a475-0797-rc-workers-worker-12345-3-67890",
+			pod:  "job-1234-rc-workers-worker-12345-3-67890",
 			want: 3,
 		},
 		{
 			name: "all leading and trailing segments numeric",
-			pod:  "bt-12345678-9999-rc-workers-worker-00001-12-00002",
+			pod:  "job-12345678-9999-rc-workers-worker-00001-12-00002",
 			want: 12,
 		},
 	}
