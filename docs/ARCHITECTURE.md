@@ -33,22 +33,22 @@
 
 ---
 
-## 2. 数据来源（四层，全部只读）
+## 2. 数据来源（全部只读）
 
 | 层 | 来源 | 拿到什么 |
 |---|---|---|
-| **L0 内核文件系统** | `/proc/<pid>/{environ,cgroup,cmdline,fd,stat}`、`/proc/net/*`、`/sys/class/infiniband/*` | RANK、WORLD_SIZE、CUDA_VISIBLE_DEVICES、pod UID、持有的设备、通信对端、RDMA 端口状态、线程等待通道 |
-| **L1 eBPF** | kprobe `vfs_read`/`vfs_write`、`tcp_retransmit_skb` | 进程级 IO 延迟直方图（p50/p99、ops、bytes）、TCP 重传（含 10 秒单秒峰值） |
-| **L2 K8s API** | pods、ownerReferences、`nvidia.com/gpu` 申请、Events | 作业类型、调度归属、卡数、失败原因 |
-| **L3 本地日志文件** | 进程 fd 指向的文件、run 目录、`/var/log/pods/...` | 步号、步时长、token 数、hydra / driver 配置 |
+| **内核文件系统** | `/proc/<pid>/{environ,cgroup,cmdline,fd,stat}`、`/proc/net/*`、`/sys/class/infiniband/*` | RANK、WORLD_SIZE、CUDA_VISIBLE_DEVICES、pod UID、持有的设备、通信对端、RDMA 端口状态、线程等待通道 |
+| **eBPF** | kprobe `vfs_read`/`vfs_write`、`tcp_retransmit_skb` | 进程级 IO 延迟直方图（p50/p99、ops、bytes）、TCP 重传（含 10 秒单秒峰值） |
+| **K8s API** | pods、ownerReferences、`nvidia.com/gpu` 申请、Events | 作业类型、调度归属、卡数、失败原因 |
+| **本地日志文件** | 进程 fd 指向的文件、run 目录、`/var/log/pods/...` | 步号、步时长、token 数、hydra / driver 配置 |
 
-**L3 的取舍**：不依赖 Elasticsearch 与 filebeat，直接 tail 进程自己在写的文件。代价是日志行本身没有时钟，事件时间只能取「读到它的那一轮」；收益是换任何集群都能用，因为进程写的文件是 POSIX 的，ES 不是。
+**本地日志的取舍**：不依赖 Elasticsearch 与 filebeat，直接 tail 进程自己在写的文件。代价是日志行本身没有时钟，事件时间只能取「读到它的那一轮」；收益是换任何集群都能用，因为进程写的文件是 POSIX 的，ES 不是。
 
 **唯一的外部组件是 `dcgm-exporter`**。它是 GPU 集群的底座（和 kubelet 一样），读的是 NVML。自己重写一遍 NVML 采集器会多出 XID/ECC 解码、MIG、驱动版本差异，并且每次 `nvidia-smi` 调用都是一次上下文初始化——实测 150 ms，会和训练进程争驱动锁。因此不重写，不可用时显式降级。
 
 ---
 
-## 3. 身份模型（四层降级，最后一层是「不认识」）
+## 3. 身份模型（四级降级，最后一级是「不认识」）
 
 ```
 pod UID
@@ -158,18 +158,54 @@ bt-hzwen-1eacd4f2-c0cc    verl(orch) sglang(rollout) megatron(train) ...    rl-p
 
 ---
 
-## 9. 已知缺口
+
+## 9. 诊断链：一条事实要经过五道关
+
+分层不是代码结构，是**你看一个作业时眼睛走的顺序**。每一关的产出是下一关的唯一输入，所以任何一关断掉，下游只能显示「看不见」。
+
+| 关 | 做什么 | 输入 | 产出 | 断了会怎样 |
+|---|---|---|---|---|
+| **① 观测** | 从节点和集群读出事实 | `/proc`、`/sys`、eBPF、K8s API、本地日志 | `rank=17`、`io_read_lat_us_p99=650` | 没有事实，后面全空 |
+| **② 归属** | 把事实绑到作业和 rank | pod UID、`RANK`、cgroup、cmdline | 「这条事实属于 `job-1234` 的 rank 3」 | 归不上的计入 `unattributed`，作业视图里那一格是 `-` |
+| **③ 快照** | 按作业聚合 | 已归属的事实 | `UTIL 0.92/0.98`、`STEP 9`、`STUCK pipe_read×16` | 缺列就判不了，状态只能 `unknown` |
+| **④ 判定** | 阈值 + 跨轮确认 | 快照 | 场景：`job_idle`、`job_compute_stalled`、`net_fabric` | 没有消费方的指标等于白采 |
+| **⑤ 事故** | 稳定对象 + 证据链 | 场景 | `Incident`：名字由 `(场景, 主体)` 决定，复发复用并累加 `occurrences` | 每次复发开新对象，列表失去意义 |
+
+### 一条真实链路
+
+```text
+① 观测   节点上的 rank 进程稳定在 pipe_read，IO p99 = 650µs
+② 归属   cgroup 的 pod UID → 作业；RANK → 第几号
+         → 「16 个 rank 卡在管道读，属于同一个作业」
+③ 快照   UTIL 0.92/0.98（在算）、STEP 9（11 分 45 秒未动）、STUCK pipe_read×16
+④ 判定   在算(p99 ≥ 2%) 且 连续 10 轮无推进  → job_compute_stalled
+⑤ 事故   对象 odin-job-compute-stalled-<hash>，连续 2 轮确认后创建
+```
+
+读出来的一句话：**在算，但流水线堵住了**——不是 GPU 慢，不是数值炸，也不是网络。
+
+### 断在哪一关，就查哪一关
+
+| 现象 | 断在 | 先看什么 |
+|---|---|---|
+| 整列都是 `-` | ① | 这个节点有没有 agent、`tail_sources` 是多少 |
+| IO/TCP 没进任何作业 | ② | `unattributed` 的**分类**（系统进程 / 已退出 / pod 内无 rank） |
+| 有数据但 `STATE=unknown` | ③ | `coverage.witnesses` 是否为空、`Progressing` 的 reason |
+| 采到了却从不报警 | ④ | 规则是否注册、阈值是否永远够不到 |
+| 每次复发都是新对象 | ⑤ | 对象名是否由 `(场景, 主体)` 决定 |
+
+## 10. 已知缺口
 
 | 缺口 | 影响 |
 |---|---|
 | 大部分节点没有部署 agent | rank、设备、日志、IO、网络只在装了 agent 的节点上可见 |
 | 步数据依赖日志格式 | 目前认 verl trainer 行、Megatron `iteration N/M`、rollout `training_step` |
 | `dcgm-exporter` 不可用 | GPU 列全空并降级为 unknown |
-| L3 验证（事件是否真实）、L5 处置 | 未实现 |
+| 事件真实性核验、自动处置 | 未实现 |
 
 ---
 
-## 10. 三个必须记住的坑
+## 11. 三个必须记住的坑
 
 1. **实体维度不一致会静默丢数据**：发布方在 pod 上、消费方在作业上，双方都不报错，结果是「功能都在、线上全空」。
 2. **按命名规范猜身份**：`bt-xxx-rc-workers-worker-62j2x-1-rcq9b` 这类带生成后缀的名字解析不出来，退化成「每 pod 一个作业」。
