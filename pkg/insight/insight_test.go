@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	testSID  = "bt-kjlin-9a786cc5-97ba-0"
+	testSID  = "job-1234-0"
 	testNS   = "training"
 	testWall = 160000.0 // ms, the balanced step every fixture starts from
 )
@@ -554,10 +554,10 @@ func TestNoHeartbeatNote(t *testing.T) {
 // between an object and a 422 nobody reads.
 func TestObjName(t *testing.T) {
 	cases := map[string]string{
-		"bt-kjlin-9a786cc5-97ba-0": "bt-kjlin-9a786cc5-97ba-0",
-		"Job_A:1":                  "job-a-1",
-		"__a__":                    "a",
-		"":                         "",
+		"job-1234-0": "job-1234-0",
+		"Job_A:1":    "job-a-1",
+		"__a__":      "a",
+		"":           "",
 	}
 	for in, want := range cases {
 		if got := objName(in); got != want {

@@ -213,8 +213,8 @@ func TestInventoryClassifiesEveryRule(t *testing.T) {
 		pid:  103,
 		uid:  testUserUID,
 		comm: "python",
-		args: []string{"python", "/xj-home/cog8/hlfan5/train.py", "--steps", "100"},
-		cwd:  "/xj-home/cog8/hlfan5",
+		args: []string{"python", "/shared/train/cog8/alice/train.py", "--steps", "100"},
+		cwd:  "/shared/train/cog8/alice",
 	})
 	// Rule 3 without a nameable job: an interactive shell. It is still a host
 	// process and still listed; only its Entity is empty.
@@ -277,7 +277,7 @@ func TestInventoryClassifiesEveryRule(t *testing.T) {
 		{100, ClassJob, "pod:" + testPodUID, "10004"},
 		{101, ClassJob, "host:0:/opt/code/train.py", "root"},
 		{102, ClassJob, "ray:02000000", "20091"},
-		{103, ClassHost, "host:20091:/xj-home/cog8/hlfan5/train.py", "20091"},
+		{103, ClassHost, "host:20091:/shared/train/cog8/alice/train.py", "20091"},
 		{104, ClassHost, "", "20091"},
 		{105, ClassSystem, "", "root"},
 		{106, ClassSystem, "", "systemd-resolve"},

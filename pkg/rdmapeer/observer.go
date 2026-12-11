@@ -75,8 +75,8 @@ const (
 type Peer struct {
 	PID      uint32
 	Local    string // cm_id handle, e.g. "0x55d0c0e2a100"; empty if unreadable
-	Remote   string // "10.118.60.34:18515" or "[2001:db8::1]:18515"
-	RemoteIP string // "10.118.60.34"
+	Remote   string // "198.51.100.34:18515" or "[2001:db8::1]:18515"
+	RemoteIP string // "198.51.100.34"
 	Port     int
 	Event    string // most recent event: resolve, connect or disconnect
 	State    State

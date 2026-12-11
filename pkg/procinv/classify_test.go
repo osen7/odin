@@ -363,22 +363,22 @@ func TestHostEntity(t *testing.T) {
 			// hostjob's own rules win over the coarse chain: a script path is
 			// precise and stable, a directory is neither.
 			name: "entry script beats the working directory",
-			args: []string{"bash", "/xj-home/cog8/hlfan5/launch.sh", "arg"},
-			cwd:  "/xj-home/cog8/hlfan5",
-			want: "host:20091:/xj-home/cog8/hlfan5/launch.sh",
+			args: []string{"bash", "/shared/train/cog8/alice/launch.sh", "arg"},
+			cwd:  "/shared/train/cog8/alice",
+			want: "host:20091:/shared/train/cog8/alice/launch.sh",
 		},
 		{
 			// A relative script is resolved against the process's cwd.
 			name: "relative script",
 			args: []string{"python", "code/train.py"},
-			cwd:  "/xj-home/cog8/hlfan5",
-			want: "host:20091:/xj-home/cog8/hlfan5/code/train.py",
+			cwd:  "/shared/train/cog8/alice",
+			want: "host:20091:/shared/train/cog8/alice/code/train.py",
 		},
 		{
 			// --runtime names the run root and outranks the .py argument.
 			name: "runtime directory",
-			args: []string{"python", "train.py", "--runtime", "/xj-home/cog8/hlfan5/x2"},
-			want: "host:20091:/xj-home/cog8/hlfan5/x2",
+			args: []string{"python", "train.py", "--runtime", "/shared/train/cog8/alice/x2"},
+			want: "host:20091:/shared/train/cog8/alice/x2",
 		},
 		{
 			name:  "scheduler needs no command line",
@@ -390,8 +390,8 @@ func TestHostEntity(t *testing.T) {
 			// in that directory.
 			name: "working directory",
 			args: []string{"python", "-u", "-"},
-			cwd:  "/xj-home/pretraininfra/chengyan3",
-			want: "host:20091:/xj-home/pretraininfra/chengyan3",
+			cwd:  "/shared/train/pretraininfra/bob",
+			want: "host:20091:/shared/train/pretraininfra/bob",
 		},
 		{
 			// A Python -m names the module when there is no working directory

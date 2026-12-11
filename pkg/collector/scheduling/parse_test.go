@@ -66,7 +66,7 @@ func TestParseSchedulingMessage_PureAffinity(t *testing.T) {
 }
 
 func TestParseSchedulingMessage_ImagePull(t *testing.T) {
-	msg := `Back-off pulling image "dlaas/ray:py312-v1.0.13"`
+	msg := `Back-off pulling image "registry.example.com/odin:1.0"`
 
 	result := ParseSchedulingMessage(msg)
 

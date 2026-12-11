@@ -11,8 +11,8 @@ import (
 // Real exporter output, captured from this cluster 2026-11-01. The label block
 // is 13 fields long and ends with pod/namespace/container, so a fixture with
 // three tidy labels would not prove the parser survives the real thing.
-const realGaugeLines = `DCGM_FI_PROF_GR_ENGINE_ACTIVE{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",pci_bus_id="00000000:18:00.0",device="nvidia0",modelName="NVIDIA H200",Hostname="nvidia-dcgm-exporter-27z5k",DCGM_FI_DEV_BRAND="NVIDIA",DCGM_FI_DEV_ECC_INFOROM_VER="7.16",DCGM_FI_DRIVER_VERSION="595.58.03",container="ray-worker",namespace="xjdlp3-agent-cogllm-h200-reserved",pod="bt-xyzhou15-2e5c6ef0-5176-rc-workers-worker-lz9vw-13-t5v28"} 0.996245
-DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",device="nvidia0",modelName="NVIDIA H200",container="ray-worker",namespace="xjdlp3-agent-cogllm-h200-reserved",pod="bt-xyzhou15-2e5c6ef0-5176-rc-workers-worker-lz9vw-13-t5v28"} 123942
+const realGaugeLines = `DCGM_FI_PROF_GR_ENGINE_ACTIVE{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",pci_bus_id="00000000:18:00.0",device="nvidia0",modelName="NVIDIA H200",Hostname="nvidia-dcgm-exporter-27z5k",DCGM_FI_DEV_BRAND="NVIDIA",DCGM_FI_DEV_ECC_INFOROM_VER="7.16",DCGM_FI_DRIVER_VERSION="595.58.03",container="ray-worker",namespace="training-pool-agent-cogllm-h200-reserved",pod="job-1234-rc-workers-worker-lz9vw-13-t5v28"} 0.996245
+DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",device="nvidia0",modelName="NVIDIA H200",container="ray-worker",namespace="training-pool-agent-cogllm-h200-reserved",pod="job-1234-rc-workers-worker-lz9vw-13-t5v28"} 123942
 DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",container="ray-worker",namespace="ns1",pod="p1"} 100
 DCGM_FI_PROF_PCIE_TX_BYTES{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",container="ray-worker",namespace="ns1",pod="p1"} 18753244
 DCGM_FI_DEV_POWER_USAGE{gpu="0",UUID="GPU-4a7d8130-f81b-865c-77da-1e05193d8424",container="ray-worker",namespace="ns1",pod="p1"} 647.556000
@@ -75,10 +75,10 @@ func TestParseDCGM_Gauges(t *testing.T) {
 
 	// Attribution must survive: these labels are how a GPU reading reaches a pod.
 	e := gaugeOf(t, events, dev, "gr_engine_active")
-	if e.PodName != "bt-xyzhou15-2e5c6ef0-5176-rc-workers-worker-lz9vw-13-t5v28" {
+	if e.PodName != "job-1234-rc-workers-worker-lz9vw-13-t5v28" {
 		t.Errorf("PodName = %q", e.PodName)
 	}
-	if e.Namespace != "xjdlp3-agent-cogllm-h200-reserved" {
+	if e.Namespace != "training-pool-agent-cogllm-h200-reserved" {
 		t.Errorf("Namespace = %q", e.Namespace)
 	}
 	if e.Value.Kind != event.ValueNumeric {

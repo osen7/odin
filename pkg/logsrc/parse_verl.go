@@ -13,7 +13,7 @@ import (
 // forward pass, but verl drives training from Python, so no C symbol exists to
 // probe without touching the job. The trainer does print its own progress:
 //
-//	(FullyAsyncTrainer pid=3073, ip=10.118.60.7) step:238 - training/global_step:238
+//	(FullyAsyncTrainer pid=3073, ip=198.51.100.7) step:238 - training/global_step:238
 //	  - training/epoch:0.0 - fully_async/count/stale_trajectory_processed:59516.0 - ...
 //
 // Three shapes were observed in the production index, and all three are real:
@@ -43,7 +43,7 @@ type VerlStep struct {
 }
 
 var (
-	// (FullyAsyncTrainer pid=3073, ip=10.118.60.7)
+	// (FullyAsyncTrainer pid=3073, ip=198.51.100.7)
 	reVerlPrefix = regexp.MustCompile(`\(([A-Za-z][A-Za-z0-9_]*)\s+pid=(\d+),\s*ip=([0-9a-fA-F.:]+)\)`)
 	// step:238 - ...
 	reVerlStep = regexp.MustCompile(`\bstep:(\d+)\b`)

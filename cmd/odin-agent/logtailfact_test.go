@@ -15,12 +15,12 @@ import (
 	"github.com/osen7/odin/pkg/stepmark"
 )
 
-// The two lines below are the production shape measured on 10.118.60.87: a
+// The two lines below are the production shape measured on 198.51.100.87: a
 // Ray-launched process whose stdout is a file inside the container
 // (/tmp/ray/session_.../logs/worker-....out), with verl's trainer line in it.
 // The values are the ones read from that node's ky.log.
 func trainerLine(step int) string {
-	return fmt.Sprintf("\x1b[36m(FullyAsyncTrainer pid=4242, ip=10.118.60.87)\x1b[0m step:%d - "+
+	return fmt.Sprintf("\x1b[36m(FullyAsyncTrainer pid=4242, ip=198.51.100.87)\x1b[0m step:%d - "+
 		"training/global_step:%d.0 - training/epoch:0.0 - "+
 		"global_seqlen/mean:2647935.1092091296 - actor/ppo_kl:-8.376822096450429e-05 - "+
 		"actor/grad_norm:0.202 - some/unrelated_field:1.0\n", step, step)
@@ -122,8 +122,8 @@ func TestLogTailIgnoresUnparseableLines(t *testing.T) {
 	pidDir := addProc(t, proc, 55, envBlock("RANK=0", "CUDA_VISIBLE_DEVICES=0"),
 		podCgroup(testPodUIDSystemd), "python3\n")
 	addLogFile(t, proc, pidDir, 55, "/tmp/ray/logs/worker.out",
-		"(AgentLoopWorker pid=4401, ip=10.118.60.12) rollout batch 4 complete - tokens:4096\n"+
-			"(AgentLoopWorker pid=4401, ip=10.118.60.12) rollout batch 5 complete - tokens:4096\n")
+		"(AgentLoopWorker pid=4401, ip=198.51.100.12) rollout batch 4 complete - tokens:4096\n"+
+			"(AgentLoopWorker pid=4401, ip=198.51.100.12) rollout batch 5 complete - tokens:4096\n")
 
 	f := newFactSource("node-a", root, true)
 	events, stats := f.collect(1000)

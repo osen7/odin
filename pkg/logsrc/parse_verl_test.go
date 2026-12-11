@@ -5,13 +5,13 @@ import "testing"
 // Lines copied from the production index, escape sequences included, with the
 // metric tails truncated. All three shapes were observed in one six-hour window.
 const (
-	prodLineGlobal = "\x1b[36m(FullyAsyncTrainer pid=3073, ip=10.118.60.7)\x1b[0m step:238 - " +
+	prodLineGlobal = "\x1b[36m(FullyAsyncTrainer pid=3073, ip=198.51.100.7)\x1b[0m step:238 - " +
 		"training/global_step:238 - training/epoch:0.0 - fully_async/count/stale_trajectory_processed:59516.0"
-	prodLineFloatGlobal = "\x1b[36m(SAOFullyAsyncTrainer pid=1358, ip=10.118.60.72)\x1b[0m step:170 - " +
+	prodLineFloatGlobal = "\x1b[36m(SAOFullyAsyncTrainer pid=1358, ip=198.51.100.72)\x1b[0m step:170 - " +
 		"training/global_step:170.0 - training/epoch:7.0 - global_seqlen/min:14256336.0"
-	prodLineCritic = "\x1b[36m(FullyAsyncTrainer pid=2253, ip=10.118.60.84)\x1b[0m step:1100 - " +
+	prodLineCritic = "\x1b[36m(FullyAsyncTrainer pid=2253, ip=198.51.100.84)\x1b[0m step:1100 - " +
 		"critic/score/mean:0.9277246093843132 - critic/rewards/mean:0.9277246093843132"
-	prodLineTaskRunner = "\x1b[36m(TaskRunnerV1 pid=1282, ip=10.118.60.77)\x1b[0m step:36 - " +
+	prodLineTaskRunner = "\x1b[36m(TaskRunnerV1 pid=1282, ip=198.51.100.77)\x1b[0m step:36 - " +
 		"critic/score/mean:0.46970593261949034 - critic/rewards/mean:0.46970593261949034"
 )
 
@@ -26,7 +26,7 @@ func TestParseVerlStep_ProductionLine(t *testing.T) {
 	if got.Epoch != 0 {
 		t.Errorf("epoch = %v, want 0", got.Epoch)
 	}
-	if got.Role != "FullyAsyncTrainer" || got.PID != 3073 || got.IP != "10.118.60.7" {
+	if got.Role != "FullyAsyncTrainer" || got.PID != 3073 || got.IP != "198.51.100.7" {
 		t.Errorf("process identity = %q/%d/%q", got.Role, got.PID, got.IP)
 	}
 	if !got.IsTrainer() {
@@ -85,7 +85,7 @@ func TestParseVerlStep_LocalAndGlobalDiffer(t *testing.T) {
 func TestParseVerlStep_RejectsOtherLines(t *testing.T) {
 	cases := []string{
 		"",
-		"\x1b[36m(FullyAsyncRollouter pid=1659, ip=10.118.60.34)\x1b[0m  'version_filter/max_trajectory_version_span': 0,",
+		"\x1b[36m(FullyAsyncRollouter pid=1659, ip=198.51.100.34)\x1b[0m  'version_filter/max_trajectory_version_span': 0,",
 		"step: not-a-number - training/global_step:1 - training/epoch:0.0",
 		"training/global_step:12 without a step field",
 	}

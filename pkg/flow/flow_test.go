@@ -64,8 +64,8 @@ func TestParseProcIP(t *testing.T) {
 		// too much; 10.0.0.1 is 01 00 00 0A in memory.
 		{"10.0.0.1", "0100000A", "10.0.0.1"},
 		{"10.0.0.2", "0200000A", "10.0.0.2"},
-		// Captured from /proc/net/tcp6 on a live node: 172.29.227.37.
-		{"live captured", "25E31DAC", "172.29.227.37"},
+		// Captured from /proc/net/tcp6 on a live node: 203.0.113.37.
+		{"live captured", "257100CB", "203.0.113.37"},
 		{"unspecified", "00000000", "0.0.0.0"},
 		{"broadcast", "FFFFFFFF", "255.255.255.255"},
 		// 192.168.60.1 is C0 A8 3C 01 in memory; the printed word is 013CA8C0.

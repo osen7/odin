@@ -996,7 +996,7 @@ func acceleratorFromEnv(env map[string]string) (bool, string) {
 // userFromEnv derives the account name from the process environment.
 //
 // HOME's last element is preferred because a login sets it and it is the
-// platform's layout (HOME=/xj-home/<group>/<user>). It is only trusted when the
+// platform's layout (HOME=/shared/train/<group>/<user>). It is only trusted when the
 // directory is owned by the same uid, which filters out a HOME inherited across
 // a setuid. USER and LOGNAME are the fallback even though they are the weaker
 // signal: a process that dropped privileges keeps the name of whoever started

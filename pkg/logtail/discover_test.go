@@ -105,7 +105,7 @@ func TestDiscoverDescriptors(t *testing.T) {
 	p := newFakeProc(t)
 	p.addPID(t, 42, "")
 
-	// The Ray worker log measured on 10.118.60.87, with the same shape.
+	// The Ray worker log measured on 198.51.100.87, with the same shape.
 	workerPath := "/tmp/ray/session_2026-12-09_10-40-40_316603_781/logs/worker-ad58f925-02000000-2179.out"
 	p.jobPath(t, 42, workerPath, "iteration 1/100 | consumed samples: 512\n")
 	p.jobPath(t, 42, "/tmp/ray/logs/worker.err", "warning\n")
@@ -167,7 +167,7 @@ func TestDiscoverDescriptors(t *testing.T) {
 func TestDiscoverRunDir(t *testing.T) {
 	p := newFakeProc(t)
 	p.addPID(t, 7, "")
-	runDir := "/xj-home/hzwen/train_outputs/outputs/2026-12-09/10-38-49"
+	runDir := "/shared/train/alice/train_outputs/outputs/2026-12-09/10-38-49"
 	p.jobPath(t, 7, runDir+"/ky.log", "2026-12-09 10:41:19,116\tINFO cli.py:42 -- submitted\n")
 	p.jobPath(t, 7, runDir+"/notes.txt", "scratch\n")
 	p.jobPath(t, 7, runDir+"/data.json", "{}\n")
@@ -208,7 +208,7 @@ func TestDiscoverPodLogsFallback(t *testing.T) {
 		"cri-containerd-352205c533b5f2b52c596e289671ad04c0bcc1631ed7df487222712f02d830d8.scope\n")
 	p.jobDir(t, 11, "/run/empty")
 
-	podDir := filepath.Join(p.podsDir(), "train_bt-hzwen-294864b5-5944_"+uid, "trainer")
+	podDir := filepath.Join(p.podsDir(), "train_job-1234_"+uid, "trainer")
 	writeFile(t, filepath.Join(podDir, "0.log"),
 		"2026-12-09T10:41:19.116Z stdout F step:4 - training/global_step:4\n")
 
@@ -287,7 +287,7 @@ func TestDiscoverSkipsBinary(t *testing.T) {
 }
 
 // TestDiscoverRanksLiveFileFirst is the ordering rule the per-job cap depends on.
-// Measured on 10.118.60.87: the process's own stdout was a 48 KB file finished
+// Measured on 198.51.100.87: the process's own stdout was a 48 KB file finished
 // hours ago while the run directory held the 17 MB file being appended to. With
 // rule order alone the stale file would take the slot and the live file would
 // never be read.

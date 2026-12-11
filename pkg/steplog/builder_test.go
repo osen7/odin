@@ -3,13 +3,13 @@ package steplog
 import "testing"
 
 func TestVerlProvider(t *testing.T) {
-	line := "\x1b[36m(FullyAsyncTrainer pid=3073, ip=10.118.60.7)\x1b[0m step:238 - " +
+	line := "\x1b[36m(FullyAsyncTrainer pid=3073, ip=198.51.100.7)\x1b[0m step:238 - " +
 		"training/global_step:238 - training/epoch:0.0 - fully_async/count/stale_trajectory_processed:59516.0"
 	m, ok := Verl{}.Line(line)
 	if !ok {
 		t.Fatal("verl line not recognised")
 	}
-	if m.Step != 238 || m.Process != "FullyAsyncTrainer/10.118.60.7/3073" {
+	if m.Step != 238 || m.Process != "FullyAsyncTrainer/198.51.100.7/3073" {
 		t.Errorf("marker = %+v", m)
 	}
 	if _, ok := (Verl{}).Line("(FullyAsyncRollouter pid=1659) 'version_filter/max': 0,"); ok {

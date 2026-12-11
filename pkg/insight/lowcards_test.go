@@ -9,18 +9,18 @@ import (
 // always "which cards", and the line below is that answer.
 func TestLowCardsLineNamesTheWorstThree(t *testing.T) {
 	cards := []DeviceUtil{
-		{Node: "xj-gnode-60-088", Device: "nvidia5", Util: 0.004},
-		{Node: "xj-gnode-60-088", Device: "nvidia3", Util: 0.006},
-		{Node: "xj-gnode-60-090", Device: "nvidia0", Util: 0.012},
-		{Node: "xj-gnode-60-088", Device: "nvidia1", Util: 0.2},
-		{Node: "xj-gnode-60-090", Device: "nvidia2", Util: 0.3},
-		{Node: "xj-gnode-60-088", Device: "nvidia4", Util: 0.4},
-		{Node: "xj-gnode-60-090", Device: "nvidia6", Util: 0.5},
-		{Node: "xj-gnode-60-088", Device: "nvidia7", Util: 0.55},
+		{Node: "node-a", Device: "nvidia5", Util: 0.004},
+		{Node: "node-a", Device: "nvidia3", Util: 0.006},
+		{Node: "node-b", Device: "nvidia0", Util: 0.012},
+		{Node: "node-a", Device: "nvidia1", Util: 0.2},
+		{Node: "node-b", Device: "nvidia2", Util: 0.3},
+		{Node: "node-a", Device: "nvidia4", Util: 0.4},
+		{Node: "node-b", Device: "nvidia6", Util: 0.5},
+		{Node: "node-a", Device: "nvidia7", Util: 0.55},
 	}
 
 	got := lowCardsLine(cards)
-	want := "low cards: nvidia5@088 0.4%, nvidia3@088 0.6%, nvidia0@090 1.2% (+5)"
+	want := "low cards: nvidia5@a 0.4%, nvidia3@a 0.6%, nvidia0@b 1.2% (+5)"
 	if got != want {
 		t.Errorf("lowCardsLine = %q\nwant %q", got, want)
 	}
@@ -30,17 +30,17 @@ func TestLowCardsLineNamesTheWorstThree(t *testing.T) {
 		t.Errorf("lowCardsLine = %q, want a single line", got)
 	}
 	// A short node name, not the full one.
-	if strings.Contains(got, "xj-gnode-60-088") {
+	if strings.Contains(got, "node-a") {
 		t.Errorf("lowCardsLine = %q, want the node shortened", got)
 	}
 }
 
 func TestLowCardsLineWithoutFolding(t *testing.T) {
 	cards := []DeviceUtil{
-		{Node: "xj-gnode-60-088", Device: "nvidia3", Util: 0.006},
-		{Node: "xj-gnode-60-090", Device: "nvidia0", Util: 0.012},
+		{Node: "node-a", Device: "nvidia3", Util: 0.006},
+		{Node: "node-b", Device: "nvidia0", Util: 0.012},
 	}
-	if got, want := lowCardsLine(cards), "low cards: nvidia3@088 0.6%, nvidia0@090 1.2%"; got != want {
+	if got, want := lowCardsLine(cards), "low cards: nvidia3@a 0.6%, nvidia0@b 1.2%"; got != want {
 		t.Errorf("lowCardsLine = %q, want %q", got, want)
 	}
 }
@@ -61,8 +61,8 @@ func TestShortNodeNames(t *testing.T) {
 	}{
 		{
 			name:  "last segment",
-			nodes: []string{"xj-gnode-60-088", "xj-gnode-60-090"},
-			want:  map[string]string{"xj-gnode-60-088": "088", "xj-gnode-60-090": "090"},
+			nodes: []string{"node-a", "node-b"},
+			want:  map[string]string{"node-a": "a", "node-b": "b"},
 		},
 		{
 			name:  "collision keeps one more segment",

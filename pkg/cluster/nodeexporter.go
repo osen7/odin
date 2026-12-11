@@ -57,7 +57,7 @@ var nodeExporterWant = map[string]bool{
 	"node_load15": true,
 
 	// Filesystem — "Insufficient Disk Space" is 5.0% of ByteRobust's explicit
-	// failures, and GPFS /xj-home is where this cluster's training logs and
+	// failures, and GPFS /shared/train is where this cluster's training logs and
 	// checkpoints live.
 	"node_filesystem_avail_bytes": true,
 	"node_filesystem_size_bytes":  true,

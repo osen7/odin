@@ -18,7 +18,7 @@ import (
 //	INFO:2026-12-09 20:56:49,448:Saving checkpoint to .../checkpoints/global_step_3
 //	INFO:2026-12-09 20:58:14,817:[Rank 21] Checkpoint save completed for .../checkpoints/global_step_3/actor
 func numericTrainerLine() string {
-	return "\x1b[36m(Runner pid=1567, ip=10.118.60.105)\x1b[0m step:1 - " +
+	return "\x1b[36m(Runner pid=1567, ip=198.51.100.105)\x1b[0m step:1 - " +
 		"training/sample_dispatch/published_sessions:479.0 - " +
 		"<... 1400 fields elided ...> - training/global_step:1.0 - " +
 		"actor/loss:0.00018074455776694395 - " +
@@ -50,11 +50,11 @@ func TestLogTailEmitsTrainNumericsAndCheckpoints(t *testing.T) {
 	}
 
 	body := numericTrainerLine() +
-		"(Runner pid=1567, ip=10.118.60.105) INFO:2026-12-09 20:56:49,448:Saving checkpoint to .../checkpoints/global_step_3\n" +
-		"(WorkerDict pid=2887, ip=10.118.60.90) INFO:2026-12-09 20:58:14,817:[Rank 21] Checkpoint save completed for .../checkpoints/global_step_3/actor\n" +
+		"(Runner pid=1567, ip=198.51.100.105) INFO:2026-12-09 20:56:49,448:Saving checkpoint to .../checkpoints/global_step_3\n" +
+		"(WorkerDict pid=2887, ip=198.51.100.90) INFO:2026-12-09 20:58:14,817:[Rank 21] Checkpoint save completed for .../checkpoints/global_step_3/actor\n" +
 		// The upstream "at iteration N" spelling would match Generic's fallback;
 		// it must still not be counted as a step.
-		"(Runner pid=1567, ip=10.118.60.105) INFO:2026-12-09 21:56:49,448:Saving checkpoint at iteration 4 to .../checkpoints/global_step_4\n"
+		"(Runner pid=1567, ip=198.51.100.105) INFO:2026-12-09 21:56:49,448:Saving checkpoint at iteration 4 to .../checkpoints/global_step_4\n"
 	addLogFile(t, proc, pidDir, 4242, "/tmp/ray/logs/worker.out", body)
 
 	f := newFactSource("node-a", root, true)

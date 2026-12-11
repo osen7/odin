@@ -34,11 +34,11 @@ type RankPlacement struct {
 //
 // The production shape is
 //
-//	bt-jingye11-dfa4a475-0797-rc-workers-worker-a1b2c-1-9f3k2
+//	job-1234-rc-workers-worker-a1b2c-1-9f3k2
 //
-// A split on "-" cannot be used here: the cluster suffix ("dfa4a475"), the
-// deployment id ("0797"), the random worker suffix, and the final pod hash can
-// all be numeric. Anchoring at the end and skipping exactly one segment after
+// A split on "-" cannot be used here: the cluster suffix, the deployment id,
+// the random worker suffix and the final pod hash can all be numeric.
+// Anchoring at the end and skipping exactly one segment after
 // "-worker-" identifies the ordinal by position, not by "looks like a number".
 var rayWorkerNameRE = regexp.MustCompile(`-worker-[^-]+-(\d+)-[^-]+$`)
 

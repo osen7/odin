@@ -11,7 +11,7 @@ import (
 // Verl recognises the trainer progress line of verl, the RL framework that runs
 // most of this cluster's jobs:
 //
-//	(FullyAsyncTrainer pid=3073, ip=10.118.60.7) step:238 - training/global_step:238 - ...
+//	(FullyAsyncTrainer pid=3073, ip=198.51.100.7) step:238 - training/global_step:238 - ...
 type Verl struct{}
 
 func (Verl) Name() string { return "verl" }

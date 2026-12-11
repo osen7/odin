@@ -22,7 +22,7 @@ type RayFailurePattern struct {
 
 var (
 	// OutOfMemoryError: 15 worker(s) were killed due to the node running
-	// low on memory. Memory on the node (IP: 10.118.60.90, ID: 7da46f9cd9d9802b...) was
+	// low on memory. Memory on the node (IP: 198.51.100.90, ID: 7da46f9cd9d9802b...) was
 	// 1885.40GB / 1920.00GB (0.981978); OOM kill reason
 	// Allow (?s) flag for dot to match newline in the middle
 	reRayHostOOM = regexp.MustCompile(
@@ -55,12 +55,12 @@ var (
 		`ray\.exceptions\.(?:RayTaskError|RayActorError)\((.*?)\):`,
 	)
 
-	// (pid=1216, ip=10.118.60.105, actor_id=e46acd91923246b7a46784a702000000, ...)
+	// (pid=1216, ip=198.51.100.105, actor_id=e46acd91923246b7a46784a702000000, ...)
 	reRayActorContext = regexp.MustCompile(
 		`pid=(\d+),\s*ip=([0-9.]+),\s*actor_id=([a-f0-9]+)`,
 	)
 
-	// Job 'bt-hzwen-e0e08c12-e84f' failed / succeeded
+	// Job 'job-1234' failed / succeeded
 	reJobTerminal = regexp.MustCompile(
 		`Job\s+'([^']+)'\s+(failed|succeeded)(?:\s+with.*?exit\s+code\s+(\d+))?`,
 	)

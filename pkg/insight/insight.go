@@ -1465,7 +1465,7 @@ func lowCardsLine(cards []DeviceUtil) string {
 }
 
 // shortNodeNames gives each node the shortest dash-separated suffix that no
-// other node in the same line shares: xj-gnode-60-088 -> 088, and a pair whose
+// other node in the same line shares: node-a -> a, and a pair whose
 // last segment collides (a-088, b-088) keeps one more segment instead of
 // printing the same name twice.
 func shortNodeNames(nodes []string) map[string]string {

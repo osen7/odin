@@ -208,5 +208,5 @@ job-1237                  verl(orch) sglang(rollout) megatron(train) ...    rl-p
 ## 11. 三个必须记住的坑
 
 1. **实体维度不一致会静默丢数据**：发布方在 pod 上、消费方在作业上，双方都不报错，结果是「功能都在、线上全空」。
-2. **按命名规范猜身份**：`bt-xxx-rc-workers-worker-62j2x-1-rcq9b` 这类带生成后缀的名字解析不出来，退化成「每 pod 一个作业」。
+2. **按命名规范猜身份**：`job-1234-rc-workers-worker-62j2x-1-rcq9b` 这类带生成后缀的名字解析不出来，退化成「每 pod 一个作业」。
 3. **序列化边界吃语义**：`pkg/event` 的兼容升级把文本字段重写成枚举，`Text` 直接丢弃——单测过，因为单测不过 wire。真机 payload 才暴露。

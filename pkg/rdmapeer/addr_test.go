@@ -31,7 +31,7 @@ func sockaddrInet6(ip string, port int) []byte {
 }
 
 func TestParseSockaddr(t *testing.T) {
-	v4 := sockaddrInet("10.118.60.34", 18515)
+	v4 := sockaddrInet("198.51.100.34", 18515)
 	v6 := sockaddrInet6("2001:db8::1", 4321)
 	storage := append(append([]byte(nil), v4...), make([]byte, sockaddrStorageSize-len(v4))...)
 
@@ -47,12 +47,12 @@ func TestParseSockaddr(t *testing.T) {
 		{
 			name: "ipv4",
 			in:   v4,
-			want: Addr{Family: familyInet, IP: "10.118.60.34", Port: 18515},
+			want: Addr{Family: familyInet, IP: "198.51.100.34", Port: 18515},
 		},
 		{
 			name: "ipv4 inside a sockaddr_storage",
 			in:   storage,
-			want: Addr{Family: familyInet, IP: "10.118.60.34", Port: 18515},
+			want: Addr{Family: familyInet, IP: "198.51.100.34", Port: 18515},
 		},
 		{
 			name: "ipv6",
@@ -135,7 +135,7 @@ func TestAddrString(t *testing.T) {
 		addr Addr
 		want string
 	}{
-		{Addr{Family: familyInet, IP: "10.118.60.34", Port: 18515}, "10.118.60.34:18515"},
+		{Addr{Family: familyInet, IP: "198.51.100.34", Port: 18515}, "198.51.100.34:18515"},
 		{Addr{Family: familyInet6, IP: "2001:db8::1", Port: 4321}, "[2001:db8::1]:4321"},
 	} {
 		if got := tc.addr.String(); got != tc.want {

@@ -77,7 +77,7 @@ func TestFactSource_DeviceFacts(t *testing.T) {
 	// the hostjob entity, which is the same one its rank fact names.
 	hostJob := addHostProc(t, proc, 200, 10010, envBlock("PATH=/usr/bin", "ASCEND_RT_VISIBLE_DEVICES=0"),
 		hostCgroup(10010), "python\n", testHostCwd,
-		"/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
+		"/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
 		"code/train_self_distill.py", "--runtime", testHostRuntime, "--rank", "2")
 	addFDTargets(t, hostJob, 3, "/dev/davinci0")
 

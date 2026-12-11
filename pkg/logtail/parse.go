@@ -165,7 +165,7 @@ func ParseLine(line string) (StepLine, string, bool) {
 // Verl recognises verl's trainer progress line, the dominant format on this
 // cluster:
 //
-//	(FullyAsyncTrainer pid=3073, ip=10.118.60.7) step:238 - training/global_step:238 - ...
+//	(FullyAsyncTrainer pid=3073, ip=198.51.100.7) step:238 - training/global_step:238 - ...
 //
 // It delegates to pkg/logsrc, which already parses this format for the ES path,
 // and keeps its two hard-won rules: the global step is preferred over the local
@@ -179,7 +179,7 @@ type Verl struct{}
 // line carries depends on the trainer's verbosity.
 var (
 	// global_seqlen/mean is the sequence-length aggregate. Measured on a
-	// production line (2026-12-09, bt-hzwen-294864b5-5944): min 64, max 6.2e6,
+	// production line (2026-12-09, job-1234): min 64, max 6.2e6,
 	// mean 2.6e6. Those values cannot be one sequence's length, so this is an
 	// aggregate over the step's global batch, but the line does not say how many
 	// ranks it was averaged over. It is reported exactly as printed.
@@ -403,7 +403,7 @@ func parseTrainFloat(s string) (float64, bool) {
 // RolloutServerStatus recognises the asynchronous rollout server's status line,
 // printed once a minute for the lifetime of a job:
 //
-//	(ManagedTaskRunner pid=3392, ip=10.118.60.105) [RolloutServerStatus]
+//	(ManagedTaskRunner pid=3392, ip=198.51.100.105) [RolloutServerStatus]
 //	time=2026-12-09T16:48:48+08:00 sample=88 training_step=0
 //	interval_seconds=60.000 elapsed_seconds=5280.018 servers=32
 //

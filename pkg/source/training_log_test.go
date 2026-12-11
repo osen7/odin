@@ -432,7 +432,7 @@ func TestTrainingLogSource_GenericStepFormat(t *testing.T) {
 	// cluster's, but the content is not: no GPU pod here puts steps on stdout
 	// (see the measurement in training_log.go). This test fixes the parsing of
 	// a format the code claims to support, nothing about what the cluster emits.
-	logPath := filepath.Join(tmpDir, "bt-sshe5-297868ca-6ba9-train-chat-db3f35-worker-9w00-1-d0g3k_xjdlp3-agent_pytorch-abc123.log")
+	logPath := filepath.Join(tmpDir, "job-1234-train-chat-db3f35-worker-9w00-1-d0g3k_training-pool-agent_pytorch-abc123.log")
 	content := `[TaskRunnerV1 pid=9593] Training Progress:  31%|███       | 93/300 [2:42:33<6:24:08, 111.35s/it]
 [TaskRunnerV1 pid=9593] [RolloutServerStatus] training_step=94 interval_seconds=60.002
 [TaskRunnerV1 pid=9593] step:94 - training/filter_groups/top_variance/candidate_groups_total:128.0
@@ -462,26 +462,28 @@ func TestTrainingLogSource_GenericStepFormat(t *testing.T) {
 	if e.EntityID != "rank-1" {
 		t.Errorf("expected EntityID rank-1, got %s", e.EntityID)
 	}
-	if e.PodName != "bt-sshe5-297868ca-6ba9-train-chat-db3f35-worker-9w00-1-d0g3k" {
+	if e.PodName != "job-1234-train-chat-db3f35-worker-9w00-1-d0g3k" {
 		t.Errorf("expected pod name with complex format, got %s", e.PodName)
 	}
-	if e.Namespace != "xjdlp3-agent" {
-		t.Errorf("expected Namespace xjdlp3-agent, got %s", e.Namespace)
+	if e.Namespace != "training-pool-agent" {
+		t.Errorf("expected Namespace training-pool-agent, got %s", e.Namespace)
 	}
 }
 
 func TestTrainingLogSource_RayJobGlobalSteps(t *testing.T) {
 	logDir := t.TempDir()
-	// RayJob submitter pod naming pattern from 10.118.10.1
-	logPath := filepath.Join(logDir, "bt-chgao3-0aebc5e8-b101-rayjob-submitter-hmr4s_default_submitter.log")
+	// RayJob submitter pod naming pattern from 203.0.113.1. The id carries no
+	// all-numeric segment on purpose: extractRankFromPodName scans backwards for
+	// one and would report it instead of the submitter pod default rank 0.
+	logPath := filepath.Join(logDir, "job-a1b2-rayjob-submitter-hmr4s_default_submitter.log")
 
 	// Actual RayJob output from cluster verification
 	writeFile(t, logPath, `
-[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [SessionBatchAssert] step=133 prompts={'math_high': 64} responses={'math_high': 128} n=2
-[36m(WorkerDict pid=1344, ip=10.118.60.2)[0m [optimizer_step] Unscale: 0.00 ms | Clip grad: 8.84 ms | Optimizer step: 16.98 ms | Total: 25.92 ms
-[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 133 local_trigger_step: 1 trigger_parameter_sync_step: 1 10:21:05.023
-[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 134 local_trigger_step: 2 trigger_parameter_sync_step: 2 10:21:06.045
-[36m(FullyAsyncTrainer pid=1260, ip=10.118.60.82)[0m [FullyAsyncTrainer] global_steps: 135 local_trigger_step: 3 trigger_parameter_sync_step: 3 10:21:07.102
+[36m(FullyAsyncTrainer pid=1260, ip=198.51.100.82)[0m [SessionBatchAssert] step=133 prompts={'math_high': 64} responses={'math_high': 128} n=2
+[36m(WorkerDict pid=1344, ip=198.51.100.2)[0m [optimizer_step] Unscale: 0.00 ms | Clip grad: 8.84 ms | Optimizer step: 16.98 ms | Total: 25.92 ms
+[36m(FullyAsyncTrainer pid=1260, ip=198.51.100.82)[0m [FullyAsyncTrainer] global_steps: 133 local_trigger_step: 1 trigger_parameter_sync_step: 1 10:21:05.023
+[36m(FullyAsyncTrainer pid=1260, ip=198.51.100.82)[0m [FullyAsyncTrainer] global_steps: 134 local_trigger_step: 2 trigger_parameter_sync_step: 2 10:21:06.045
+[36m(FullyAsyncTrainer pid=1260, ip=198.51.100.82)[0m [FullyAsyncTrainer] global_steps: 135 local_trigger_step: 3 trigger_parameter_sync_step: 3 10:21:07.102
 `)
 
 	s := NewTrainingLogSource("node-a")
@@ -507,7 +509,7 @@ func TestTrainingLogSource_RayJobGlobalSteps(t *testing.T) {
 	if e.Value.Numeric != 135 {
 		t.Errorf("Value = %v, want 135", e.Value.Numeric)
 	}
-	if !strings.HasPrefix(e.PodName, "bt-chgao3") || !strings.Contains(e.PodName, "submitter") {
+	if !strings.HasPrefix(e.PodName, "job-a1b2") || !strings.Contains(e.PodName, "submitter") {
 		t.Errorf("PodName = %q, want RayJob submitter pod", e.PodName)
 	}
 }

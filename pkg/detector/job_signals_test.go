@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	sigSID = "bt-idle-1"
+	sigSID = "job-1234"
 	sigNS  = "training"
 )
 

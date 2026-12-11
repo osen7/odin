@@ -15,7 +15,7 @@
 // # What it reads, in priority order
 //
 //  1. Every regular file under /proc/<pid>/fd. This is where a Ray worker's
-//     stdout goes: measured on 10.118.60.87, fd 1 of a trainer is
+//     stdout goes: measured on 198.51.100.87, fd 1 of a trainer is
 //     /tmp/ray/session_.../logs/worker-...-02000000-2179.out, a path that only
 //     exists inside the container. Sockets, pipes, anonymous inodes and deleted
 //     files are excluded, and so is anything with no bytes.

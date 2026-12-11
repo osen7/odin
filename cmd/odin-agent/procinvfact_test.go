@@ -32,7 +32,7 @@ func newInvNode(t *testing.T) *invNode {
 	n.write("uptime", "1000.00 2000.00\n")
 	n.write("sys/kernel/pid_max", "4194304\n")
 	n.writeFile(filepath.Join(dir, "etc", "passwd"),
-		"root:x:0:0:root:/root:/bin/bash\nhlfan5:x:20091:20091::/home/hlfan5:/bin/bash\n")
+		"root:x:0:0:root:/root:/bin/bash\nalice:x:20091:20091::/home/alice:/bin/bash\n")
 	return n
 }
 
@@ -91,7 +91,7 @@ func TestProcInvFacts(t *testing.T) {
 	n.write("103/stat", "103 (kworker/0:1) S 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
 	n.write("103/status", "Name:\tkworker/0:1\nUid:\t0\t0\t0\t0\n")
 
-	src := newProcInvSourceForTest("xj-gnode-60-123", n.root)
+	src := newProcInvSourceForTest("node-a", n.root)
 	events, stats := src.collect(1700000000000)
 
 	if stats.ScanError != "" {
@@ -115,11 +115,11 @@ func TestProcInvFacts(t *testing.T) {
 		t.Fatalf("got %d proc.top facts, want 3", len(top))
 	}
 	for _, e := range events {
-		if e.EntityID != "node:xj-gnode-60-123" {
-			t.Errorf("entity = %q, want node:xj-gnode-60-123", e.EntityID)
+		if e.EntityID != "node:node-a" {
+			t.Errorf("entity = %q, want node:node-a", e.EntityID)
 		}
-		if e.NodeID != "xj-gnode-60-123" {
-			t.Errorf("node = %q, want xj-gnode-60-123", e.NodeID)
+		if e.NodeID != "node-a" {
+			t.Errorf("node = %q, want node-a", e.NodeID)
 		}
 		if e.Source != "procfs" {
 			t.Errorf("source = %q, want procfs", e.Source)

@@ -10,9 +10,9 @@ func TestFrameworkSetAddPath(t *testing.T) {
 		path string
 		want string
 	}{
-		{"/xj-home/u/train_outputs/job/frozen-source/verl", "verl"},
-		{"/xj-home/u/train_outputs/job/frozen-source/uni-agent", "uni-agent"},
-		{"/xj-home/u/train_outputs/job/frozen-source/tokenflow", "tokenflow"},
+		{"/shared/train/u/train_outputs/job/frozen-source/verl", "verl"},
+		{"/shared/train/u/train_outputs/job/frozen-source/uni-agent", "uni-agent"},
+		{"/shared/train/u/train_outputs/job/frozen-source/tokenflow", "tokenflow"},
 		{"/xcache/spark_megatron_sglang/python/bin/python3.12", "megatron+sglang"},
 		{"/venv/site-packages/transformer_engine/wheel_lib/transformer_engine_torch.so", "transformer_engine"},
 		{"/venv/site-packages/verl-0.5.0/verl", "verl"},

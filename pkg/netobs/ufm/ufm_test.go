@@ -30,21 +30,21 @@ func TestSignalMapping(t *testing.T) {
 			a: alarm{
 				ID: 1, Severity: "Critical", Counter: "Infiniband_XmitWait",
 				EventCount: 3,
-				Reason:     `Peer Port "xj-gnode-60-001 mlx5_05" is considered by SM as unhealthy.`,
+				Reason:     `Peer Port "node-a mlx5_05" is considered by SM as unhealthy.`,
 				ObjectPath: "Switch: Leaf1-A01-13 / 1",
 			},
 			kind: netobs.KindCongestion, severity: netobs.SeverityCritical,
-			node: "xj-gnode-60-001", device: "mlx5_05",
+			node: "node-a", device: "mlx5_05",
 		},
 		{
 			name: "major is critical",
 			a: alarm{
 				ID: 2, Severity: "Major", Counter: "Infiniband_LinkDowned",
-				Reason:     "Link-Downed counter delta threshold exceeded. Peer info: Computer: xj-gnode-60-113 / HCA-2/1.",
+				Reason:     "Link-Downed counter delta threshold exceeded. Peer info: Computer: node-b / HCA-2/1.",
 				ObjectPath: "Switch: Leaf6-D01-13 / 13",
 			},
 			kind: netobs.KindFlap, severity: netobs.SeverityCritical,
-			node: "xj-gnode-60-113", device: "sw-Leaf6-D01-13/13",
+			node: "node-b", device: "sw-Leaf6-D01-13/13",
 		},
 		{
 			name: "minor is warning",
@@ -72,10 +72,10 @@ func TestSignalMapping(t *testing.T) {
 			name: "alarm with no known counter falls back to text: flap",
 			a: alarm{
 				ID: 6, Severity: "Warning", Counter: "N/A",
-				Reason: `Peer Port "xj-gnode-60-001 mlx5_05" is considered by SM as unhealthy due to FLAPPING.`,
+				Reason: `Peer Port "node-a mlx5_05" is considered by SM as unhealthy due to FLAPPING.`,
 			},
 			kind: netobs.KindFlap, severity: netobs.SeverityWarning,
-			node: "xj-gnode-60-001", device: "mlx5_05",
+			node: "node-a", device: "mlx5_05",
 		},
 		{
 			name: "bandwidth in the description is congestion",
@@ -153,7 +153,7 @@ func TestExtractDeviceFromPeerAndObjectPath(t *testing.T) {
 	}{
 		{
 			name: "peer port names the host port",
-			text: `Peer Port "xj-gnode-60-001 mlx5_05" is considered by SM as unhealthy due to FLAPPING.`,
+			text: `Peer Port "node-a mlx5_05" is considered by SM as unhealthy due to FLAPPING.`,
 			path: "Switch: Leaf1-A01-13 / 1",
 			want: "mlx5_05",
 		},
@@ -169,7 +169,7 @@ func TestExtractDeviceFromPeerAndObjectPath(t *testing.T) {
 		},
 		{
 			name: "computer nested under default",
-			path: "default(164) / Computer: xj-gnode-60-113 / HCA-2/1",
+			path: "default(164) / Computer: node-b / HCA-2/1",
 			want: "HCA-2/1",
 		},
 		{
@@ -196,8 +196,8 @@ func TestExtractNode(t *testing.T) {
 		text string
 		want string
 	}{
-		{`Peer Port "xj-gnode-60-001 mlx5_05" is considered`, "xj-gnode-60-001"},
-		{"Peer info: Computer: xj-gnode-60-113 / HCA-2/1", "xj-gnode-60-113"},
+		{`Peer Port "node-a mlx5_05" is considered`, "node-a"},
+		{"Peer info: Computer: node-b / HCA-2/1", "node-b"},
 		{"switch Leaf1-A01-13 port 1 flapping", ""},
 		{"Computer: r-ufm77 / mlx5_0", ""},
 	}
@@ -280,7 +280,7 @@ func TestCollectFailsOverToStandby(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `[{"id":7,"severity":"Minor","counter":"Infiniband_XmitWait",
 			"event_count":2,"description":"Congested Bandwidth (%) Threshold Reached",
-			"reason":"Peer Port \"xj-gnode-60-001 mlx5_05\" is congested",
+			"reason":"Peer Port \"node-a mlx5_05\" is congested",
 			"object_path":"Switch: Leaf1-A01-13 / 1"}]`)
 	}))
 	t.Cleanup(healthy.Close)
@@ -304,7 +304,7 @@ func TestCollectFailsOverToStandby(t *testing.T) {
 		t.Fatalf("got %d signals, want 1", len(signals))
 	}
 	got := signals[0]
-	if got.Node != "xj-gnode-60-001" || got.Device != "mlx5_05" {
+	if got.Node != "node-a" || got.Device != "mlx5_05" {
 		t.Errorf("signal = %+v, want node and mlx5_05", got)
 	}
 	if got.Kind != netobs.KindCongestion || got.Severity != netobs.SeverityWarning {
@@ -459,7 +459,7 @@ func TestCollectDecodesFullAlarmShape(t *testing.T) {
 	raw := `[{"id":147,"type":"IBPort","severity":"Minor","counter":"Infiniband_Normalized_MBOut",
 		"event_count":2,"name":"Port Counter HW Error",
 		"description":"Port Bandwidth (%) Threshold Reached",
-		"reason":"Port Normalized Transmit BW counter threshold exceeded. Peer info: default(164) / Computer: xj-gnode-60-123 / HCA-1/1.",
+		"reason":"Port Normalized Transmit BW counter threshold exceeded. Peer info: default(164) / Computer: node-c / HCA-1/1.",
 		"object_name":"58a2e10300e7677c_9","object_path":"Switch: Leaf8-E01-13 / 9",
 		"timestamp":"2026-12-08 12:02:56"}]`
 	var alarms []alarm
@@ -471,7 +471,7 @@ func TestCollectDecodesFullAlarmShape(t *testing.T) {
 	}
 	s := New(Config{Fabric: "storage"})
 	got := s.signal(alarms[0], time.Now())
-	if got.Node != "xj-gnode-60-123" {
+	if got.Node != "node-c" {
 		t.Errorf("Node = %q", got.Node)
 	}
 	if got.Device != "sw-Leaf8-E01-13/9" {
@@ -496,9 +496,9 @@ func TestName(t *testing.T) {
 
 func TestAlarmsURL(t *testing.T) {
 	cases := map[string]string{
-		"10.118.40.1":              "https://10.118.40.1/ufmRest/app/alarms",
-		"https://10.118.40.4/ufm":  "https://10.118.40.4/ufmRest/app/alarms",
-		"https://10.118.40.4/ufm/": "https://10.118.40.4/ufmRest/app/alarms",
+		"203.0.113.1":              "https://203.0.113.1/ufmRest/app/alarms",
+		"https://203.0.113.4/ufm":  "https://203.0.113.4/ufmRest/app/alarms",
+		"https://203.0.113.4/ufm/": "https://203.0.113.4/ufmRest/app/alarms",
 		"http://127.0.0.1:9000":    "http://127.0.0.1:9000/ufmRest/app/alarms",
 		"http://127.0.0.1:9000/":   "http://127.0.0.1:9000/ufmRest/app/alarms",
 	}

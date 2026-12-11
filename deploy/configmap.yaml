@@ -71,7 +71,7 @@ data:
       # 训练日志（Elasticsearch）。可选；URL 为空则整条通路不注册。
       es:
         # 默认: ""（关闭）
-        url: "http://172.28.52.11:9200"
+        url: "http://198.51.100.10:9200"
         # 默认: prod-training-job-log-v2-1-*（平台日志索引，通配符是索引名的一部分）
         index: "prod-training-job-log-v2-1-*"
         # 默认: 10m（每轮向回读多久；这是取数窗口，不是判定阈值）

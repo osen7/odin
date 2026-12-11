@@ -53,7 +53,7 @@ type Config struct {
 // ClusterConfig is the cluster's naming conventions.
 //
 // Everything here is a convention because the objects themselves only carry
-// values, not meanings: a node label says `reserved=xjdlp3-cog1-...`, and only
+// values, not meanings: a node label says `reserved=training-pool-cog1-...`, and only
 // a human knows whether "cog1" means debug or production.
 type ClusterConfig struct {
 	// SIDLabels are the label keys that carry a job's identity, in match

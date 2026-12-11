@@ -15,7 +15,7 @@ import (
 const (
 	// procTopMetric names one line of the node's busiest processes. One event
 	// per process, up to procInvTopN, and the process's own fields are the
-	// value: "pid=1234 uid=20091 user=hlfan5 class=host cpu=87.2 rss=4096
+	// value: "pid=1234 uid=20091 user=alice class=host cpu=87.2 rss=4096
 	// age=3600 comm=python".
 	//
 	// Text and not a numeric because a process is not one quantity. The three

@@ -93,7 +93,7 @@ func TestExtractParallelismFromEnv_RealWorldCases(t *testing.T) {
 		desc     string
 	}{
 		{
-			name: "10.118.10.1 cluster PyTorchJob",
+			name: "203.0.113.1 cluster PyTorchJob",
 			env: map[string]string{
 				"WORLD_SIZE":      "4",
 				"RANK":            "1",

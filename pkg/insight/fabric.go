@@ -288,7 +288,7 @@ func (f *jobFacts) utilisation() []DeviceUtil {
 }
 
 // splitDeviceKey turns DCGM's device identity into the machine and the device
-// name: "gpu-3@xj-gnode-60-088" -> ("xj-gnode-60-088", "nvidia3").
+// name: "gpu-3@node-a" -> ("node-a", "nvidia3").
 //
 // The key is built by pkg/cluster/dcgm.go from the exporter's gpu index and the
 // node. nvidia<index> is the device node a container sees for that index, so

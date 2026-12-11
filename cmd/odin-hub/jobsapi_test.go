@@ -115,19 +115,19 @@ func fullView() insight.View {
 	scene := &detector.Scene{
 		ID:       detector.SceneNetFabric,
 		Severity: event.SeverityWarning,
-		Subject:  "xj-gnode-60-001",
-		Nodes:    []string{"xj-gnode-60-001"},
+		Subject:  "node-a",
+		Nodes:    []string{"node-a"},
 	}
 	return insight.View{
-		SID:         "bt-chgao3-a712d72e-b94b",
+		SID:         "job-1234",
 		Namespace:   "training",
 		State:       "running",
 		StateReason: "cards_busy",
 		Spec: v1alpha1.JobInsightSpec{
-			SID:              "bt-chgao3-a712d72e-b94b",
-			User:             "chgao3",
+			SID:              "job-1234",
+			User:             "alice",
 			JobType:          "RayJob",
-			Nodes:            []string{"xj-gnode-60-001", "xj-gnode-60-002"},
+			Nodes:            []string{"node-a", "node-b"},
 			RanksObserved:    32,
 			RanksExpected:    32,
 			StepLast:         1200,
@@ -148,12 +148,12 @@ func fullView() insight.View {
 		Witnesses:      []string{"dcgm", "host", "ufm"},
 		ExpectedSource: "cards",
 		Outliers: []insight.DeviceUtil{
-			{Node: "xj-gnode-60-088", Device: "nvidia0", Util: 0.00006},
+			{Node: "node-c", Device: "nvidia0", Util: 0.00006},
 		},
 		UtilSamples: 32,
 		Fabric: []insight.FabricSignal{
 			{
-				Node: "xj-gnode-60-001", Device: "mlx5_0", Kind: "flap",
+				Node: "node-a", Device: "mlx5_0", Kind: "flap",
 				Counter: "Infiniband_LinkDowned", Severity: "warning", Source: "ufm",
 			},
 		},
@@ -192,11 +192,11 @@ func TestJobsAPISchemaIsLocked(t *testing.T) {
 	}
 	job := got.Jobs[0]
 
-	if job.SID != "bt-chgao3-a712d72e-b94b" {
+	if job.SID != "job-1234" {
 		t.Errorf("sid = %q", job.SID)
 	}
-	if job.User == nil || *job.User != "chgao3" {
-		t.Errorf("user = %v, want chgao3", job.User)
+	if job.User == nil || *job.User != "alice" {
+		t.Errorf("user = %v, want alice", job.User)
 	}
 	if job.Type == nil || *job.Type != "RayJob" {
 		t.Errorf("type = %v, want RayJob", job.Type)
@@ -231,9 +231,9 @@ func TestJobsAPISchemaIsLocked(t *testing.T) {
 	if len(job.Devices.Outliers) != 1 {
 		t.Fatalf("outliers = %d, want 1", len(job.Devices.Outliers))
 	}
-	if o := job.Devices.Outliers[0]; o.Node != "xj-gnode-60-088" ||
+	if o := job.Devices.Outliers[0]; o.Node != "node-c" ||
 		o.Device != "nvidia0" || o.Util != 0.00006 {
-		t.Errorf("outlier = %+v, want xj-gnode-60-088/nvidia0/0.00006", o)
+		t.Errorf("outlier = %+v, want node-c/nvidia0/0.00006", o)
 	}
 	if job.Progress.Step == nil || *job.Progress.Step != 1200 {
 		t.Errorf("step = %v, want 1200", job.Progress.Step)
@@ -262,7 +262,7 @@ func TestJobsAPISchemaIsLocked(t *testing.T) {
 	if job.Net.FabricTotal != 1 || len(job.Net.FabricSignals) != 1 {
 		t.Fatalf("net = %+v, want one fabric signal", job.Net)
 	}
-	if sig := job.Net.FabricSignals[0]; sig.Node != "xj-gnode-60-001" ||
+	if sig := job.Net.FabricSignals[0]; sig.Node != "node-a" ||
 		sig.Device != "mlx5_0" || sig.Kind != "flap" ||
 		sig.Counter != "Infiniband_LinkDowned" || sig.Severity != "warning" ||
 		sig.Source != "ufm" {

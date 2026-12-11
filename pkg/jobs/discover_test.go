@@ -275,7 +275,7 @@ func types_UID(s string) apitypes.UID { return apitypes.UID(s) }
 func TestList_RayJobAndClusterShareSID_NoOwnerRefs(t *testing.T) {
 	rayJobGVK := schema.GroupVersionKind{Group: "ray.io", Version: "v1", Kind: "RayJob"}
 	rayClusterGVK := schema.GroupVersionKind{Group: "ray.io", Version: "v1", Kind: "RayCluster"}
-	const sid = "bt-fxpan-abe2a36d-1bca"
+	const sid = "job-1234"
 	labels := map[string]string{"sid": sid, "ky-sid": sid}
 
 	rayJob := crd(rayJobGVK, "ns1", sid+"-rayjob", "rayjob-uid", nil,

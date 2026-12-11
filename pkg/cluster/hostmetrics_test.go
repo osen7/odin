@@ -52,12 +52,12 @@ func (f *stringFetcher) Fetch(_ context.Context, n NodeRef) (io.ReadCloser, erro
 
 func TestParsePromText(t *testing.T) {
 	// Every line below is verbatim from the target cluster: node-exporter on
-	// 10.118.60.90:9100 and kubelet cAdvisor via the API server proxy.
+	// 198.51.100.90:9100 and kubelet cAdvisor via the API server proxy.
 	input := `# HELP node_memory_MemTotal_bytes Memory information field MemTotal_bytes.
 # TYPE node_memory_MemTotal_bytes gauge
 node_memory_MemTotal_bytes 2.164125569024e+12
 node_vmstat_oom_kill 6
-node_filesystem_avail_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/xj-home"} 8.21665660928e+11
+node_filesystem_avail_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/shared/train"} 8.21665660928e+11
 container_oom_events_total{container="ray-worker",namespace="ns1",pod="pod1"} 3 1792737906789
 node_md_state{state="broken"} NaN
 garbage_without_value
@@ -79,7 +79,7 @@ garbage_without_value
 		t.Errorf("bare counter parsed wrong: %+v", got[1])
 	}
 	// Labels.
-	if got[2].Label("mountpoint") != "/xj-home" || got[2].Label("fstype") != "gpfs" {
+	if got[2].Label("mountpoint") != "/shared/train" || got[2].Label("fstype") != "gpfs" {
 		t.Errorf("labels parsed wrong: %+v", got[2].Labels)
 	}
 	// Trailing millisecond timestamp must not become the value. This is the
@@ -97,22 +97,22 @@ func TestParsePromTextFiltersByName(t *testing.T) {
 	}
 }
 
-// nodeExporterBody is trimmed from a real scrape of 10.118.60.90:9100, plus two
+// nodeExporterBody is trimmed from a real scrape of 198.51.100.90:9100, plus two
 // mounts added to exercise the filters.
 const nodeExporterBody = `node_memory_MemTotal_bytes 2.164125569024e+12
 node_memory_MemAvailable_bytes 1.3138055168e+12
 node_vmstat_oom_kill 6
 node_load1 12.5
 node_load15 9.25
-node_filesystem_avail_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/xj-home"} 8.21665660928e+11
-node_filesystem_size_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/xj-home"} 1e+12
+node_filesystem_avail_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/shared/train"} 8.21665660928e+11
+node_filesystem_size_bytes{device="gpfs",device_error="",fstype="gpfs",mountpoint="/shared/train"} 1e+12
 node_filesystem_avail_bytes{device="tmpfs",device_error="",fstype="tmpfs",mountpoint="/run"} 2.16405778432e+11
 node_filesystem_avail_bytes{device="/dev/sdx",device_error="stat failed",fstype="ext4",mountpoint="/broken"} 123
 `
 
 func TestNodeExporterParse(t *testing.T) {
 	s := NewNodeExporterSourceWithFetcher(nil, nil)
-	node := NodeRef{Name: "xj-gnode-60-090", IP: "10.118.60.90", Cores: 256}
+	node := NodeRef{Name: "node-b", IP: "198.51.100.90", Cores: 256}
 
 	events := s.parseNode(node, strings.NewReader(nodeExporterBody))
 
@@ -131,7 +131,7 @@ func TestNodeExporterParse(t *testing.T) {
 		t.Errorf("load1_per_core = %v", got)
 	}
 
-	if got := numeric(t, events, "fs:/xj-home@"+node.Name, "fs_used_ratio"); !closeTo(got, 0.178334, 1e-6) {
+	if got := numeric(t, events, "fs:/shared/train@"+node.Name, "fs_used_ratio"); !closeTo(got, 0.178334, 1e-6) {
 		t.Errorf("fs_used_ratio = %v, want ~0.178334", got)
 	}
 
@@ -163,25 +163,25 @@ func TestNodeExporterParse(t *testing.T) {
 // under the same metric name.
 const cadvisorBody = `container_memory_working_set_bytes{container="",id="/",image="",name="",namespace="",pod=""} 1.457662251008e+12 1792737909855
 container_memory_working_set_bytes{container="",id="/kubepods.slice",image="",name="",namespace="",pod=""} 1.440774053888e+12 1792737909941
-container_memory_working_set_bytes{container="",id="/kubepods.slice/kubepods-burstable-pod61c5.slice",image="",name="",namespace="ns-ray",pod="bt-yubai11-rc-worker-fndz9"} 1.61e+11 1792737909941
-container_memory_working_set_bytes{container="POD",id="/kubepods.slice/x/pause",image="registry.k8s.io/pause:3.9",name="pause",namespace="ns-ray",pod="bt-yubai11-rc-worker-fndz9"} 524288 1792737909941
-container_memory_working_set_bytes{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",image="reg.deeplearning.cn/ky/gpu:x86-20260622-beta",name="02eae9f1a05a",namespace="ns-ray",pod="bt-yubai11-rc-worker-fndz9"} 1.61e+11 1792737904273
-container_spec_memory_limit_bytes{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",image="reg.deeplearning.cn/ky/gpu:x86-20260622-beta",name="02eae9f1a05a",namespace="ns-ray",pod="bt-yubai11-rc-worker-fndz9"} 0 1792737904273
-container_oom_events_total{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",namespace="ns-ray",pod="bt-yubai11-rc-worker-fndz9"} 0 1792737904273
-container_memory_working_set_bytes{container="filebeat",id="/kubepods.slice/y.scope",image="reg.deeplearning.cn/dlaas/filebeat:7.17.23",name="b99c6295911a",namespace="elk",pod="filebeat-job-amd64-bn49k"} 1.2e+08 1792737899854
-container_spec_memory_limit_bytes{container="filebeat",id="/kubepods.slice/y.scope",image="reg.deeplearning.cn/dlaas/filebeat:7.17.23",name="b99c6295911a",namespace="elk",pod="filebeat-job-amd64-bn49k"} 2.4e+08 1792737899854
+container_memory_working_set_bytes{container="",id="/kubepods.slice/kubepods-burstable-pod61c5.slice",image="",name="",namespace="ns-ray",pod="job-1234-rc-worker-fndz9"} 1.61e+11 1792737909941
+container_memory_working_set_bytes{container="POD",id="/kubepods.slice/x/pause",image="registry.k8s.io/pause:3.9",name="pause",namespace="ns-ray",pod="job-1234-rc-worker-fndz9"} 524288 1792737909941
+container_memory_working_set_bytes{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",image="registry.example.com/odin:1.0",name="02eae9f1a05a",namespace="ns-ray",pod="job-1234-rc-worker-fndz9"} 1.61e+11 1792737904273
+container_spec_memory_limit_bytes{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",image="registry.example.com/odin:1.0",name="02eae9f1a05a",namespace="ns-ray",pod="job-1234-rc-worker-fndz9"} 0 1792737904273
+container_oom_events_total{container="ray-worker",id="/kubepods.slice/x/cri-containerd-02eae.scope",namespace="ns-ray",pod="job-1234-rc-worker-fndz9"} 0 1792737904273
+container_memory_working_set_bytes{container="filebeat",id="/kubepods.slice/y.scope",image="registry.example.com/odin:1.0",name="b99c6295911a",namespace="elk",pod="filebeat-job-amd64-bn49k"} 1.2e+08 1792737899854
+container_spec_memory_limit_bytes{container="filebeat",id="/kubepods.slice/y.scope",image="registry.example.com/odin:1.0",name="b99c6295911a",namespace="elk",pod="filebeat-job-amd64-bn49k"} 2.4e+08 1792737899854
 container_cpu_cfs_throttled_periods_total{container="filebeat",id="/kubepods.slice/y.scope",namespace="elk",pod="filebeat-job-amd64-bn49k"} 54275 1792737899854
 container_cpu_cfs_periods_total{container="filebeat",id="/kubepods.slice/y.scope",namespace="elk",pod="filebeat-job-amd64-bn49k"} 108550 1792737899854
 `
 
 const (
-	rayWorker = "ns-ray/bt-yubai11-rc-worker-fndz9/ray-worker"
+	rayWorker = "ns-ray/job-1234-rc-worker-fndz9/ray-worker"
 	fileBeat  = "elk/filebeat-job-amd64-bn49k/filebeat"
 )
 
 func TestCAdvisorFiltersRollups(t *testing.T) {
 	s := NewCAdvisorSourceWithFetcher(nil, nil)
-	node := NodeRef{Name: "xj-gnode-60-001", Cores: 256}
+	node := NodeRef{Name: "node-a", Cores: 256}
 
 	events := s.parseNode(node, strings.NewReader(cadvisorBody))
 

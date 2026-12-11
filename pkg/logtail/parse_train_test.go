@@ -9,12 +9,12 @@ import (
 
 // realLineTrainerNumerics is line 1 of the 39 469-byte step line read from
 //
-//	/xj-home/agentinfra/hzwen/train_outputs/30b_cc_megatron_sglang_colocate_async/
+//	/shared/train/agentinfra/alice/train_outputs/30b_cc_megatron_sglang_colocate_async/
 //	outputs/2026-12-09/15-37-42/ky.log
 //
-// on 10.118.60.91, 2026-12-10 17:2x. The real line carries 1409 fields; the
+// on 198.51.100.91, 2026-12-10 17:2x. The real line carries 1409 fields; the
 // elided span is that metrics block, not invented content.
-const realLineTrainerNumerics = "\x1b[36m(Runner pid=1567, ip=10.118.60.105)\x1b[0m step:1 - " +
+const realLineTrainerNumerics = "\x1b[36m(Runner pid=1567, ip=198.51.100.105)\x1b[0m step:1 - " +
 	"training/rollout_failure/evicted_samples:4.0 - " +
 	"training/sample_dispatch/published_sessions:479.0 - " +
 	"<... the remaining 1405 fields of the same line, elided ...> - " +
@@ -28,7 +28,7 @@ func TestParseLineVerlTrainMetricsRealLine(t *testing.T) {
 	if !ok {
 		t.Fatal("ParseLine did not recognise the production trainer line")
 	}
-	if seq != "Runner/10.118.60.105/1567" {
+	if seq != "Runner/198.51.100.105/1567" {
 		t.Fatalf("seq = %q", seq)
 	}
 	want := map[string]float64{

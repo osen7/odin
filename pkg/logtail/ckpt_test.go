@@ -11,15 +11,15 @@ import (
 
 // The two checkpoint lines are verbatim from
 //
-//	/xj-home/agentinfra/hzwen/train_outputs/30b_cc_megatron_sglang_colocate_async/
+//	/shared/train/agentinfra/alice/train_outputs/30b_cc_megatron_sglang_colocate_async/
 //	outputs/2026-12-09/15-37-42/ky.log
 //
-// read on 10.118.60.91, 2026-12-10. The path is shortened with "..." only in the
+// read on 198.51.100.91, 2026-12-10. The path is shortened with "..." only in the
 // prefix before checkpoints/; the iteration-bearing tail is exact.
 const (
-	realCkptStart = "\x1b[36m(Runner pid=1567, ip=10.118.60.105)\x1b[0m " +
+	realCkptStart = "\x1b[36m(Runner pid=1567, ip=198.51.100.105)\x1b[0m " +
 		"INFO:2026-12-09 20:56:49,448:Saving checkpoint to .../outputs/2026-12-09/15-37-42/checkpoints/global_step_3"
-	realCkptDone = "\x1b[36m(WorkerDict pid=2887, ip=10.118.60.90)\x1b[0m " +
+	realCkptDone = "\x1b[36m(WorkerDict pid=2887, ip=198.51.100.90)\x1b[0m " +
 		"INFO:2026-12-09 20:58:14,817:[Rank 21] Checkpoint save completed for .../outputs/2026-12-09/15-37-42/checkpoints/global_step_3/actor"
 )
 

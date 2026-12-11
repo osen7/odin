@@ -106,7 +106,7 @@ func NewTrainingLogSourceAt(root, nodeName string) *TrainingLogSource {
 				name:  "generic_step",
 				regex: regexp.MustCompile(`training_step=(\d+)`),
 			},
-			// global_steps: 133 - RayJob FullyAsyncTrainer output on 10.118.10.1
+			// global_steps: 133 - RayJob FullyAsyncTrainer output on 203.0.113.1
 			// Example: [FullyAsyncTrainer] global_steps: 133 local_trigger_step: 1
 			{
 				name:  "ray_global_steps",
@@ -375,12 +375,12 @@ func (s *TrainingLogSource) readTailLines(path string) ([]string, error) {
 }
 
 // extractRankFromPodName parses the rank from pod names like "train-worker-3"
-// or "bt-sshe5-...-worker-9w00-1-d0g3k" (where 1 is the rank/task_index).
+// or "job-1234-...-worker-9w00-1-d0g3k" (where 1 is the rank/task_index).
 // Returns -1 if no numeric suffix is found.
 func extractRankFromPodName(podName string) int {
 	// Split by hyphen and search backwards for the first numeric segment.
 	// This handles both simple names like "worker-3" and complex ones like
-	// "bt-sshe5-297868ca-6ba9-train-chat-db3f35-worker-9w00-1-d0g3k" where
+	// "job-1234-train-chat-db3f35-worker-9w00-1-d0g3k" where
 	// the rank is the second-to-last segment before a random suffix.
 	parts := strings.Split(podName, "-")
 	for i := len(parts) - 1; i >= 0; i-- {

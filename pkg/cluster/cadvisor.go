@@ -17,7 +17,7 @@ import (
 //
 // This is the source node-exporter cannot replace. node-exporter reads the host,
 // so it can report that a node sat at 98% memory but not which pod put it there.
-// In the Ray OOM on 10.118.60.90, eight actors held ~150GB each while the
+// In the Ray OOM on 198.51.100.90, eight actors held ~150GB each while the
 // processes Ray killed held ~1GB each; attribution is the entire question, and
 // it only exists at container granularity.
 type CAdvisorSource struct {
@@ -98,9 +98,9 @@ type containerFacts struct {
 // realContainer reports whether a sample describes a workload container rather
 // than a cgroup rollup. cAdvisor emits, for the same memory:
 //
-//	container="",pod=""                 node root and /kubepods.slice subtotals
-//	container="",pod="bt-...-worker"    the pod's cgroup slice
-//	container="ray-worker",pod="bt-..." the container itself
+//	container="",pod=""                  node root and /kubepods.slice subtotals
+//	container="",pod="job-...-worker"    the pod's cgroup slice
+//	container="ray-worker",pod="job-..." the container itself
 //
 // Summing without this filter double- or triple-counts every byte.
 func realContainer(s Sample) (containerKey, bool) {

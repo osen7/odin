@@ -38,23 +38,23 @@ func TestIdentifyAbsoluteScriptWithoutCwd(t *testing.T) {
 // one. This is the exact shape measured on the debug nodes.
 func TestIdentifyRuntimeWinsOverPython(t *testing.T) {
 	cmdline := []string{
-		"/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
+		"/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b/runtime/venv/bin/python",
 		"code/train_self_distill.py",
-		"--runtime", "/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b",
+		"--runtime", "/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b",
 		"--mode", "loop2_only_copied",
 		"--rank", "16",
 	}
-	id, ok := Identify(10010, cmdline, "/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b/out")
+	id, ok := Identify(10010, cmdline, "/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b/out")
 	if !ok {
 		t.Fatal("Identify found no identity for the measured job")
 	}
-	if id.RunRoot != "/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b" || id.Entry != "" {
+	if id.RunRoot != "/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b" || id.Entry != "" {
 		t.Errorf("identity = %+v, want the --runtime directory and no entry", id)
 	}
 	if id.Kind != KindInterpreter {
 		t.Errorf("Kind = %q, want %q", id.Kind, KindInterpreter)
 	}
-	want := "host:10010:/xj-home/pretraininfra/danliu/code/rsi/spark-x2.6-4b"
+	want := "host:10010:/shared/train/pretraininfra/alice/code/rsi/spark-x2.6-4b"
 	if got := id.Entity(); got != want {
 		t.Errorf("Entity = %q, want %q", got, want)
 	}

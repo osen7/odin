@@ -35,7 +35,7 @@ type Event struct {
 	Type     string   `json:"type"` // "xid_error", "pod_pending", "nccl_timeout", etc.
 
 	// Association (which job/node/device)
-	SID      string `json:"sid"`      // Job identity (e.g. bt-chgao3-e5fbe1ac-4d49)
+	SID      string `json:"sid"`      // Job identity (e.g. job-1234)
 	Username string `json:"username"` // From ky-username label
 	Node     string `json:"node"`     // Node name if applicable
 	Device   string `json:"device"`   // GPU UUID or index if applicable

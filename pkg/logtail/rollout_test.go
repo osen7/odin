@@ -9,9 +9,9 @@ import (
 
 // rolloutLine is the production RolloutServerStatus line verbatim, including
 // the ANSI wrapper the launcher writes to a terminal. It was read on
-// 10.118.60.88 from the shared run log of feijie4's job, whose status printer
-// ran on 10.118.60.105 and reported step 0 for the job's whole 88 minutes.
-const rolloutLine = "\x1b[36m(ManagedTaskRunner pid=3392, ip=10.118.60.105)\x1b[0m " +
+// 198.51.100.88 from the shared run log of alice's job, whose status printer
+// ran on 198.51.100.105 and reported step 0 for the job's whole 88 minutes.
+const rolloutLine = "\x1b[36m(ManagedTaskRunner pid=3392, ip=198.51.100.105)\x1b[0m " +
 	"[RolloutServerStatus] time=2026-12-09T16:48:48+08:00 sample=88 training_step=0 " +
 	"interval_seconds=60.000 elapsed_seconds=5280.018 servers=32"
 
