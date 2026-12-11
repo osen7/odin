@@ -300,7 +300,7 @@ ethtool 保留为**可有可无的第二个证人**：每优先级 pause 计数�
    现在：`ownerReferences` 作为每 pod 一条事实传上来，视图按已有的 sid 键 join。只用 kind，不传 owner 名字（那是命名约定，不是证据）。
 
 3. **以为：可以按 pod 名解析作业。**
-   数据：两个 infra 作业每轮各报 4 条 critical `rank_integrity`，每条说「observed 8 of 32」，而 32 个 rank 全在。pod 名长这样：`bt-hzwen-1eacd4f2-c0cc-rc-workers-worker-62j2x-1-rcq9b`，带生成后缀解析不出来，兜底逻辑把每个 pod 当成一个作业。
+   数据：两个 infra 作业每轮各报 4 条 critical `rank_integrity`，每条说「observed 8 of 32」，而 32 个 rank 全在。pod 名长这样：`job-1237-rc-workers-worker-62j2x-1-rcq9b`，带生成后缀解析不出来，兜底逻辑把每个 pod 当成一个作业。
    现在：用 k8s-status 的「实体=作业、PodName=pod」做分组键；命名约定只是最后兜底。**这是这台平台上第二次命名约定给出错误答案**（第一次是第 1 条）。
 
 4. **以为：`vfs_read` 就是存储 IO。**

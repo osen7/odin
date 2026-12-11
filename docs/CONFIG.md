@@ -27,7 +27,7 @@ cluster:
 
 sources:
   es:
-    url: "http://172.28.52.11:9200"   # ④ 没有就删掉整段（训练日志通路关闭）
+    url: "http://198.51.100.10:9200"   # ④ 没有就删掉整段（训练日志通路关闭）
   ufm:                                # ⑤ 没有 InfiniBand 就删掉整段
     - name: compute
       fabric: compute
@@ -52,7 +52,7 @@ DCGM 若不是上游默认安装（`kube-system` / `app=nvidia-dcgm-exporter` / 
 | `sources.es.index` | `prod-training-job-log-v2-1-*` | 索引名是日志平台的约定 | 改成新集群的索引模式 |
 | `sources.es.window` | `10m` | 这是**取数窗口**，不是判定阈值：决定每轮拉多少数据 | 日志延迟大就调大，例如 `30m` |
 
-`poolRoles` 的匹配规则：池名**包含**关键字即命中（大小写不敏感），多个命中取最长关键字，同样长按字典序。例如 `xjdlp3-cog1-cogllm-h200-reserved` 命中 `cog1` → `debug`。命中的角色会作为 `node.pool_role` 事实和 `node.pool` 一起发布，供需要按池语义区分的消费者读取（现有检测器仍用 `node.training_pods` 判断节点上有没有作业在跑，不依赖池名）。不配角色就只有 `node.pool`，事件流与以前完全一致。
+`poolRoles` 的匹配规则：池名**包含**关键字即命中（大小写不敏感），多个命中取最长关键字，同样长按字典序。例如 `debug-pool-cog1` 命中 `cog1` → `debug`。命中的角色会作为 `node.pool_role` 事实和 `node.pool` 一起发布，供需要按池语义区分的消费者读取（现有检测器仍用 `node.training_pods` 判断节点上有没有作业在跑，不依赖池名）。不配角色就只有 `node.pool`，事件流与以前完全一致。
 
 ## 什么故意没进配置
 

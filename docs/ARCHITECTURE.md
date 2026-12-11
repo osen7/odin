@@ -66,9 +66,9 @@ pod UID
 事实是带实体与类型的观测，是系统里唯一的数据形态：
 
 ```
-rank                 = 17            pod=<uid> node=087
+rank                 = 17            pod=<uid> node=node-h
 gpu_device           = "nvidia3"     （设备由 fd 扫描确认，不是环境变量推断）
-user                 = "hzwen"       （HOME 的 basename，用 uid 核对属主）
+user                 = "bob"         （HOME 的 basename，用 uid 核对属主）
 wchan_self           = "ep_poll"     （主线程等待点）
 config.cp            = 4
 config.world_size    = 32
@@ -111,7 +111,7 @@ tcp_retransmits      = 12
 **Incident** —— 出事才有，带证据链、严重度、可恢复状态。
 
 ```
-gpu_memory_unattributed  critical  xj-gnode-60-128
+gpu_memory_unattributed  critical  node-c
   gpu-0: 121.6 GiB used, pod="" namespace="" (no pod attribution)
 ```
 
@@ -119,7 +119,7 @@ gpu_memory_unattributed  critical  xj-gnode-60-128
 
 ```
 NAME                      STACK                                            INTENT        RANKS   STEP   WALL   CARDS  GPU           STUCK         STATE
-bt-hzwen-1eacd4f2-c0cc    verl(orch) sglang(rollout) megatron(train) ...    rl-posttrain  32/32   ?/?    -      32     1.00/1.00/0   pipe_read×32  unknown
+job-1237                  verl(orch) sglang(rollout) megatron(train) ...    rl-posttrain  32/32   ?/?    -      32     1.00/1.00/0   pipe_read×32  unknown
 ```
 
 `STACK` 按层排列（agent → 编排 → rollout → kv → 训练），而不是一串字母序名字：一个编排器加它的可插拔后端，读的人不需要先懂生态。
@@ -153,7 +153,7 @@ bt-hzwen-1eacd4f2-c0cc    verl(orch) sglang(rollout) megatron(train) ...    rl-p
 |---|---|
 | 126 调度失败 | SSH 起的 eval 作业占 92 GB/卡，调度器完全看不见 |
 | 114 | 用户用 SSH 跑 Megatron，8 卡 92 GB，`user.slice` |
-| feijie4 | 卡在第 0 步 88 分钟、32 卡空转，根因 `WebSocket connection closed unexpectedly` |
+| alice | 卡在第 0 步 88 分钟、32 卡空转，根因 `WebSocket connection closed unexpectedly` |
 | rank_integrity 误报 | 单 pod 的 8 个 rank 比作业的 32 个，每作业 4 条 critical |
 
 ---

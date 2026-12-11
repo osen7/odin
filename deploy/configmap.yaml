@@ -38,10 +38,10 @@ data:
       # 默认: {}（不分类；Odin 无法从任何原生对象推断池的用途）
       # 换集群: 按新集群的池名改写，关键字取能区分池的那一段。
       poolRoles:
-        cog1: debug       # xjdlp3-cog1-cogllm-h200-reserved
-        coding: train     # xjdlp3-coding-cogllm-h200-reserved
-        agent: service    # xjdlp3-agent-cogllm-h200-reserved
-        infra: service    # xjdlp3-infra-cogllm-h200-reserved
+        cog1: debug       # 例: debug-pool-cog1
+        coding: train     # 例: training-pool-coding
+        agent: service    # 例: service-pool-agent
+        infra: service    # 例: platform-pool-infra
 
     sources:
       # DCGM exporter 的位置。它是按 DaemonSet 部署的，每个节点一个。

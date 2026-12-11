@@ -54,7 +54,7 @@ spec:
           # 改一堆 flag"。
           # - "-dcgm-namespace=kube-system"
           # - "-dcgm-port=9400"
-          # - "-es-url=http://172.28.52.11:9200"
+          # - "-es-url=http://198.51.100.10:9200"
           # - "-ufm-hosts-compute=10.0.0.10,10.0.0.11"
         # 凭据只从 Secret 来，不进 ConfigMap。Secret 不存在或键缺失时，
         # 对应的可选数据源自动保持关闭（optional: true），Hub 照常启动。
