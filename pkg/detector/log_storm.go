@@ -36,6 +36,25 @@ import (
 // RL job's generation phase can be noisy for minutes without the trainer being
 // stuck, but a job whose counters also stand still has no other explanation.
 //
+// # The signature has to look like an error
+//
+// The rate alone is not enough. A healthy job prints periodic status blocks --
+// [Statistics], [MonitorLoop], the progress line -- and after normalisation
+// their timestamps and numbers are all <ts>/<n>, so a thousand repetitions
+// collapse into one signature and clear the threshold. Repetition proves the
+// line repeats; it does not prove the line is a failure. This rule therefore
+// requires the signature text to contain one of the words in
+// logStormErrorWords before it counts.
+//
+// The condition is applied here, not in pkg/logtail's normalizer, because the
+// two layers answer different questions. The producer's contract is "lines
+// worth aggregating": it deliberately includes warnings, and its facts also
+// feed the signature list a reader inspects. This detector's contract is "an
+// error repeated at a rate that is an incident". A producer-side filter would
+// either drop warnings from every other view or add a second vocabulary to the
+// wire, and it would not protect the rule from a future producer that does not
+// use that normalizer at all.
+//
 // # Windows longer than thirty minutes
 //
 // The fact's first/last pair may cover a longer span -- a summary that has been
@@ -70,6 +89,41 @@ const (
 	// is a sentence, and a 2KB stack trace is not one.
 	logStormSignatureRunes = 160
 )
+
+// logStormErrorWords are the tokens a signature must carry before this rule
+// will call it an error storm. They are matched case-insensitively as
+// substrings, not as whole words: Python names its exceptions with a suffix
+// ("RuntimeError", "CalledProcessError"), and a word boundary would miss the
+// exact class the rule exists for. The cost is the mirror image -- a status
+// line that happens to contain one of these tokens still qualifies -- and the
+// alternative, a whitelist of known status lines, is a list that is wrong for
+// the next job.
+var logStormErrorWords = []string{
+	"error",
+	"exception",
+	"traceback",
+	"failed",
+	"failure",
+	"panic",
+	"fatal",
+	"abort",
+}
+
+// looksLikeAnError reports whether a normalised signature names a failure.
+//
+// The list is short and fixed on purpose. "warning" is not in it: a repeating
+// deprecation warning is noise, and the producer's anomaly filter already has
+// its own, wider vocabulary for lines worth showing. A warning that also says
+// "failed" still qualifies, because the failure is what the operator acts on.
+func looksLikeAnError(text string) bool {
+	lowered := strings.ToLower(text)
+	for _, word := range logStormErrorWords {
+		if strings.Contains(lowered, word) {
+			return true
+		}
+	}
+	return false
+}
 
 // LogErrorStormDetector reports error signatures that repeat above the rate
 // threshold while the job is not progressing. It keeps per-sid state across
@@ -280,9 +334,16 @@ func (s *logSignature) stormCount() (float64, bool) {
 // (scene, workload, subject), so two signatures on one job would collide and
 // one would be dropped; choosing the strongest here makes that choice explicit
 // and deterministic (text breaks a tie).
+//
+// A signature that does not look like an error never qualifies, however often
+// it repeats. This is the filter that keeps a periodic [Statistics] block from
+// becoming an incident; see the package comment for why it lives here.
 func strongestSignature(j *jobSignal) *logSignature {
 	var best *logSignature
 	for _, sig := range j.signatures {
+		if !looksLikeAnError(sig.text) {
+			continue
+		}
 		if _, ok := sig.stormCount(); !ok {
 			continue
 		}

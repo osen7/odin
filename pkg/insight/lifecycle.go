@@ -579,19 +579,33 @@ func joinInts(values []int) string {
 	return strings.Join(out, ",")
 }
 
-// activityOf is the Activity rule. It reads only cluster-wide signals:
-// computing needs DCGM, everything else needs the K8s API snapshot. currentCards
-// is this round's card count, not the retained one: "idle" is a claim about
-// now, and a stale count cannot support it.
+// activityOf is the Activity rule. It has two ways to say computing, because
+// there are two job shapes:
+//
+//   - the cards are working (DCGM), which answers for a synchronous job;
+//   - the rollout counter moved inside its window (logtail), which answers for
+//     an asynchronous RL job whose trainer is idle by construction while the
+//     rollout workers generate. Its p50 utilisation is near zero for most of
+//     the wall clock, so no threshold on the cards can call that pipeline
+//     healthy.
+//
+// The first and everything below it need only cluster-wide signals. The
+// rollout proof is agent-local, so it is an upgrade only: it can turn idle
+// into computing, never the reverse, and a job without the fact keeps the old
+// answer. Without that asymmetry an agent gap would change what the job is
+// doing, which is exactly what the activity rule must not do.
+//
+// currentCards is this round's card count, not the retained one: "idle" is a
+// claim about now, and a stale count cannot support it.
 //
 // waiting is the old pending case, made single-condition: no card is held and
 // the pods are not all ready. Whether that is a scheduler refusal or an image
 // pull changes the note and the health reason, not the activity.
-func activityOf(f *jobFacts, currentCards int, computing bool) string {
+func activityOf(f *jobFacts, currentCards int, computing, rolloutActive bool) string {
 	switch {
 	case f.allPodsTerminal() || f.crTerminal != "":
 		return activityEnded
-	case computing:
+	case computing || rolloutActive:
 		return activityComputing
 	case currentCards == 0 && f.hasPodLifecycle() && !f.allPodsReady():
 		return activityWaiting

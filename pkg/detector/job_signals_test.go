@@ -536,7 +536,7 @@ func TestLogStormFiresWithCountAndSignature(t *testing.T) {
 // Below the rate threshold the same signature is noise, not a storm.
 func TestLogStormBelowThreshold(t *testing.T) {
 	det := &LogErrorStormDetector{}
-	sig := "count=50 first=2026-12-10T03:00:00Z last=2026-12-10T03:05:00Z | transient: connection reset by peer"
+	sig := "count=50 first=2026-12-10T03:00:00Z last=2026-12-10T03:05:00Z | error: connection reset by peer"
 	rounds := runSignal(t, det, jobIdleRounds, func(_ int, ts uint64) ([]*event.Event, *topology.Index) {
 		evs, topo := signalRound(ts, sigSID, 8, 0.0, "")
 		return append(evs, signatureRound(ts, sigSID, sig)...), topo
@@ -552,8 +552,8 @@ func TestLogStormBelowThreshold(t *testing.T) {
 // eighteen hours is about 92 per thirty minutes, below the storm threshold.
 // The same total over twenty minutes is a storm.
 func TestLogStormScalesLongWindows(t *testing.T) {
-	slow := "count=3321 first=2026-12-09T09:00:00Z last=2026-12-10T03:00:00Z | slow: retry loop"
-	fast := "count=3321 first=2026-12-10T03:00:00Z last=2026-12-10T03:20:00Z | fast: retry loop"
+	slow := "count=3321 first=2026-12-09T09:00:00Z last=2026-12-10T03:00:00Z | slow: retry loop failed"
+	fast := "count=3321 first=2026-12-10T03:00:00Z last=2026-12-10T03:20:00Z | fast: retry loop failed"
 
 	for _, tc := range []struct {
 		name string

@@ -76,17 +76,20 @@ spec 是作业的证据，时长只是其中两个字段的显示形式。
 拆开之后同一个作业可以同时是 `activity=computing` 和 `health=degraded`（stalled），
 这正是最常见的那种故障。
 
-### `activity`：只用全集群可见的信号
+### `activity`：全集群可见的信号 + 一条只做加法的 rollout 证据
 
-**这是硬约束**：`activity` 只准依赖 DCGM（卡在不在算）和 K8s API（pod 在不在、ready 没有、
+**默认判据**：`activity` 只准依赖 DCGM（卡在不在算）和 K8s API（pod 在不在、ready 没有、
 CR 终态是什么）。wchan、日志、框架栈只能在 `notes` / `reasons` 里做解释，不能改变 `activity`。
 
-原因：这些信号只存在于装了 agent 的节点上。同一个作业落在有 agent 的节点上读 `waiting`、
-落在没 agent 的节点上读 `idle`，这个状态就不是作业的属性，是 Odin 覆盖率的属性。
+**一个例外，且只做加法**：`rollout_sample` 在窗口内变化时直接读 `computing`，不看 util。
+异步 RL 的 trainer 在 rollout 生成期间按设计空等，p50 利用率天然接近 0，卡的口径答不了
+「这条流水线还活着吗」；rollout 计数器是作业自己的证据。它只能把 `idle` 提升为
+`computing`，不能把任何作业降级——没有 rollout 事实的作业仍然按卡判断，所以这条例外
+只修正有 rollout 证据时的假 `idle`，不会制造新的假 `idle`；没有 agent 的节点行为不变。
 
 | `activity` | 判据 | 说明 |
 |---|---|---|
-| `computing` | 卡上 p99 利用率 ≥ 2% | 有卡在算，不管有没有 step 计数 |
+| `computing` | 卡上 p99 利用率 ≥ 2%，**或** `rollout_sample` 在窗口内变化 | 后半句是异步 RL：trainer 空等时卡是闲的，生成计数器还在涨 |
 | `waiting` | 没占卡，且 pod 未全部 ready | 调度器、拉镜像、容器初始化还在前面；`notes` 区分是哪一种 |
 | `idle` | 占着卡，但没在算 | 分配了没干活 |
 | `ended` | CR 终态，或所有已知 pod 都是终态 | 作业结束；**这个值不会写进 JobInsight**，结束的作业变成一条 JobRecord |
