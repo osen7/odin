@@ -191,6 +191,13 @@ type Change struct {
 	// Observations counts ticks this condition has been seen. One object
 	// saying it was seen 8640 times carries strictly more than 8640 objects.
 	Observations int
+
+	// Reason is why the condition is being resolved, when the caller knows a
+	// cause better than "it stopped appearing". A job that ended is the case
+	// this exists for: the failure mode may have been real, and "job finished"
+	// is a different statement from "Odin stopped seeing it". Empty on an
+	// ordinary resolve, where the absence is the reason.
+	Reason string
 }
 
 // Reconcile diffs one snapshot against the live set.
@@ -328,6 +335,61 @@ func (t *Tracker) Adopt(k Key, namespace, name string, firstTS uint64, observati
 		confirmed:    true,
 		namespace:    namespace,
 		name:         name,
+	}
+}
+
+// ResolveSubject returns a Resolve change for every live condition whose
+// subject is subject.
+//
+// It exists for the endings Odin knows about rather than infers. A job that has
+// finished is a fact, and waiting for resolveAfter to observe five absences
+// would leave the incidents of a job that is already over open for two and a
+// half minutes -- or forever, when the scenes that produced them never fully
+// stop. The subject is exact: a device or node key is never equal to a job's
+// sid, so a node-level incident cannot be closed by a job ending.
+//
+// The conditions stay live until ForgetSubject is called. The caller patches
+// the objects first and forgets only when every patch succeeded: a write that
+// failed must be retried by the next round, and forgetting first would turn one
+// API error into a permanently open incident.
+func (t *Tracker) ResolveSubject(subject, reason string) []Change {
+	if subject == "" {
+		return nil
+	}
+	var changes []Change
+	for k, c := range t.live {
+		if k.Subject != subject || !c.confirmed {
+			continue
+		}
+		changes = append(changes, Change{
+			Action:       Resolve,
+			Key:          k,
+			Namespace:    c.namespace,
+			Name:         c.name,
+			FirstTS:      c.firstTS,
+			Observations: c.observations,
+			Reason:       reason,
+		})
+	}
+	sort.Slice(changes, func(i, j int) bool { return less(changes[i].Key, changes[j].Key) })
+	return changes
+}
+
+// ForgetSubject drops every condition on subject after its incidents have been
+// closed.
+//
+// Leaving them live would keep the next tick patching objects that are already
+// Resolved, and a job that comes back would be reported as a continuation of a
+// condition Odin has already closed. Dropping them makes a returning job a new
+// occurrence, which is what it is.
+func (t *Tracker) ForgetSubject(subject string) {
+	if subject == "" {
+		return
+	}
+	for k := range t.live {
+		if k.Subject == subject {
+			delete(t.live, k)
+		}
 	}
 }
 

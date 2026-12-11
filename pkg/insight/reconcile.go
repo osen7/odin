@@ -38,6 +38,10 @@ type Reconciler struct {
 	agg    *Aggregator
 	now    func() time.Time
 
+	// closeSubject closes the incidents of a job that is over. Nil disables
+	// the lifecycle join; see Options.CloseSubject.
+	closeSubject func(ctx context.Context, subject, reason string) (int, error)
+
 	// adopted is set once the existing objects have been read back, so a
 	// restarted hub can finish and delete what it wrote before.
 	adopted bool
@@ -67,7 +71,12 @@ type Snapshot struct {
 
 // NewReconciler returns a reconciler. opt's zero fields take their defaults.
 func NewReconciler(c client.Client, opt Options) *Reconciler {
-	return &Reconciler{client: c, agg: New(opt), now: time.Now}
+	return &Reconciler{
+		client:       c,
+		agg:          New(opt),
+		now:          time.Now,
+		closeSubject: opt.CloseSubject,
+	}
 }
 
 // publish records this round for the jobs API. The views are shared, not
@@ -94,6 +103,7 @@ type Stats struct {
 	Updated   int
 	Unchanged int
 	Finished  int
+	Closed    int
 	Deleted   int
 	Failed    int
 }
@@ -117,10 +127,11 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 				r.disabled = true
 				crdErr = fmt.Errorf("JobInsight CRD is not installed: %w", err)
 			} else {
-				// The list is only for cleanup of objects a previous process
-				// left. Failing it costs that cleanup, not this round's views.
-				log.Printf("insight: adopting existing objects: %v", err)
-				r.adopted = true
+				// Retry the list next round. Besides cleanup, adoption is now
+				// what lets a restart close the incidents of the finished
+				// objects it inherits; giving up after one transient list
+				// failure would leave those incidents open for good.
+				log.Printf("insight: adopting existing objects: %v (will retry)", err)
 			}
 		}
 	}
@@ -150,6 +161,11 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 		}
 	}
 
+	needsFinish := make(map[string]bool, len(round.Finished))
+	for _, ref := range round.Finished {
+		needsFinish[ref.SID] = true
+	}
+	finishLanded := make(map[string]bool, len(round.Finished))
 	for _, ref := range round.Finished {
 		if err := r.finish(ctx, ref); err != nil {
 			stats.Failed++
@@ -160,7 +176,30 @@ func (r *Reconciler) Run(ctx context.Context, events []*event.Event,
 			log.Printf("insight: job %s: marking finished: %v", ref.SID, err)
 			continue
 		}
+		finishLanded[ref.SID] = true
 		stats.Finished++
+	}
+
+	// Closing incidents waits for the finish write when this round has one:
+	// an object that still reads Active while its incidents are resolved would
+	// tell two different stories about the same job. An object adopted
+	// already-finished has no finish write to wait for.
+	for _, ref := range round.Close {
+		if r.closeSubject == nil {
+			continue
+		}
+		if needsFinish[ref.SID] && !finishLanded[ref.SID] {
+			r.agg.RetryClose(ref.SID)
+			continue
+		}
+		n, err := r.closeSubject(ctx, ref.SID, "job finished: "+ref.Reason)
+		if err != nil {
+			stats.Failed++
+			r.agg.RetryClose(ref.SID)
+			log.Printf("insight: job %s: closing incidents: %v", ref.SID, err)
+			continue
+		}
+		stats.Closed += n
 	}
 
 	for _, ref := range round.Purged {

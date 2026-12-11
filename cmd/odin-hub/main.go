@@ -213,7 +213,15 @@ func run(ctx context.Context) error {
 	// failing the hub: the incident path does not depend on it.
 	var insights *insight.Reconciler
 	if *jobInsightEnabled {
-		insights = insight.NewReconciler(k8s, insight.Options{RetainFinished: *jobInsightRetain})
+		insights = insight.NewReconciler(k8s, insight.Options{
+			RetainFinished: *jobInsightRetain,
+			// A job that has just been declared over is a fact, not an
+			// absence: close its incidents in the same round instead of
+			// waiting for resolveAfter to guess the same thing from silence.
+			CloseSubject: func(ctx context.Context, subject, reason string) (int, error) {
+				return closeFinishedJob(ctx, k8s, tracker, subject, reason)
+			},
+		})
 	} else {
 		log.Println("JobInsight aggregation disabled by -job-insight=false")
 	}
@@ -540,10 +548,10 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 		stats, err := insights.Run(ctx, allEvents, topo, allScenes)
 		if err != nil {
 			log.Printf("job insight: %v", err)
-		} else if stats.Jobs > 0 || stats.Finished > 0 || stats.Deleted > 0 {
-			log.Printf("job insight: %d view(s) (%d new, %d updated, %d unchanged, %d finished, %d deleted, %d failed)",
+		} else if stats.Jobs > 0 || stats.Finished > 0 || stats.Closed > 0 || stats.Deleted > 0 {
+			log.Printf("job insight: %d view(s) (%d new, %d updated, %d unchanged, %d finished, %d incidents closed, %d deleted, %d failed)",
 				stats.Jobs, stats.Created, stats.Updated, stats.Unchanged,
-				stats.Finished, stats.Deleted, stats.Failed)
+				stats.Finished, stats.Closed, stats.Deleted, stats.Failed)
 		}
 	}
 
@@ -861,7 +869,7 @@ func summariseScrapeError(err error) string {
 // Failures are logged and dropped rather than returned: each change is an
 // independent object, and one rejected write must not skip the others. The
 // next tick retries, which is what level-triggered reconciliation buys.
-func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Tracker, ch incident.Change) {
+func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Tracker, ch incident.Change) error {
 	// Every non-create action addresses an existing object. A change without a
 	// namespace and name is one whose create was throttled and whose condition
 	// then ended: there is nothing to patch, and retrying the patch forever
@@ -869,7 +877,7 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 	// condition is gone, so nothing is lost.
 	if ch.Action != incident.Create && (ch.Namespace == "" || ch.Name == "") {
 		tracker.Forget(ch.Key)
-		return
+		return nil
 	}
 	switch ch.Action {
 	case incident.Create:
@@ -882,7 +890,7 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 				// object so its history stays in one place.
 				reopenIncident(ctx, k8s, obj)
 				tracker.Created(ch.Key, obj.Namespace, obj.Name)
-				return
+				return nil
 			}
 			// ch.Key, not obj.Name: with GenerateName the name comes from the
 			// API server, so a failed create has none to log.
@@ -892,14 +900,14 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 			// that does not exist, forever, and the only symptom would be a
 			// real fault that was found and never reported.
 			tracker.Forget(ch.Key)
-			return
+			return err
 		}
 		tracker.Created(ch.Key, obj.Namespace, obj.Name)
 		log.Printf("Incident opened: %s/%s (%s on %s)",
 			obj.Namespace, obj.Name, ch.Key.Scene, ch.Key.Subject)
 		// The status write is separate because status is a subresource: the
 		// API server drops whatever Create carried in .status.
-		patchStatus(ctx, k8s, obj.Namespace, obj.Name, map[string]any{
+		return patchStatus(ctx, k8s, obj.Namespace, obj.Name, map[string]any{
 			"phase":          phaseNew,
 			"observations":   ch.Observations,
 			"lastObservedTS": ch.Scene.LastTS,
@@ -912,20 +920,65 @@ func applyChange(ctx context.Context, k8s client.Client, tracker *incident.Track
 		//
 		// Phase is absent on purpose: someone may have set Acknowledged, and
 		// a detector tick is not entitled to undo that.
-		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
+		return patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
 			"observations":   ch.Observations,
 			"lastObservedTS": ch.Scene.LastTS,
 		})
 
 	case incident.Resolve:
-		log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times)",
-			ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations)
-		patchStatus(ctx, k8s, ch.Namespace, ch.Name, map[string]any{
+		if ch.Reason != "" {
+			log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times): %s",
+				ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations, ch.Reason)
+		} else {
+			log.Printf("Incident resolved: %s/%s (%s on %s, seen %d times)",
+				ch.Namespace, ch.Name, ch.Key.Scene, ch.Key.Subject, ch.Observations)
+		}
+		status := map[string]any{
 			"phase":        phaseResolved,
 			"resolvedAt":   metav1.Now().UTC().Format(time.RFC3339),
 			"observations": ch.Observations,
-		})
+		}
+		if ch.Reason != "" {
+			status["resolveReason"] = ch.Reason
+		}
+		return patchStatus(ctx, k8s, ch.Namespace, ch.Name, status)
 	}
+	return nil
+}
+
+// closeFinishedJob resolves every incident the tracker still holds for one
+// subject after that subject's job has ended.
+//
+// The tracker owns the identities and the objects' names; this function only
+// writes. Conditions are forgotten after every patch succeeded, so one failed
+// write leaves the rest tracked and the caller retries the round: forgetting
+// first would turn a transient API error into an incident that stays open
+// forever.
+func closeFinishedJob(ctx context.Context, k8s client.Client, tracker *incident.Tracker,
+	subject, reason string) (int, error) {
+	changes := tracker.ResolveSubject(subject, reason)
+	var errs []error
+	closed := 0
+	succeeded := make([]incident.Change, 0, len(changes))
+	for _, ch := range changes {
+		if err := applyChange(ctx, k8s, tracker, ch); err != nil {
+			errs = append(errs, fmt.Errorf("%s/%s: %w", ch.Namespace, ch.Name, err))
+			continue
+		}
+		succeeded = append(succeeded, ch)
+		closed++
+	}
+	if len(errs) == 0 {
+		tracker.ForgetSubject(subject)
+	} else {
+		// Forget only what was written. The failed ones must stay tracked so
+		// the retry patches them rather than rewriting the ones already
+		// Resolved.
+		for _, ch := range succeeded {
+			tracker.Forget(ch.Key)
+		}
+	}
+	return closed, errors.Join(errs...)
 }
 
 // Incident phases. Acknowledged is set by humans, never by Odin.
@@ -941,25 +994,27 @@ const (
 // nothing here ever needs the old value, and a patch cannot lose a concurrent
 // edit to a field it does not mention. It also means a missing object is one
 // 404 to log rather than a nil to guard.
-func patchStatus(ctx context.Context, k8s client.Client, namespace, name string, status map[string]any) {
+func patchStatus(ctx context.Context, k8s client.Client, namespace, name string, status map[string]any) error {
 	if name == "" {
 		// A tracked condition with no object name. Reachable only if Created
 		// was never called for it, which Forget is supposed to prevent; log it
 		// rather than send a patch to an empty name.
 		log.Printf("status patch skipped: no object name for %s/%s", namespace, name)
-		return
+		return errors.New("status patch skipped: no object name")
 	}
 	body, err := json.Marshal(map[string]any{"status": status})
 	if err != nil {
 		log.Printf("marshal status for %s/%s: %v", namespace, name, err)
-		return
+		return err
 	}
 	obj := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 	}
 	if err := k8s.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, body)); err != nil {
 		log.Printf("patch status %s/%s: %v", namespace, name, err)
+		return err
 	}
+	return nil
 }
 
 // dns1123Prefix makes a scene ID usable as a GenerateName.
@@ -1176,6 +1231,11 @@ func reopenIncident(ctx context.Context, k8s client.Client, want *v1alpha1.Incid
 	}
 	live.Status.Phase = phaseActive
 	live.Status.Occurrences++
+	// A reopened incident is live again: the previous close's time and reason
+	// describe a condition that is over, and leaving them would make an Active
+	// object look Resolved to anything reading the status without the phase.
+	live.Status.ResolvedAt = nil
+	live.Status.ResolveReason = ""
 	live.Spec.LastTS = want.Spec.LastTS
 	live.Spec.Detail = want.Spec.Detail
 	live.Spec.Severity = want.Spec.Severity
