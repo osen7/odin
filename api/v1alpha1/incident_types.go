@@ -184,6 +184,17 @@ type IncidentStatus struct {
 	// ResolvedAt is when the incident was marked resolved
 	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`
 
+	// ResolveReason states why Odin closed the incident, for the closures
+	// that are a fact rather than an absence: right now "job finished:
+	// <finishReason>". Empty for a resolve the detector path decided, where
+	// the reason is the absence itself and repeating it adds nothing.
+	//
+	// It exists because "Resolved" alone cannot distinguish a job that ended
+	// from a fault that stopped being observed, and the two deserve different
+	// follow-up. It is status, not spec: it records Odin's action, and the
+	// spec is the diagnosis as it read when the object opened.
+	ResolveReason string `json:"resolveReason,omitempty"`
+
 	// Observations counts detection ticks that saw this condition. One object
 	// saying it was seen 8640 times carries more than 8640 objects do, and it
 	// is the field that distinguishes a fault that has been there for three

@@ -181,6 +181,9 @@ spec:
                 resolvedAt:
                   type: string
                   format: date-time
+                resolveReason:
+                  type: string
+                  description: '关闭原因。作业结束这类确定事件写 "job finished: <finishReason>"; 检测器因场景消失而关闭时为空'
                 # 这两个字段必须在这里声明。schema 是结构化的,没声明的字段
                 # API server 会静默裁掉——不报错,不生效,写进去读出来就没了。
                 occurrences:

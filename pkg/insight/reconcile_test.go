@@ -2,6 +2,7 @@ package insight
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -380,5 +381,209 @@ func TestConditionTransitionsAreStableAcrossRounds(t *testing.T) {
 		if cond.Status != metav1.ConditionTrue {
 			t.Errorf("%s = %s, want True in both rounds", cond.Type, cond.Status)
 		}
+	}
+}
+
+// A job ending is a fact, so the round that writes Finished must also close
+// that job's incidents, once, with the finish reason. Waiting for resolveAfter
+// would be guessing at something Odin already knows.
+func TestFinishClosesTheSubjectOnce(t *testing.T) {
+	ctx := context.Background()
+	var calls []string
+	r, _ := testReconciler(t, Options{
+		FinishAfterRounds: 3,
+		RetainFinished:    time.Hour,
+		CloseSubject: func(_ context.Context, subject, reason string) (int, error) {
+			calls = append(calls, subject+"|"+reason)
+			return 2, nil
+		},
+	})
+
+	events, topo := buildRound(roundOpts{})
+	for round := 0; round < 2; round++ {
+		if _, err := r.Run(ctx, events, topo, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("closed %v while the job was still running", calls)
+	}
+
+	var stats Stats
+	for round := 0; round < 3; round++ {
+		var err error
+		stats, err = r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(calls) != 1 {
+		t.Fatalf("close calls = %d, want exactly 1: %v", len(calls), calls)
+	}
+	want := testSID + "|job finished: no facts for 3 rounds"
+	if calls[0] != want {
+		t.Errorf("close call = %q, want %q", calls[0], want)
+	}
+	if stats.Closed != 2 {
+		t.Errorf("stats.Closed = %d, want 2 (the incidents the closer reported)", stats.Closed)
+	}
+
+	// The finish is announced once; later rounds must not rewrite it.
+	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Errorf("close repeated on a frozen round: %v", calls)
+	}
+}
+
+// A restarted hub adopts objects a previous process already finished. Those
+// objects need no finish patch, but their incidents may still be open, so the
+// close must fire once per process even when the finish does not.
+func TestAdoptedFinishedJobClosesItsSubject(t *testing.T) {
+	ctx := context.Background()
+	c := testClient(t)
+	var calls []string
+	r := NewReconciler(c, Options{
+		FinishAfterRounds: 3,
+		RetainFinished:    time.Hour,
+		CloseSubject: func(_ context.Context, subject, reason string) (int, error) {
+			calls = append(calls, subject+"|"+reason)
+			return 1, nil
+		},
+	})
+	r.now = func() time.Time { return testNow }
+
+	const sid = "old-job-1"
+	obj := &v1alpha1.JobInsight{}
+	obj.Namespace, obj.Name = testNS, objName(sid)
+	obj.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: testNS, State: stateFinished}
+	obj.Status = v1alpha1.JobInsightStatus{
+		Phase:        phaseFinished,
+		FinishedAt:   &metav1.Time{Time: testNow.Add(-10 * time.Minute)},
+		LastUpdate:   metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		FinishReason: "no facts for 3 rounds",
+	}
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	generation := obj.Generation
+
+	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("close calls = %d, want 1 for an adopted Finished object: %v", len(calls), calls)
+	}
+	// The reason says it was reconstructed after a restart; the finish itself
+	// is already on the object and must not be rewritten.
+	if want := sid + "|job finished: no facts for 3 rounds (adopted from a previous process)"; calls[0] != want {
+		t.Errorf("close call = %q, want %q", calls[0], want)
+	}
+	var got v1alpha1.JobInsight
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNS, Name: objName(sid)}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Generation != generation {
+		t.Errorf("adopted finished object rewritten: generation %d -> %d", generation, got.Generation)
+	}
+
+	if _, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Errorf("close repeated on the next round: %v", calls)
+	}
+}
+
+// A failed close is an open incident, not an announced one: the next round must
+// try again rather than leave it open for good.
+func TestCloseFailureRetriesNextRound(t *testing.T) {
+	ctx := context.Background()
+	attempts := 0
+	r, _ := testReconciler(t, Options{
+		FinishAfterRounds: 1,
+		RetainFinished:    time.Hour,
+		CloseSubject: func(_ context.Context, _, _ string) (int, error) {
+			attempts++
+			if attempts == 1 {
+				return 0, errors.New("api server unavailable")
+			}
+			return 1, nil
+		},
+	})
+
+	events, topo := buildRound(roundOpts{})
+	if _, err := r.Run(ctx, events, topo, nil); err != nil {
+		t.Fatal(err)
+	}
+	// FinishAfterRounds=1: the first absent round finishes and also has to
+	// close, and the close fails.
+	stats, err := r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || stats.Closed != 0 || stats.Failed != 1 {
+		t.Fatalf("failed close: attempts=%d closed=%d failed=%d", attempts, stats.Closed, stats.Failed)
+	}
+	// Retry. The object is already Finished and must not be written again; only
+	// the incident close is retried.
+	stats, err = r.Run(ctx, otherJobRound(), topology.NewIndex(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || stats.Closed != 1 {
+		t.Errorf("retry: attempts=%d closed=%d, want 2 and 1", attempts, stats.Closed)
+	}
+}
+
+// A restart may begin with a round whose discovery path is down. A job the
+// previous process already finished is still over -- that fact does not need
+// this round's evidence -- so its incidents must close anyway.
+func TestAdoptedFinishedClosesEvenOnBlindRound(t *testing.T) {
+	ctx := context.Background()
+	c := testClient(t)
+	calls := 0
+	r := NewReconciler(c, Options{
+		RetainFinished: time.Hour,
+		CloseSubject: func(_ context.Context, _, _ string) (int, error) {
+			calls++
+			return 1, nil
+		},
+	})
+	r.now = func() time.Time { return testNow }
+
+	const sid = "old-job-blind"
+	obj := &v1alpha1.JobInsight{}
+	obj.Namespace, obj.Name = testNS, objName(sid)
+	obj.Spec = v1alpha1.JobInsightSpec{SID: sid, Namespace: testNS, State: stateFinished}
+	obj.Status = v1alpha1.JobInsightStatus{
+		Phase:        phaseFinished,
+		FinishedAt:   &metav1.Time{Time: testNow.Add(-10 * time.Minute)},
+		LastUpdate:   metav1.NewTime(testNow.Add(-10 * time.Minute)),
+		FinishReason: "no facts for 3 rounds",
+	}
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+
+	// DCGM only: observed something, but no job heartbeat, so absence is not
+	// authoritative this round.
+	dcgm := []*event.Event{{
+		TS: uint64(testNow.UnixMilli()), Kind: event.KindComputeUtil, Source: "dcgm",
+		EntityID: "gpu-0@node-a", Metric: metricGRUtil, Value: number(0.9),
+		NodeID: "node-a",
+	}}
+	if _, err := r.Run(ctx, dcgm, topology.NewIndex(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Errorf("close calls = %d on a blind round after restart, want 1", calls)
 	}
 }

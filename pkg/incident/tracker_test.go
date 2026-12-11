@@ -388,3 +388,42 @@ func TestMissingSubjectFallsBackToEntities(t *testing.T) {
 		t.Error("identity depends on node order")
 	}
 }
+
+// A job ending is a fact, so the conditions filed under its sid can be closed
+// without waiting for resolveAfter. The match is exact: a node-level key is not
+// a sid, and must not be closed by a job happening to end.
+func TestResolveSubjectIsExactAndLeavesTheSubjectLiveUntilConfirmed(t *testing.T) {
+	tr := NewTracker()
+	jobKey := Key{Scene: "job_idle", Workload: "PyTorchJob/train/job-1", Subject: "sid-a"}
+	nodeKey := Key{Scene: "net_fabric", Subject: "node-a"}
+	otherKey := Key{Scene: "job_idle", Subject: "sid-b"}
+	tr.Adopt(jobKey, "train", "odin-job-idle-a", 1000, 42)
+	tr.Adopt(nodeKey, "odin-system", "odin-net-fabric-a", 1000, 9)
+	tr.Adopt(otherKey, "train", "odin-job-idle-b", 1000, 7)
+
+	got := tr.ResolveSubject("sid-a", "job finished: no facts for 3 rounds")
+	if len(got) != 1 {
+		t.Fatalf("got %d changes, want 1: %+v", len(got), got)
+	}
+	ch := got[0]
+	if ch.Action != Resolve || ch.Key != jobKey || ch.Namespace != "train" ||
+		ch.Name != "odin-job-idle-a" || ch.Observations != 42 {
+		t.Errorf("change = %+v, want a Resolve of the job's object", ch)
+	}
+	if ch.Reason != "job finished: no facts for 3 rounds" {
+		t.Errorf("reason = %q, want the finish reason the writer records", ch.Reason)
+	}
+
+	// Nothing is forgotten until the caller confirms the write. A failed patch
+	// must still be retryable from the same state.
+	if tr.Live() != 3 {
+		t.Errorf("Live() = %d after ResolveSubject, want 3 until ForgetSubject", tr.Live())
+	}
+	tr.ForgetSubject("sid-a")
+	if tr.Live() != 2 {
+		t.Errorf("Live() = %d after ForgetSubject, want 2 (node and other job stay)", tr.Live())
+	}
+	if got := tr.ResolveSubject("sid-a", "again"); len(got) != 0 {
+		t.Errorf("second ResolveSubject emitted %+v, want none", got)
+	}
+}

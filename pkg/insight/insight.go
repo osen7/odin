@@ -39,6 +39,7 @@
 package insight
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strconv"
@@ -129,6 +130,20 @@ type Options struct {
 	// MaxJobs bounds how many jobs one round may produce. It exists so a
 	// pathological API server cannot make one detect cycle unbounded.
 	MaxJobs int
+
+	// CloseSubject is called when this round can prove a job is over, so the
+	// incidents filed against that job can be closed in the same round.
+	//
+	// It is a function and not a client on purpose: the aggregator owns the
+	// job lifecycle, and the caller owns the incident store. The hub wires the
+	// two together; a package that knew both would be the place where the two
+	// sources of truth drift apart.
+	//
+	// It is called once per finish, and again after a restart for every
+	// already-Finished object adopted from the previous process. A failed call
+	// is retried on the next round. Nil disables the hook, which is what tests
+	// of the view alone want.
+	CloseSubject func(ctx context.Context, subject, reason string) (int, error)
 }
 
 // withDefaults fills every zero field.
@@ -255,6 +270,14 @@ type Round struct {
 	// and get phase=Finished plus the finish time and reason.
 	Finished []Ref
 
+	// Close are jobs whose incidents must be closed now. It almost coincides
+	// with Finished, but not exactly: an object adopted from a previous
+	// process is already Finished and already carries its finish patch, so it
+	// is not in Finished while its incidents may still be open. Keeping the
+	// two lists separate is what makes a restart close what its predecessor
+	// left behind without rewriting every old object.
+	Close []Ref
+
 	// Purged are jobs whose Finished objects have been kept long enough; the
 	// objects are to be deleted.
 	Purged []Ref
@@ -310,6 +333,12 @@ type jobState struct {
 	// object adopted from a previous process that already carries the finished
 	// state starts announced, so a restart does not rewrite every old object.
 	finishedAnnounced bool
+	// closeAnnounced is true once the finish's incident cleanup has been
+	// emitted. It is separate from finishedAnnounced because the two writes
+	// land in different stores: an adopted object needs no finish patch but
+	// may still have open incidents, and a failed incident close must be
+	// retried without rewriting the object.
+	closeAnnounced bool
 	// lastFailed is true when the job's most recently observed round carried a
 	// job_failed scene. It is the evidence the finish reason is taken from:
 	// by the time the job has been absent three rounds there is no scene left
@@ -388,6 +417,12 @@ func (a *Aggregator) Adopt(sid, namespace, name, phase, state string, finishedAt
 		st.finishReason += " (adopted from a previous process)"
 	}
 	st.finishedAnnounced = state == stateFinished && !finishedAt.IsZero()
+	// Even an object that is already fully finished gets one incident close on
+	// this process's first round. The previous process may have died between
+	// writing the finish and closing them, and the object itself cannot record
+	// whether that happened -- so the close is repeated, and the incident
+	// store makes the repeat a no-op for objects already Resolved.
+	st.closeAnnounced = false
 }
 
 // RetryFinish forgets that a finish was announced. The reconciler calls it
@@ -396,6 +431,15 @@ func (a *Aggregator) Adopt(sid, namespace, name, phase, state string, finishedAt
 func (a *Aggregator) RetryFinish(sid string) {
 	if st := a.jobs[sid]; st != nil {
 		st.finishedAnnounced = false
+	}
+}
+
+// RetryClose forgets that a finish's incident cleanup was emitted. The
+// reconciler calls it when the close failed: the next round must ask again
+// rather than leave open incidents for a job it has already declared over.
+func (a *Aggregator) RetryClose(sid string) {
+	if st := a.jobs[sid]; st != nil {
+		st.closeAnnounced = false
 	}
 }
 
@@ -503,6 +547,19 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 			st.finished = false
 			continue
 		}
+		// An object adopted already-Finished is a fact recorded before this
+		// round, so closing its incidents does not depend on trusting this
+		// round's absence. Do it before the authority check, or a restart that
+		// begins with a blind round would leave them open until discovery
+		// recovers. A job that finishes in this round is handled below, after
+		// the finish that makes it true.
+		if st.finished && !st.closeAnnounced {
+			round.Close = append(round.Close, Ref{
+				SID: sid, Namespace: st.namespace, Name: st.name,
+				Reason: st.finishReason, FinishedAt: st.finishedAt,
+			})
+			st.closeAnnounced = true
+		}
 		if !round.Authoritative {
 			continue
 		}
@@ -518,6 +575,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 			st.finishedAt = now
 			st.finishReason = a.finishReason(st.lastFailed)
 			st.finishedAnnounced = false
+			st.closeAnnounced = false
 			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
 		}
 		// An adopted object may carry no finishedAt (written before this
@@ -533,6 +591,15 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 			round.Finished = append(round.Finished, ref)
 			st.finishedAnnounced = true
 		}
+		// Closing the incidents is one event per finished job, not per round:
+		// a failed close is retried by RetryClose, and a successful one is not
+		// repeated. This fires for a job that just finished and for a finished
+		// object adopted from a previous process, which is the restart case.
+		if st.finished && !st.closeAnnounced {
+			ref.Reason, ref.FinishedAt = st.finishReason, st.finishedAt
+			round.Close = append(round.Close, ref)
+			st.closeAnnounced = true
+		}
 		// Purge by wall-clock retention, not by a round count: the object is
 		// kept for the duration an operator was promised whatever the detect
 		// interval becomes. The state stays until ConfirmPurged, so a failed
@@ -544,6 +611,7 @@ func (a *Aggregator) Observe(events []*event.Event, topo *topology.Index,
 		}
 	}
 	sortRefs(round.Finished)
+	sortRefs(round.Close)
 	sortRefs(round.Purged)
 	return round
 }
@@ -556,6 +624,7 @@ func (st *jobState) observe(f *jobFacts) {
 		// the finish bookkeeping goes with the previous life.
 		st.finished = false
 		st.finishedAnnounced = false
+		st.closeAnnounced = false
 		st.finishedAt = time.Time{}
 		st.finishReason = ""
 		st.lastFailed = false
