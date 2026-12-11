@@ -3,11 +3,49 @@
 这不是字段字典。每一节是一个要被回答的问题，问题下面是能回答它的字段，带单位和 `null`
 的含义。字段的完整形状在端点响应里（`GET /api/v1/jobs`）；这里只讲怎么读。
 
-同一份数据有三个入口：
+同一份数据有四个入口：
 
-- `kubectl get jobinsights [-o wide]` —— 一屏作业，找哪一行不对劲
+- `kubectl get jobinsights [-o wide]` —— 活着的作业一屏，找哪一行不对劲
+- `kubectl get jobrecords` —— 最近 24 小时结束的作业，查历史
 - `kubectl get jobinsight <name> -o yaml` 的 `.spec.notes` —— 那个作业的"为什么"
 - `GET http://odin-hub.odin-system:8080/api/v1/jobs` —— 同样的数，给程序和 LLM 读
+
+## 活的是 JobInsight，历史是 JobRecord
+
+以前只有一个 `JobInsight`：活的和结束的都在里面，结束的那条冻结后保留 24 小时。这套表在
+`kubectl get` 下是坏的，而坏的原因不在显示层：kubectl 默认既不能按状态过滤、也不能按结束
+时间排序，于是所有跑过的作业永远压在活作业上面，"今天哪些作业在跑"要人肉在一屏历史里找。
+
+解法是把生命周期拆开，因为**活视图和档案本来就是两种东西**：
+
+| | `JobInsight` | `JobRecord` |
+|---|---|---|
+| 什么时候存在 | 作业活着的时候 | 作业结束后 24 小时 |
+| 写几次 | 每轮重写 | 写一次，冻结 |
+| status | 有（phase / 展示列 / conditions） | **没有** |
+| 对象名 | sid 规范化 | 同一个名字：先写 record，再删 insight |
+| 默认查询 | `kubectl get jobinsights` 天然只有活作业 | `kubectl get jobrecords` 显式查历史 |
+
+关键不变量：**同一时刻，一个作业要么有一条 JobInsight，要么有一条 JobRecord，不会两个都
+没有**。写路径的顺序是先 Create JobRecord、再 Delete JobInsight：中间崩了，insight 还在，
+下一个进程接着写；反过来就会在崩溃窗口里丢掉这个作业的全部历史。record 的名字就是
+insight 的名字，所以重试的 Create 只会拿到 AlreadyExists，不会写出第二条档案。
+
+`JobRecord` 的字段是 `JobInsightSpec` 里结束后仍然有意义的子集：身份（sid / user /
+jobType / framework / namespace）、规模（nodes / cards / ranksObserved）、进度
+（stepLast / stepTotal）、卡的表现（gpuUtilP50 / gpuUtilP99 / gpuLowCards）、以及结束的
+证据（startedAt / endedAt / finishReason / finishDetail）和关联的 Incident 名。只描述
+某一轮的测量（延迟、wait channel、notes、conditions）不进来：它们是对一个没人能重读的
+瞬间的断言。
+
+`STEP` 和 `DURATION` 是渲染后的字符串，放在对象的 `odin-step` / `odin-duration` 注解里。
+CRD 的 printer column 只能求值一个 JSONPath，拼不了 `1200/5000`，也算不了两个时间戳之差；
+注解在写对象时生成一次，和它渲染的 spec 字段永远一致。用注解而不是 spec 字段，是因为
+spec 是作业的证据，时长只是其中两个字段的显示形式。
+
+`StartedAt` 取的是 **JobInsight 的创建时间**——Odin 第一次有证据这个作业在跑的那一轮，
+不是平台记录的提交时间。`EndedAt` 是判定结束的那一轮（CR 终态，或事实消失满 3 轮宽限期）。
+
 
 ## 问题索引
 
@@ -51,7 +89,7 @@ CR 终态是什么）。wchan、日志、框架栈只能在 `notes` / `reasons` 
 | `computing` | 卡上 p99 利用率 ≥ 2% | 有卡在算，不管有没有 step 计数 |
 | `waiting` | 没占卡，且 pod 未全部 ready | 调度器、拉镜像、容器初始化还在前面；`notes` 区分是哪一种 |
 | `idle` | 占着卡，但没在算 | 分配了没干活 |
-| `ended` | CR 终态，或所有已知 pod 都是终态 | 作业结束；`activity` 冻结在这个值 |
+| `ended` | CR 终态，或所有已知 pod 都是终态 | 作业结束；**这个值不会写进 JobInsight**，结束的作业变成一条 JobRecord |
 | `unknown` | 没有任何集群级信号能回答 | 没测到，不是"健康" |
 
 旧的 `pending` 落在 `activity=waiting`：它唯一的判据是"没占卡 + pod 没就绪"。**不再要求**
@@ -92,9 +130,12 @@ CR 判了 Failed、或者 crash loop 已经把启动路径堵死）才写 `healt
 ### 作业结束了，为什么？
 
 作业连续 3 轮 `activity=ended`（CR 终态或所有 pod 终态），**或者**连续 3 轮没有新事实后，
-对象 `phase=Finished`、`activity` 冻结在 `ended`，`status.finishReason` 带一个确定的终态原因
-（对象再保留 `-job-insight-retention`，默认 24h）。终态 CR 长时间不删不会让对象一直 Active：
-判定的依据是活动值，不是事实有没有继续到达。
+Odin 写一条 `JobRecord`、删掉 `JobInsight`。record 里的 `finishReason` 是判定出的终态原因，
+`finishDetail` 是证据句；`startedAt`/`endedAt` 框出作业的观察窗口，`odin-duration` 是两者之差。
+
+记录保留 `-job-record-retention`，默认 `24h`，从 `endedAt` 起算；到期由 Hub 删除。终态 CR
+长时间不删不会让作业一直出现：判定后 sid 会被记住，同一条 CR 的后续事实不会再建出一个
+活的 JobInsight。
 
 | `finishReason` | 证据 |
 |---|---|
@@ -254,7 +295,9 @@ GET /healthz              # 第一轮检测跑完之前 503
 ```
 
 - `-jobs-api-port`，默认 `8080`，`0` 关闭；`-job-insight=false` 时不启动（没有视图可服务）。
-- 只列**活跃作业**；`activity=ended` 的作业在 CRD 里保留 `-job-insight-retention` 那么久。
+- 只列**活跃作业**；作业结束后它的 JobInsight 被删除，最后一份观察写进 `JobRecord`（CRD，
+  保留 `-job-record-retention`，默认 24h）。API 的快照是这一轮的视图，所以刚结束的那几轮
+  里仍可能出现 `activity=ended` 的行——这是内存里的最后判定，不是 CRD 里的对象。
 - 字段顺序就是阅读顺序：`state`（结论）紧接 `coverage`（这个结论有多可信）。
 
 顶层：

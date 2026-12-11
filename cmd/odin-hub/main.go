@@ -54,8 +54,8 @@ var (
 	cadvisorViaProxy   = flag.Bool("cadvisor-via-proxy", true, "Access cAdvisor via K8s API proxy (needs nodes/proxy RBAC)")
 	cadvisorKubeletURL = flag.String("cadvisor-kubelet-url", "", "Direct kubelet URL template (e.g. https://%s:10250) if not using proxy")
 	k8sStatusEnabled   = flag.Bool("k8s-status", true, "Collect training-pod lifecycle facts and Kubernetes Events (read-only; needs pods/events get,list)")
-	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job (needs jobinsights get,list,create,update,patch,delete)")
-	jobInsightRetain   = flag.Duration("job-insight-retention", 24*time.Hour, "How long a finished JobInsight object is kept before it is deleted")
+	jobInsightEnabled  = flag.Bool("job-insight", true, "Maintain one JobInsight object per active training job and one JobRecord per finished job (needs jobinsights and jobrecords get,list,create,update,patch,delete)")
+	jobRecordRetain    = flag.Duration("job-record-retention", 24*time.Hour, "How long a JobRecord is kept after its job ended before it is deleted")
 	ckptMaxAge         = flag.Duration("ckpt-max-age", 4*time.Hour, "Report a training job whose newest checkpoint is older than this")
 	jobsAPIPort        = flag.Int("jobs-api-port", 8080, "Port for the read-only jobs API (GET /api/v1/jobs); 0 disables it. It needs no API server access: it serves the round already in memory")
 	ufmHostsCompute    = flag.String("ufm-hosts-compute", "", "Override sources.ufm hosts for the compute fabric, comma separated, master first (credentials from ODIN_UFM_USER/ODIN_UFM_PASS)")
@@ -214,7 +214,14 @@ func run(ctx context.Context) error {
 	var insights *insight.Reconciler
 	if *jobInsightEnabled {
 		insights = insight.NewReconciler(k8s, insight.Options{
-			RetainFinished: *jobInsightRetain,
+			RetainRecords: *jobRecordRetain,
+			// The archive names the incidents filed against the job. They are
+			// read before they are closed: a record written after the close
+			// would still name them, but reading first keeps the two writes
+			// independent of each other's ordering.
+			RelatedIncidents: func(ctx context.Context, namespace, sid string) ([]string, error) {
+				return incidentsForJob(ctx, k8s, namespace, sid)
+			},
 			// A job that has just been declared over is a fact, not an
 			// absence: close its incidents in the same round instead of
 			// waiting for resolveAfter to guess the same thing from silence.
@@ -559,10 +566,11 @@ func runDetection(ctx context.Context, k8s client.Client, scrapers []scraper,
 		stats, err := insights.Run(ctx, allEvents, topo, allScenes)
 		if err != nil {
 			log.Printf("job insight: %v", err)
-		} else if stats.Jobs > 0 || stats.Finished > 0 || stats.Closed > 0 || stats.Deleted > 0 {
-			log.Printf("job insight: %d view(s) (%d new, %d updated, %d unchanged, %d finished, %d incidents closed, %d deleted, %d failed)",
+		} else if stats.Jobs > 0 || stats.Recorded > 0 || stats.Closed > 0 ||
+			stats.Deleted > 0 || stats.RecordsDeleted > 0 {
+			log.Printf("job insight: %d view(s) (%d new, %d updated, %d unchanged, %d recorded, %d incidents closed, %d stale views deleted, %d records expired, %d failed)",
 				stats.Jobs, stats.Created, stats.Updated, stats.Unchanged,
-				stats.Finished, stats.Closed, stats.Deleted, stats.Failed)
+				stats.Recorded, stats.Closed, stats.Deleted, stats.RecordsDeleted, stats.Failed)
 		}
 	}
 
@@ -990,6 +998,28 @@ func closeFinishedJob(ctx context.Context, k8s client.Client, tracker *incident.
 		}
 	}
 	return closed, errors.Join(errs...)
+}
+
+// incidentsForJob returns the names of the Incident objects filed against one
+// job's sid, sorted. The record stores names, not copies: the incidents are
+// the evidence and they outlive the record's retention window.
+//
+// The match is on spec.subject, which is the sid for every scene attributed to
+// a whole job. A scene about a rank or a device is filed under that entity, not
+// under the job, and is deliberately not claimed here.
+func incidentsForJob(ctx context.Context, k8s client.Client, namespace, sid string) ([]string, error) {
+	var list v1alpha1.IncidentList
+	if err := k8s.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, 4)
+	for i := range list.Items {
+		if list.Items[i].Spec.Subject == sid {
+			names = append(names, list.Items[i].Name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // Incident phases. Acknowledged is set by humans, never by Odin.

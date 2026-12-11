@@ -2,7 +2,7 @@
 
 **零侵入的训练集群观测：只读，不改你的代码、不改镜像、不重启作业。它只回答两个问题——这个作业还正常吗？不正常的话卡在哪？**
 
-每个节点上一个只读 agent 读 `/proc` 与 `/sys`，一个控制面把这些事实、K8s API、DCGM、日志拼成两样东西：**每个作业一行**的 `JobInsight`，和**出事才有**的 `Incident`。
+每个节点上一个只读 agent 读 `/proc` 与 `/sys`，一个控制面把这些事实、K8s API、DCGM、日志拼成三样东西：**活着的作业每个一行**的 `JobInsight`，**结束后写一条、保留 24 小时**的 `JobRecord`，和**出事才有**的 `Incident`。
 
 它不在观测层和别的系统抢位置，它接在观测之后：把散在几处的观测收敛成**有身份的对象**，跨轮次不重复、不丢，能追到它是从哪一步开始坏的。
 
@@ -10,7 +10,11 @@
 
 ## 1. 它能给你什么
 
-### ① 每个作业一行：`kubectl get jobinsights`
+### ① 活着的作业每个一行：`kubectl get jobinsights`
+
+`JobInsight` 只在作业活着的时候存在：每轮重写，作业一结束就换成一条 `JobRecord` 并删掉。
+所以默认的 `kubectl get jobinsights` **天然只有活作业**，不需要 `--field-selector`、也不需要
+自己按状态过滤——kubectl 两样都不做，这个设计就不指望它做。
 
 默认九列：谁的作业、整不整齐、动没动。
 
@@ -18,7 +22,6 @@
 $ kubectl -n training-pool get jobinsights
 NAME                       USER      ACTIVITY    HEALTH     RANKS    GPUS   UTIL        LOW   STEP   AGE
 job-1234                   alice     computing   degraded   32/32*   32     0.79/1.00   8     1/?    14h
-job-1235                   root      ended       ok         0/32*    32     0.89/0.94   0     10/?   14h
 job-1236                   bob       computing   ok         32/32    32     1.00/1.00   0     ?/?    3h18m
 ```
 
@@ -30,8 +33,10 @@ job-1236                   bob       computing   ok         32/32    32     1.00
 - `ACTIVITY computing` / `HEALTH degraded` —— 两个正交维度：「它在做什么」和「有没有问题」。
   `degraded` 不是「我坏了」，而是「有证据说它坏了」，具体原因在 `status.reasons` 和 describe 里。
   一个作业可以同时是 `computing` 和 `degraded`（在算但 stalled），旧模型用一个 `STATE` 说不出这句话。
-- `ended` 与空列 —— 作业结束后最后一帧被冻结保留，`status.finishReason` 说明是怎么结束的
-  （`succeeded` / `failed` / `oom-killed` / `preempted` / `deleted` / `unknown`）；空的是从来没测到，不是 0。
+- 空列 —— 空的是从来没测到，不是 0。
+- 这里**没有 ended 行**。作业结束后它的 `JobInsight` 被删除，最后一份真实观察写进
+  `JobRecord`（见下一节）。这是两个资源而不是一个资源加 `STATE` 列的全部原因：kubectl
+  默认既不能过滤也不能排序，混在一起的表只会让跑过的作业永远压在活作业上面。
 
 宽表（`-o wide`）回答「它到底在跑什么、哪里不对」：
 
@@ -68,7 +73,26 @@ Status:
 
 三个 Condition 分别回答：调度器放了吗、有多少节点在给它作证、还在推进吗。注意 `UTIL 0.79` 与 `Progressing=False / no progress for 10m9s` **同时成立**——卡在算，但十分钟没推进一步。这正是「看着健康、其实卡住」的那类故障，也是这个项目存在的理由。
 
-### ② 出事才有的对象：`kubectl get incidents`
+### ② 结束的作业一条：`kubectl get jobrecords`
+
+作业结束后写一条不可变的档案，保留 24 小时（`-job-record-retention`，默认 `24h`）：它是
+最后一份真实观察，写一次就冻结，没有 status，也没有第二轮会去改它。
+
+```console
+$ kubectl -n training-pool get jobrecords
+NAME       SID        USER    TYPE      REASON     CARDS   STEP      DURATION   ENDED
+job-1235   job-1235   root    RayJob    succeeded  32      10/10     6h42m      2h
+```
+
+- `REASON` 是 `succeeded` / `failed` / `oom-killed` / `preempted` / `deleted` / `unknown`；
+  `unknown` 是一等答案——只看到事实消失、没有终态证据时，不把沉默读成成功。
+- `STEP` 是结束前的最后一步 / 总步数（`10/10`），`0` 的总步数表示配置没写。
+- `DURATION` 是从第一次见到这个作业（JobInsight 的创建时间）到判定结束；
+  `ENDED` 是结束多久了（kubectl 的 date 列，和 `AGE` 一个读法）。
+- `describe jobrecord <name>` 有完整的 `StartedAt` / `EndedAt` / `FinishReason` /
+  `FinishDetail`（证据句）、节点、卡数、rank 覆盖率和关联的 Incident 名。
+
+### ③ 出事才有的对象：`kubectl get incidents`
 
 ```console
 $ kubectl get incidents -A | head -6
@@ -82,7 +106,7 @@ odin-system                          odin-gpu-memory-unattributed-401c7e7b   gpu
 
 一个**条件**一个对象，不是一次一个。`TIMES` 是它反复回来的次数，`SEEN` 是这一轮之前被看到多少轮，`PHASE` 是 `New`/`Resolved`（这一轮共 101 个对象，上面是前 5 行）。同一时刻还挂着 `net_fabric`、`job_compute_stalled`、`training_stalled`、`log_error_storm`、`rank_integrity` 等场景。所以一个持续的故障是一行带计数，而不是一夜之间堆出五十七行同样的东西（起因见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) §8）。
 
-### ③ 同一份视图，给机器：`/api/v1/jobs`
+### ④ 同一份视图，给机器：`/api/v1/jobs`
 
 ```console
 $ curl -s http://<hub>:8080/api/v1/jobs | jq '.jobs[] | select(.sid=="job-1234")'
@@ -174,7 +198,8 @@ kubectl apply -k deploy/
 ```bash
 kubectl -n odin-system get ds odin-agent          # 期望 READY == DESIRED
 kubectl -n odin-system get pods -l app=odin-agent
-kubectl get jobinsights -A | head                 # 每个作业一行
+kubectl get jobinsights -A | head                 # 活着的作业，每个一行
+kubectl get jobrecords -A | head                  # 最近 24h 结束的作业
 kubectl get incidents -A | head                   # 出事才有
 ```
 
@@ -225,12 +250,12 @@ Hub 侧只需要一个 kubeconfig，和一份可选的集群约定（sid 标签�
 - [deploy/README.md](deploy/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 ```
-api/v1alpha1/     Incident / JobInsight / RemediationRequest 的 Go 类型（group odin.io）
+api/v1alpha1/     Incident / JobInsight / JobRecord / RemediationRequest 的 Go 类型（group odin.io）
 cmd/odin-agent/   节点侧：读 /proc、/sys，服务 :9101/events
 cmd/odin-hub/     控制面：抓取、拓扑、检测、写 CRD
 pkg/detector/     各故障形态的检测器
 pkg/incident/     事故身份与生命周期（Key、Tracker）
-pkg/insight/      每作业视图的聚合（JobInsight）
+pkg/insight/      每作业视图的聚合（活的是 JobInsight，结束写 JobRecord）
 pkg/netobs/       网络信号的词汇表与证人（host / ethtool / ufm）
 pkg/logtail/      从进程自己写的日志里读进度
 pkg/source/       DCGM / node-exporter / cAdvisor / agent / eBPF 数据源

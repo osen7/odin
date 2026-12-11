@@ -21,10 +21,10 @@
 │  · 写 CRD                                       │
 └──────────────────┬────────────────────────────┘
                    │
-        ┌──────────┴──────────┐
-        ▼                     ▼
-    Incident              JobInsight
-  （出事才有）         （每作业持续视图）
+        ┌──────────┴──────────┬──────────────────┐
+        ▼                     ▼                  ▼
+    Incident              JobInsight         JobRecord
+  （出事才有）         （活作业的持续视图） （结束后写一次的档案）
 ```
 
 **为什么 hub 主动拉、agent 不推**
@@ -115,7 +115,9 @@ gpu_memory_unattributed  critical  node-c
   gpu-0: 121.6 GiB used, pod="" namespace="" (no pod attribution)
 ```
 
-**JobInsight** —— 每个作业一个对象，每轮更新。
+**JobInsight** —— 活着的作业一个对象，每轮更新。作业结束后删除，最后一份观察写成
+**JobRecord**（写一次、无 status、保留 24h）。`kubectl get jobinsights` 因此天然只有活作业，
+历史要显式 `kubectl get jobrecords`。
 
 ```
 NAME                      STACK                                            INTENT        RANKS   STEP   WALL   CARDS  GPU           STUCK         ACTIVITY   HEALTH
