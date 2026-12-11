@@ -69,6 +69,16 @@ const (
 	MetricRolloutElapsedS = "rollout_elapsed_s"
 )
 
+// MetricTrainerBatch is one completed trainer batch, published once per batch
+// however the job's format marks it.
+//
+// The value is 1, not a counter: the line says a batch finished, and the
+// timestamp says when. A consumer that wants a rate counts these events in a
+// window; one that wants a cumulative number keeps the running total itself,
+// which is the only place it can be kept without the producer inventing a
+// number the log never printed.
+const MetricTrainerBatch = "trainer_batch"
+
 // LineContext is the identity every event produced from one log line carries.
 //
 // It is a struct rather than a list of arguments because the fields are the same
@@ -246,6 +256,34 @@ func RolloutEvents(ctx LineContext, r *RolloutStatus) []*event.Event {
 		ctx.event(MetricRolloutSample, float64(r.Sample)),
 		ctx.event(MetricRolloutElapsedS, r.ElapsedS),
 	}
+}
+
+// GeneratedEvents returns the rollout_sample fact for one generated-sample
+// count.
+//
+// count is the value to publish, already passed through GeneratedCounter: the
+// raw count restarts when the job does, and this function is stateless, so the
+// monotonic correction belongs to the caller that owns the state.
+//
+// The metric is the same name RolloutServerStatus publishes, on purpose. Both
+// are the rollout side's own statement that it is doing work, and a consumer
+// asking "did rollout move" must not have to know which of the two formats the
+// job prints. They are never both moving for one job: a job prints one or the
+// other.
+func GeneratedEvents(ctx LineContext, count int64) []*event.Event {
+	return []*event.Event{ctx.event(MetricRolloutSample, float64(count))}
+}
+
+// BatchEvents returns the trainer_batch fact for one completed batch.
+//
+// Zero is not published: the call is made only for a recognised completion
+// marker, and a marker with no batch behind it is a parse failure rather than a
+// fact. See MetricTrainerBatch for why the value is 1.
+func BatchEvents(ctx LineContext, b *TrainerBatch) []*event.Event {
+	if b == nil {
+		return nil
+	}
+	return []*event.Event{ctx.event(MetricTrainerBatch, 1)}
 }
 
 // StepIndexEvent returns the step counter as a fact.
